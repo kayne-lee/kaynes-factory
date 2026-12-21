@@ -775,6 +775,10 @@ class WorkerSession:
             pass
         finally:
             code = self.proc.wait()
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
             completed_rec: dict[str, Any] | None = None
             with self._lock:
                 if self._partial:
@@ -810,6 +814,7 @@ class WorkerSession:
                 except Exception:
                     pass
             self._notify_subs(None)
+            threading.Thread(target=unload_idle_ollama_models, daemon=True).start()
 
     def write(self, data: str) -> None:
         with self._lock:
@@ -896,6 +901,33 @@ SESSIONS_LOCK = threading.Lock()
 COORDINATOR_LOCK = threading.Lock()
 ACTIVE_COORDINATOR: str | None = None
 STOP_EVENTS: dict[str, threading.Event] = {}
+
+
+def unload_idle_ollama_models(force: bool = False) -> list[str]:
+    """Unload Ollama models from RAM once no Orchestrator or subagents are running."""
+    if not force:
+        with COORDINATOR_LOCK:
+            if ACTIVE_COORDINATOR is not None:
+                return []
+        with SESSIONS_LOCK:
+            if any(s is not None and s.status == "running" for s in SESSIONS.values()):
+                return []
+    unloaded: list[str] = []
+    try:
+        resp = httpx.get(f"{OLLAMA_URL}/api/ps", timeout=3.0)
+        if resp.status_code != 200:
+            return []
+        models = resp.json().get("models") or []
+        for m in models:
+            name = m.get("name") or m.get("model")
+            if not isinstance(name, str) or not name:
+                continue
+            r = httpx.post(f"{OLLAMA_URL}/api/generate", json={"model": name, "keep_alive": 0}, timeout=5.0)
+            if r.status_code == 200:
+                unloaded.append(name)
+    except Exception:
+        pass
+    return unloaded
 
 
 def list_workers() -> list[dict[str, Any]]:
@@ -1170,8 +1202,11 @@ async def stop_all_session_api(request: Request):
         await asyncio.to_thread(sess.stop, 1.5)
         stopped.append(sess.name)
 
+    unloaded = await asyncio.to_thread(unload_idle_ollama_models, True)
     msg = f"Stopped Orchestrator and {len(stopped)} subagent(s)" if stopped else "Stopped Orchestrator"
-    return {"session_id": sid, "stopped_workers": stopped, "message": msg}
+    if unloaded:
+        msg += " (unloaded Ollama memory)"
+    return {"session_id": sid, "stopped_workers": stopped, "unloaded_models": unloaded, "message": msg}
 
 
 @app.post("/api/sessions/sync")
@@ -1813,6 +1848,7 @@ async def chat_stream(request: Request):
                 if ACTIVE_COORDINATOR == session_id:
                     ACTIVE_COORDINATOR = None
                 STOP_EVENTS.pop(session_id, None)
+            threading.Thread(target=unload_idle_ollama_models, daemon=True).start()
 
     return StreamingResponse(gen(), media_type="application/x-ndjson")
 
