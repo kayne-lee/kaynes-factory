@@ -46,7 +46,7 @@
       color: var(--ink);
       font-family: var(--font-sans);
       font-size: 13.5px;
-      line-height: 1.5;
+      line-height: 1.55;
       overflow: hidden;
       -webkit-font-smoothing: antialiased;
     }
@@ -70,19 +70,14 @@
       gap: 12px;
     }
 
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      min-width: 0;
-    }
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
 
     .brand-mark {
       width: 20px;
       height: 20px;
       border-radius: 5px;
       background: var(--ink);
-      color: var(--bg);
+      color: #07080c;
       font-family: var(--font-mono);
       font-size: 11px;
       font-weight: 600;
@@ -91,34 +86,16 @@
       flex-shrink: 0;
     }
 
-    .brand h1 {
-      margin: 0;
-      font-size: 14px;
-      font-weight: 600;
-      letter-spacing: -0.015em;
-      white-space: nowrap;
-    }
+    .brand h1 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -0.015em; white-space: nowrap; }
+    .crumb { color: var(--ink-3); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-    .crumb {
-      color: var(--ink-3);
-      font-family: var(--font-mono);
-      font-size: 12px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .top-actions {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
+    .top-actions { display: flex; align-items: center; gap: 8px; }
 
     .seg {
       display: inline-flex;
-      background: var(--bg);
+      background: rgba(9, 10, 14, 0.65);
       border: 1px solid var(--border);
-      border-radius: 6px;
+      border-radius: 7px;
       padding: 2px;
     }
 
@@ -130,22 +107,19 @@
       font-size: 12px;
       font-weight: 500;
       padding: 4px 10px;
-      border-radius: 4px;
+      border-radius: 5px;
       cursor: pointer;
     }
 
-    .seg button.active {
-      background: var(--elev);
-      color: var(--ink);
-    }
+    .seg button.active { background: var(--elev); color: var(--ink); }
 
     select, input[type="text"], textarea {
-      background: var(--bg);
+      background: rgba(9, 10, 14, 0.65);
       border: 1px solid var(--border);
       color: var(--ink);
       font-family: inherit;
       font-size: 12.5px;
-      border-radius: 6px;
+      border-radius: 7px;
       padding: 6px 9px;
       outline: none;
     }
@@ -163,27 +137,27 @@
       font-size: 12.5px;
       font-weight: 500;
       padding: 6px 11px;
-      border-radius: 6px;
+      border-radius: 7px;
       cursor: pointer;
       white-space: nowrap;
     }
 
     .btn:hover { background: var(--hover); }
-    .btn.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+    .btn.primary { background: var(--ink); color: #07080c; border-color: var(--ink); }
     .btn.primary:hover { background: #e4e4e7; }
     .btn.ghost { background: transparent; border-color: transparent; color: var(--ink-2); }
     .btn.ghost:hover { background: var(--elev); color: var(--ink); }
-    .btn.danger { color: #fca5a5; border-color: #3f2020; background: #1c1010; }
-    .btn.danger:hover { background: #2a1414; }
-    .btn.sm { font-size: 11.5px; padding: 4px 8px; }
+    .btn.danger { color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.14); }
+    .btn.sm { font-size: 11.5px; padding: 4px 9px; }
 
     .grid {
       display: grid;
-      grid-template-columns: 248px 1fr 348px;
+      grid-template-columns: 224px 1fr 344px;
       min-height: 0;
       height: 100%;
     }
 
+    /* Left: Sessions only */
     .sidebar {
       background: var(--panel);
       backdrop-filter: var(--glass-blur);
@@ -191,77 +165,51 @@
       border-right: 1px solid var(--border);
       display: flex;
       flex-direction: column;
-      overflow-y: auto;
       padding: 12px 10px;
-      gap: 16px;
+      gap: 10px;
+      overflow-y: auto;
     }
 
-    .side-group { display: flex; flex-direction: column; gap: 2px; }
-
-    .side-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 4px 8px;
-      color: var(--ink-3);
-      font-size: 12px;
-      font-weight: 500;
-    }
-
-    .room-block { display: flex; flex-direction: column; gap: 1px; }
-
-    .room-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 6px 8px;
-      border-radius: 6px;
-      cursor: pointer;
-      color: var(--ink-2);
-      font-size: 13px;
-      font-weight: 500;
-      border: 0;
-      background: transparent;
+    .new-session-btn {
       width: 100%;
       text-align: left;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--elev);
+      box-shadow: var(--glass-highlight);
+      color: var(--ink);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
     }
 
-    .room-row:hover { background: var(--elev); color: var(--ink); }
+    .new-session-btn:hover { background: var(--hover); border-color: var(--border-strong); }
 
-    .room-files {
-      display: flex;
-      flex-direction: column;
-      padding-left: 14px;
-      gap: 1px;
-    }
+    .sessions-list { display: flex; flex-direction: column; gap: 3px; }
 
-    .file-item, .worker-item {
+    .session-item {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 5px 8px;
-      border-radius: 6px;
-      border: 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid transparent;
       background: transparent;
       color: var(--ink-2);
       font: inherit;
-      font-size: 12.5px;
+      font-size: 13px;
       cursor: pointer;
       text-align: left;
       width: 100%;
     }
 
-    .file-item:hover, .worker-item:hover { background: var(--elev); color: var(--ink); }
-    .file-item.active, .worker-item.active { background: var(--elev); color: var(--ink); }
+    .session-item:hover { background: var(--elev); color: var(--ink); }
+    .session-item.active { background: var(--elev); border-color: var(--border); color: var(--ink); }
 
-    .file-name {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-family: var(--font-mono);
-      font-size: 12px;
-    }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     .dot {
       width: 7px;
@@ -274,6 +222,14 @@
     .dot.running { background: var(--green); }
     .dot.dirty { background: var(--amber); }
 
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.82); }
+    }
+
+    .dot.pulsing { background: var(--green); animation: pulseDot 1.1s ease-in-out infinite; }
+
+    /* Center: Pure Coordinator Chat */
     .center {
       display: flex;
       flex-direction: column;
@@ -284,191 +240,81 @@
       -webkit-backdrop-filter: blur(12px);
     }
 
-    .pane-tabs {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      height: 40px;
-      padding: 0 14px;
-      border-bottom: 1px solid var(--border);
-      background: var(--panel);
-      backdrop-filter: var(--glass-blur);
-      -webkit-backdrop-filter: var(--glass-blur);
-      gap: 12px;
-      flex-shrink: 0;
-    }
-
-    .tab-group { display: flex; gap: 4px; }
-
-    .tab {
-      border: 0;
-      background: transparent;
-      color: var(--ink-2);
-      font: inherit;
-      font-size: 12.5px;
-      font-weight: 500;
-      padding: 6px 10px;
-      border-radius: 6px;
-      cursor: pointer;
-    }
-
-    .tab:hover { color: var(--ink); }
-    .tab.active { background: var(--elev); color: var(--ink); }
-
-    .pane-body {
-      flex: 1;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
-      position: relative;
-    }
-
-    .hidden { display: none !important; }
-
-    /* Chat pane */
     .chat-scroll {
       flex: 1;
       overflow-y: auto;
-      padding: 20px 24px;
+      padding: 28px 24px 16px;
       display: flex;
       flex-direction: column;
-      gap: 16px;
+      align-items: center;
+      gap: 20px;
     }
 
-    .msg {
+    .chat-col {
+      width: 100%;
       max-width: 760px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 18px;
+      flex: 1;
     }
+
+    .empty-state {
+      margin: auto;
+      text-align: center;
+      max-width: 420px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      color: var(--ink-2);
+    }
+
+    .empty-state h2 { margin: 0; font-size: 17px; font-weight: 600; color: var(--ink); letter-spacing: -0.02em; }
+    .empty-state p { margin: 0; font-size: 13.5px; color: var(--ink-3); }
+
+    .msg { display: flex; flex-direction: column; gap: 8px; width: 100%; }
 
     .msg.user {
       align-self: flex-end;
+      width: auto;
+      max-width: 85%;
       background: var(--elev);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      box-shadow: var(--glass-highlight);
+      border-radius: 12px;
       padding: 10px 14px;
-    }
-
-    .msg.assistant {
-      align-self: flex-start;
-      width: 100%;
     }
 
     .msg-meta {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-size: 11.5px;
+      font-size: 12px;
       color: var(--ink-3);
     }
 
-    .msg-body {
-      white-space: pre-wrap;
-      word-break: break-word;
-      font-size: 13.5px;
-      line-height: 1.6;
-    }
+    .live-pill { display: inline-flex; align-items: center; gap: 7px; color: var(--ink-2); }
+    .msg-body { white-space: pre-wrap; word-break: break-word; font-size: 13.5px; line-height: 1.65; }
 
-    .md-body {
-      white-space: normal;
-      word-break: break-word;
-      font-size: 13.5px;
-      line-height: 1.65;
-      color: var(--ink);
-    }
-
-    .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
-      margin: 18px 0 8px;
-      font-weight: 600;
-      letter-spacing: -0.015em;
-      color: var(--ink);
-    }
-    .md-body h1 { font-size: 19px; }
-    .md-body h2 { font-size: 16px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
-    .md-body h3 { font-size: 14.5px; }
+    .md-body { white-space: normal; word-break: break-word; font-size: 13.5px; line-height: 1.65; color: var(--ink); }
+    .md-body h1, .md-body h2, .md-body h3, .md-body h4 { margin: 16px 0 8px; font-weight: 600; letter-spacing: -0.015em; }
+    .md-body h1 { font-size: 18px; }
+    .md-body h2 { font-size: 15.5px; border-bottom: 1px solid var(--border); padding-bottom: 5px; }
+    .md-body h3 { font-size: 14px; }
     .md-body p { margin: 0 0 10px; }
     .md-body ul, .md-body ol { margin: 0 0 12px; padding-left: 20px; }
     .md-body li { margin: 4px 0; }
-    .md-body hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
+    .md-body hr { border: 0; border-top: 1px solid var(--border); margin: 14px 0; }
     .md-body strong { color: #ffffff; font-weight: 600; }
-    .md-body blockquote {
-      margin: 10px 0;
-      padding: 6px 12px;
-      border-left: 2px solid var(--border-strong);
-      color: var(--ink-2);
-    }
-    .md-body code {
-      font-family: var(--font-mono);
-      font-size: 12px;
-      background: rgba(255, 255, 255, 0.06);
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      padding: 1px 5px;
-    }
-    .md-body pre {
-      margin: 10px 0 12px;
-      padding: 12px 14px;
-      background: rgba(9, 10, 14, 0.72);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      overflow-x: auto;
-    }
-    .md-body pre code {
-      background: transparent;
-      border: 0;
-      padding: 0;
-      font-size: 12px;
-    }
-    .md-body table {
-      width: 100%;
-      border-collapse: collapse;
-      margin: 12px 0 14px;
-      font-size: 12.5px;
-      background: rgba(12, 14, 19, 0.45);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      overflow: hidden;
-    }
-    .md-body th, .md-body td {
-      text-align: left;
-      padding: 8px 10px;
-      border-bottom: 1px solid var(--border);
-      vertical-align: top;
-    }
-    .md-body th {
-      background: rgba(255, 255, 255, 0.04);
-      font-weight: 600;
-      color: var(--ink);
-    }
+    .md-body blockquote { margin: 10px 0; padding: 6px 12px; border-left: 2px solid var(--border-strong); color: var(--ink-2); }
+    .md-body code { font-family: var(--font-mono); font-size: 12px; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; }
+    .md-body pre { margin: 10px 0 12px; padding: 12px 14px; background: rgba(9, 10, 14, 0.72); border: 1px solid var(--border); border-radius: 8px; overflow-x: auto; }
+    .md-body pre code { background: transparent; border: 0; padding: 0; }
+    .md-body table { width: 100%; border-collapse: collapse; margin: 10px 0 14px; font-size: 12.5px; background: rgba(12, 14, 19, 0.45); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+    .md-body th, .md-body td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    .md-body th { background: rgba(255, 255, 255, 0.04); font-weight: 600; }
     .md-body tr:last-child td { border-bottom: 0; }
-
-    .doc-preview {
-      flex: 1;
-      overflow-y: auto;
-      padding: 18px 22px;
-      background: var(--elev);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-    }
-
-    .live-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      font-size: 12px;
-      color: var(--ink-2);
-    }
-
-    @keyframes pulseDot {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.35; transform: scale(0.82); }
-    }
-
-    .dot.pulsing {
-      background: var(--green);
-      animation: pulseDot 1.1s ease-in-out infinite;
-    }
 
     details.thinking-box {
       background: rgba(12, 14, 19, 0.55);
@@ -479,12 +325,7 @@
       color: var(--ink-2);
     }
 
-    details.thinking-box summary {
-      cursor: pointer;
-      color: var(--ink-3);
-      font-weight: 500;
-      user-select: none;
-    }
+    details.thinking-box summary { cursor: pointer; color: var(--ink-3); font-weight: 500; user-select: none; }
 
     .thinking-body {
       margin-top: 8px;
@@ -494,15 +335,11 @@
       color: var(--ink-3);
       white-space: pre-wrap;
       word-break: break-word;
-      max-height: 180px;
+      max-height: 200px;
       overflow-y: auto;
     }
 
-    .tool-chips {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
+    .tool-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 
     .tool-chip {
       display: inline-flex;
@@ -518,19 +355,24 @@
       cursor: pointer;
     }
 
-    .tool-chip.err {
-      background: rgba(239, 68, 68, 0.12);
-      border-color: rgba(239, 68, 68, 0.35);
-      color: #fca5a5;
+    .tool-chip.err { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.35); color: #fca5a5; }
+
+    .composer-wrap {
+      padding: 12px 24px 18px;
+      display: flex;
+      justify-content: center;
     }
 
     .composer {
-      border-top: 1px solid var(--border);
+      width: 100%;
+      max-width: 760px;
       background: var(--panel);
       backdrop-filter: var(--glass-blur);
       -webkit-backdrop-filter: var(--glass-blur);
+      border: 1px solid var(--border-strong);
       box-shadow: var(--glass-highlight);
-      padding: 12px 16px;
+      border-radius: 12px;
+      padding: 10px 12px;
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -538,78 +380,28 @@
 
     .composer textarea {
       width: 100%;
+      background: transparent;
+      border: 0;
       resize: none;
-      min-height: 54px;
+      min-height: 48px;
       max-height: 160px;
-      padding: 10px 12px;
+      padding: 4px 2px;
       font-size: 13.5px;
       line-height: 1.5;
     }
+
+    .composer textarea:focus { outline: none; border: 0; }
 
     .composer-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 8px;
       font-size: 12px;
       color: var(--ink-3);
     }
 
-    /* Terminal pane */
-    .term-wrap {
-      flex: 1;
-      min-height: 0;
-      padding: 10px 12px;
-      background: #09090b;
-      display: flex;
-      flex-direction: column;
-    }
-
-    #terminal-mount {
-      flex: 1;
-      min-height: 0;
-      width: 100%;
-    }
-
-    .empty-state {
-      margin: auto;
-      text-align: center;
-      max-width: 380px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 10px;
-      color: var(--ink-2);
-    }
-
-    .empty-state h3 {
-      margin: 0;
-      font-size: 15px;
-      font-weight: 600;
-      color: var(--ink);
-    }
-
-    /* Document pane */
-    .doc-wrap {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      padding: 14px 16px;
-      gap: 10px;
-    }
-
-    .doc-editor {
-      flex: 1;
-      width: 100%;
-      font-family: var(--font-mono);
-      font-size: 12.5px;
-      line-height: 1.6;
-      padding: 14px;
-      resize: none;
-    }
-
-    /* Right inspector */
+    /* Right Inspector: Swarm | Files | Board */
     .inspector {
       background: var(--panel);
       backdrop-filter: var(--glass-blur);
@@ -620,14 +412,43 @@
       min-height: 0;
     }
 
+    .pane-tabs {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 42px;
+      padding: 0 12px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .tab-group { display: flex; gap: 4px; }
+
+    .tab {
+      border: 0;
+      background: transparent;
+      color: var(--ink-2);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .tab:hover { color: var(--ink); }
+    .tab.active { background: var(--elev); color: var(--ink); }
+
     .insp-body {
       flex: 1;
       overflow-y: auto;
       padding: 14px;
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      gap: 12px;
     }
+
+    .hidden { display: none !important; }
 
     .graph-box {
       background: var(--elev);
@@ -637,40 +458,46 @@
       padding: 10px;
     }
 
-    #swarm-graph {
-      width: 100%;
-      height: 170px;
-      display: block;
-    }
+    #swarm-graph { width: 100%; height: 164px; display: block; }
 
-    .agent-card {
+    .agent-card, .file-card {
       background: var(--elev);
       border: 1px solid var(--border);
       box-shadow: var(--glass-highlight);
-      border-radius: 10px;
+      border-radius: 9px;
       padding: 10px 12px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
       cursor: pointer;
+      text-align: left;
+      color: var(--ink);
+      font: inherit;
+      width: 100%;
     }
 
-    .agent-card:hover { border-color: var(--border-strong); }
-    .agent-card.selected { border-color: var(--border-strong); }
+    .agent-card:hover, .file-card:hover { border-color: var(--border-strong); }
+    .agent-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .agent-name { display: flex; align-items: center; gap: 7px; font-family: var(--font-mono); font-size: 12.5px; font-weight: 500; }
+    .agent-sub { font-size: 11.5px; color: var(--ink-3); font-family: var(--font-mono); }
+    .agent-log { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-2); background: rgba(9, 10, 14, 0.55); border: 1px solid var(--border); border-radius: 5px; padding: 5px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+    .room-tag { font-family: var(--font-mono); font-size: 11px; color: var(--ink-3); }
+
+    /* Slide-over Drawers (Subagent & File) */
     .drawer {
       position: fixed;
       top: 48px;
       right: 0;
       bottom: 0;
-      width: 400px;
-      max-width: 94vw;
+      width: 460px;
+      max-width: 95vw;
       z-index: 30;
-      background: rgba(15, 17, 23, 0.86);
+      background: rgba(15, 17, 23, 0.88);
       backdrop-filter: blur(28px) saturate(150%);
       -webkit-backdrop-filter: blur(28px) saturate(150%);
       border-left: 1px solid var(--border-strong);
-      box-shadow: var(--glass-highlight), -16px 0 48px rgba(0, 0, 0, 0.5);
+      box-shadow: var(--glass-highlight), -16px 0 48px rgba(0, 0, 0, 0.55);
       display: flex;
       flex-direction: column;
       transform: translateX(100%);
@@ -683,34 +510,14 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 14px 16px;
+      padding: 13px 16px;
       border-bottom: 1px solid var(--border);
+      gap: 10px;
     }
 
-    .drawer-title {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-family: var(--font-mono);
-      font-size: 13.5px;
-      font-weight: 600;
-    }
-
-    .drawer-body {
-      flex: 1;
-      overflow-y: auto;
-      padding: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-
-    .drawer-sec h4 {
-      margin: 0 0 6px;
-      font-size: 12px;
-      font-weight: 500;
-      color: var(--ink-3);
-    }
+    .drawer-title { display: flex; align-items: center; gap: 8px; font-family: var(--font-mono); font-size: 13px; font-weight: 600; min-width: 0; }
+    .drawer-body { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+    .drawer-sec h4 { margin: 0 0 6px; font-size: 12px; font-weight: 500; color: var(--ink-3); }
 
     .drawer-box {
       background: rgba(9, 10, 14, 0.65);
@@ -724,104 +531,14 @@
       word-break: break-word;
     }
 
-    .drawer-box.mono {
-      font-family: var(--font-mono);
-      font-size: 11.5px;
-      color: var(--ink-2);
-      max-height: 260px;
-      overflow-y: auto;
-    }
+    .drawer-box.mono { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-2); max-height: 300px; overflow-y: auto; }
+    .drawer-foot { padding: 12px 16px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 8px; }
 
-    .drawer-foot {
-      padding: 12px 16px;
-      border-top: 1px solid var(--border);
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
-
-    .agent-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .agent-name {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      font-family: var(--font-mono);
-      font-size: 12.5px;
-      font-weight: 500;
-    }
-
-    .agent-sub {
-      font-size: 11.5px;
-      color: var(--ink-3);
-      font-family: var(--font-mono);
-    }
-
-    .agent-log {
-      font-family: var(--font-mono);
-      font-size: 11.5px;
-      color: var(--ink-2);
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 6px 8px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .diff-pre {
-      margin: 0;
-      font-family: var(--font-mono);
-      font-size: 11.5px;
-      line-height: 1.55;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px;
-      overflow-x: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
+    #drawer-term-mount { flex: 1; min-height: 280px; background: #09090b; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }
 
     .diff-add { color: #86efac; }
     .diff-del { color: #fca5a5; }
     .diff-hunk { color: #93c5fd; }
-
-    /* Modal */
-    .modal-bg {
-      position: fixed;
-      inset: 0;
-      background: rgba(5, 7, 11, 0.56);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
-      display: grid;
-      place-items: center;
-      z-index: 40;
-    }
-
-    .modal {
-      width: 380px;
-      max-width: 92vw;
-      background: rgba(20, 23, 30, 0.78);
-      backdrop-filter: blur(28px) saturate(150%);
-      -webkit-backdrop-filter: blur(28px) saturate(150%);
-      border: 1px solid var(--border-strong);
-      box-shadow: var(--glass-highlight), 0 24px 60px rgba(0, 0, 0, 0.45);
-      border-radius: 12px;
-      padding: 18px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-
-    .modal h3 { margin: 0; font-size: 14.5px; font-weight: 600; }
-    .field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--ink-2); }
 
     .toast {
       position: fixed;
@@ -829,7 +546,7 @@
       bottom: 16px;
       z-index: 50;
       padding: 8px 13px;
-      background: var(--elev);
+      background: rgba(24, 27, 35, 0.92);
       border: 1px solid var(--border-strong);
       border-radius: 8px;
       font-size: 12.5px;
@@ -841,8 +558,8 @@
 
     .toast.show { opacity: 1; }
 
-    @media (max-width: 1060px) {
-      .grid { grid-template-columns: 210px 1fr; }
+    @media (max-width: 980px) {
+      .grid { grid-template-columns: 190px 1fr; }
       .inspector { display: none; }
     }
   </style>
@@ -853,94 +570,44 @@
       <div class="brand">
         <div class="brand-mark">KF</div>
         <h1>Kayne's Factory</h1>
-        <span class="crumb" id="active-crumb">Workspace</span>
+        <span class="crumb" id="session-crumb">Coordinator 1</span>
       </div>
       <div class="top-actions">
-        <div class="seg" role="group" aria-label="Worker mode">
+        <div class="seg" role="group" aria-label="Coordinator mode">
           <button type="button" id="mode-light" class="active">Light</button>
           <button type="button" id="mode-overnight">Overnight</button>
         </div>
         <select id="model-select" aria-label="Local model"></select>
-        <button type="button" id="new-worker-btn" class="btn primary">New worker</button>
       </div>
     </header>
 
     <div class="grid">
       <aside class="sidebar">
-        <div class="side-group">
-          <div class="side-head">
-            <span>Sessions</span>
-            <button type="button" id="new-session-btn" class="btn ghost sm">+ New</button>
-          </div>
-          <div id="sessions-list"></div>
-        </div>
-
-        <div class="side-group">
-          <div class="side-head">
-            <span>Rooms</span>
-            <button type="button" id="new-item-btn" class="btn ghost sm">+ Item</button>
-          </div>
-          <div id="rooms-tree"></div>
-        </div>
-
-        <div class="side-group">
-          <div class="side-head">
-            <span>Swarm</span>
-            <span id="worker-count">0</span>
-          </div>
-          <div id="workers-list"></div>
-        </div>
+        <button type="button" id="new-session-btn" class="new-session-btn">+ New session</button>
+        <div class="sessions-list" id="sessions-list"></div>
       </aside>
 
       <main class="center">
-        <div class="pane-tabs">
-          <div class="tab-group">
-            <button type="button" class="tab active" data-pane="chat">Chat</button>
-            <button type="button" class="tab" data-pane="terminal">Terminal</button>
-            <button type="button" class="tab" data-pane="document">Document</button>
-          </div>
-          <div id="center-actions"></div>
-        </div>
-
-        <div class="pane-body" id="pane-chat">
-          <div class="chat-scroll" id="chat-messages">
+        <div class="chat-scroll" id="chat-messages">
+          <div class="chat-col" id="chat-col">
             <div class="empty-state" id="chat-empty">
-              <h3>Prompt your local factory</h3>
-              <p>Select any file in Ideas, Research, Experiments, or Projects to load it as context, or spawn a sandboxed worker to execute code in parallel.</p>
+              <h2>What should this Coordinator work on?</h2>
+              <p>Each session runs continuously until finished, spawning sandboxed swarms in Light or Overnight mode and coordinating on the shared Board.</p>
             </div>
           </div>
+        </div>
+
+        <div class="composer-wrap">
           <div class="composer">
-            <textarea id="chat-input" placeholder="Ask your local model to ideate, research, or plan... (Enter to send, Shift+Enter for newline)"></textarea>
+            <textarea id="chat-input" placeholder="Give the Coordinator a research or ideation goal... (Enter to send, Shift+Enter for newline)"></textarea>
             <div class="composer-bar">
-              <span id="chat-context-label">No room file attached</span>
-              <div style="display:flex; gap:8px;">
+              <span id="context-pill">No file attached</span>
+              <div style="display:flex; gap:6px;">
                 <button type="button" id="compact-chat-btn" class="btn ghost sm">Compact</button>
                 <button type="button" id="clear-chat-btn" class="btn ghost sm">Clear</button>
                 <button type="button" id="send-chat-btn" class="btn primary sm">Send</button>
               </div>
             </div>
-          </div>
-        </div>
-
-        <div class="pane-body hidden" id="pane-terminal">
-          <div class="term-wrap">
-            <div class="empty-state" id="term-empty">
-              <h3>No live worker terminal selected</h3>
-              <p>Spawn a sandboxed worker to drive OpenCode directly in this terminal.</p>
-              <button type="button" id="term-spawn-cta" class="btn primary">Spawn worker</button>
-            </div>
-            <div id="terminal-mount" class="hidden"></div>
-          </div>
-        </div>
-
-        <div class="pane-body hidden" id="pane-document">
-          <div class="doc-wrap">
-            <div class="empty-state" id="doc-empty">
-              <h3>Select a room item</h3>
-              <p>Click any file under Ideas, Research, Experiments, or Projects in the sidebar to read or edit it.</p>
-            </div>
-            <textarea id="doc-editor" class="doc-editor hidden" spellcheck="false"></textarea>
-            <div id="doc-preview" class="doc-preview md-body hidden"></div>
           </div>
         </div>
       </main>
@@ -949,17 +616,21 @@
         <div class="pane-tabs">
           <div class="tab-group">
             <button type="button" class="tab active" data-insp="swarm">Swarm</button>
+            <button type="button" class="tab" data-insp="files">Files</button>
             <button type="button" class="tab" data-insp="board">Board</button>
-            <button type="button" class="tab" data-insp="diff">Diff</button>
           </div>
           <button type="button" id="refresh-btn" class="btn ghost sm">Refresh</button>
         </div>
 
         <div class="insp-body" id="insp-swarm">
           <div class="graph-box">
-            <svg id="swarm-graph" viewBox="0 0 320 170" role="img" aria-label="Live subagent swarm topology"></svg>
+            <svg id="swarm-graph" viewBox="0 0 320 164" role="img" aria-label="Live subagent swarm topology"></svg>
           </div>
           <div id="agent-cards" style="display:flex; flex-direction:column; gap:8px;"></div>
+        </div>
+
+        <div class="insp-body hidden" id="insp-files">
+          <div id="files-list" style="display:flex; flex-direction:column; gap:8px;"></div>
         </div>
 
         <div class="insp-body hidden" id="insp-board">
@@ -968,63 +639,27 @@
             <button type="button" id="board-post-btn" class="btn primary sm">Post</button>
             <button type="button" id="board-compact-btn" class="btn ghost sm">Compact</button>
           </div>
-          <div id="board-view" class="md-body" style="flex:1; overflow-y:auto; background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:12px;"></div>
-        </div>
-
-        <div class="insp-body hidden" id="insp-diff">
-          <div id="diff-actions" style="display:flex; gap:8px;"></div>
-          <div id="diff-view" class="diff-pre">Select a worker to inspect its branch diff.</div>
+          <div id="board-view" class="md-body" style="flex:1; overflow-y:auto; background:rgba(9,10,14,0.55); border:1px solid var(--border); border-radius:8px; padding:12px;"></div>
         </div>
       </aside>
     </div>
   </div>
 
-  <div class="modal-bg hidden" id="spawn-modal">
-    <div class="modal">
-      <h3>Spawn sandboxed worker</h3>
-      <label class="field">
-        Worker name
-        <input type="text" id="modal-worker-name" placeholder="research-1">
-      </label>
-      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
-        <button type="button" id="modal-cancel" class="btn ghost">Cancel</button>
-        <button type="button" id="modal-confirm" class="btn primary">Spawn</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="modal-bg hidden" id="item-modal">
-    <div class="modal">
-      <h3>New room item</h3>
-      <label class="field">
-        Room
-        <select id="item-room">
-          <option value="ideas">Ideas</option>
-          <option value="research">Research</option>
-          <option value="experiments">Experiments</option>
-          <option value="projects">Projects</option>
-        </select>
-      </label>
-      <label class="field">
-        File path
-        <input type="text" id="item-path" placeholder="local-rag-notes.md">
-      </label>
-      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
-        <button type="button" id="item-cancel" class="btn ghost">Cancel</button>
-        <button type="button" id="item-confirm" class="btn primary">Create</button>
-      </div>
-    </div>
-  </div>
-
+  <!-- Subagent detail drawer -->
   <aside class="drawer" id="agent-drawer" aria-label="Subagent details">
     <div class="drawer-head">
       <div class="drawer-title">
         <span class="dot" id="drawer-dot"></span>
         <span id="drawer-name">worker</span>
       </div>
-      <button type="button" id="drawer-close" class="btn ghost sm">Close</button>
+      <div style="display:flex; gap:6px;">
+        <button type="button" id="drawer-tab-info" class="btn sm">Progress</button>
+        <button type="button" id="drawer-tab-term" class="btn ghost sm">Terminal</button>
+        <button type="button" id="drawer-tab-diff" class="btn ghost sm">Diff</button>
+        <button type="button" id="drawer-close" class="btn ghost sm">Close</button>
+      </div>
     </div>
-    <div class="drawer-body">
+    <div class="drawer-body" id="drawer-info-pane">
       <div class="drawer-sec">
         <h4>Status</h4>
         <div class="drawer-box mono" id="drawer-meta"></div>
@@ -1034,169 +669,76 @@
         <div class="drawer-box" id="drawer-task"></div>
       </div>
       <div class="drawer-sec">
-        <h4>Live progress</h4>
+        <h4>Live progress and reasoning</h4>
         <div class="drawer-box mono" id="drawer-progress"></div>
       </div>
     </div>
+    <div class="drawer-body hidden" id="drawer-term-pane">
+      <div id="drawer-term-mount"></div>
+    </div>
+    <div class="drawer-body hidden" id="drawer-diff-pane">
+      <div class="drawer-box mono" id="drawer-diff-view" style="max-height:none; flex:1;"></div>
+    </div>
     <div class="drawer-foot" id="drawer-actions"></div>
+  </aside>
+
+  <!-- File reader / editor drawer -->
+  <aside class="drawer" id="file-drawer" aria-label="File viewer">
+    <div class="drawer-head">
+      <div class="drawer-title">
+        <span class="truncate" id="file-drawer-title">file.md</span>
+      </div>
+      <div style="display:flex; gap:6px;">
+        <button type="button" id="file-attach-btn" class="btn ghost sm">Attach</button>
+        <button type="button" id="file-edit-toggle" class="btn ghost sm">Edit</button>
+        <button type="button" id="file-save-btn" class="btn primary sm hidden">Save</button>
+        <button type="button" id="file-drawer-close" class="btn ghost sm">Close</button>
+      </div>
+    </div>
+    <div class="drawer-body">
+      <div id="file-preview" class="md-body"></div>
+      <textarea id="file-editor" class="drawer-box mono hidden" style="flex:1; max-height:none; resize:none;" spellcheck="false"></textarea>
+    </div>
   </aside>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script>
     const TOKEN = document.querySelector('meta[name="factory-token"]')?.content || "";
-    const ROOM_LABELS = { ideas: "Ideas", research: "Research", experiments: "Experiments", projects: "Projects" };
+    const SESSIONS_STORAGE_KEY = "kaynes_factory_sessions_v1";
+    const LEGACY_CHAT_KEY = "kaynes_factory_chat_v1";
     const MODE_DEFAULTS = {
       light: "ollama/huihui_ai/qwen3.5-abliterated:9b",
       overnight: "ollama/huihui_ai/qwen3-coder-abliterated:30b"
     };
 
-    let state = { rooms: {}, workers: [], live_sessions: [], models: [] };
+    let state = { rooms: {}, workers: [], live_sessions: [], models: [], active_coordinator: null };
     let mode = "light";
-    let activePane = "chat";
     let activeInsp = "swarm";
-    let docPreviewMode = true;
-    let activeFile = null; // { room, path }
-    let activeWorker = null;
-    let drawerWorker = null;
-    const CHAT_STORAGE_KEY = "kaynes_factory_chat_v1";
-    const SESSIONS_STORAGE_KEY = "kaynes_factory_sessions_v1";
     let sessions = [];
     let currentSessionId = null;
     let chatHistory = [];
+    let attachedFile = null;
     let chatStreaming = false;
     let chatAbort = null;
     let autoScrollChat = true;
-    let expandedRooms = { ideas: true, research: true, experiments: true, projects: true };
 
-    function makeSession(title = "New coordinator", messages = []) {
-      return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages };
-    }
+    let drawerWorker = null;
+    let drawerView = "info";
+    let drawerFile = null;
+    let fileEditing = false;
 
-    function currentSession() {
-      return sessions.find(s => s.id === currentSessionId) || sessions[0];
-    }
-
-    function persistChat() {
-      try {
-        const s = currentSession();
-        if (s) {
-          s.messages = chatHistory.slice(-60);
-          if (s.title === "New coordinator" && chatHistory.length) {
-            const firstUser = chatHistory.find(m => m.role === "user");
-            if (firstUser) s.title = firstUser.content.trim().slice(0, 28) || "Coordinator";
-          }
-        }
-        localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions }));
-      } catch {}
-      renderSessions();
-    }
-
-    function renderChatMessages() {
-      const scroller = document.getElementById("chat-messages");
-      scroller.querySelectorAll(".msg").forEach(m => m.remove());
-      const empty = document.getElementById("chat-empty");
-      if (!chatHistory.length) {
-        empty.classList.remove("hidden");
-        return;
-      }
-      empty.classList.add("hidden");
-      for (const m of chatHistory) {
-        if (m.role === "user") {
-          appendChatBubble("user", m.content);
-        } else {
-          const slot = appendChatBubble("assistant", m.content);
-          slot.dot.classList.remove("pulsing");
-          slot.statusText.textContent = "Saved";
-          slot.rawText = m.content;
-          renderMarkdownInto(slot.body, m.content);
-          if (m.content) slot.saveBtn.classList.remove("hidden");
-        }
-      }
-    }
-
-    function switchSession(id) {
-      if (chatStreaming) {
-        notify("Stop the active Coordinator before switching sessions");
-        return;
-      }
-      const target = sessions.find(s => s.id === id);
-      if (!target) return;
-      currentSessionId = target.id;
-      chatHistory = [...(target.messages || [])];
-      persistChat();
-      renderChatMessages();
-      switchPane("chat");
-    }
-
-    function renderSessions() {
-      const list = document.getElementById("sessions-list");
-      if (!list) return;
-      list.innerHTML = "";
-      for (const s of sessions) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "worker-item" + (s.id === currentSessionId ? " active" : "");
-        const title = document.createElement("span");
-        title.className = "file-name";
-        title.style.fontFamily = "var(--font-sans)";
-        title.textContent = s.title;
-        const dot = document.createElement("span");
-        const isRunningHere = (chatStreaming && s.id === currentSessionId) || state.active_coordinator === s.id;
-        dot.className = "dot" + (isRunningHere ? " pulsing" : "");
-        btn.append(title, dot);
-        btn.onclick = () => switchSession(s.id);
-        list.appendChild(btn);
-      }
-    }
-
-    function restoreChat() {
-      try {
-        const raw = localStorage.getItem(SESSIONS_STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed.sessions) && parsed.sessions.length) {
-            sessions = parsed.sessions;
-            currentSessionId = parsed.currentSessionId || sessions[0].id;
-          }
-        }
-        if (!sessions.length) {
-          // Migrate legacy single-chat history if present
-          let legacy = [];
-          const oldRaw = localStorage.getItem(CHAT_STORAGE_KEY);
-          if (oldRaw) {
-            const old = JSON.parse(oldRaw);
-            if (Array.isArray(old)) {
-              legacy = old.filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string");
-            }
-          }
-          const s = makeSession(legacy.length ? legacy[0].content.trim().slice(0, 28) : "Coordinator 1", legacy);
-          sessions = [s];
-          currentSessionId = s.id;
-        }
-      } catch {
-        const s = makeSession("Coordinator 1", []);
-        sessions = [s];
-        currentSessionId = s.id;
-      }
-      const cur = currentSession();
-      chatHistory = [...(cur.messages || [])];
-      renderSessions();
-      renderChatMessages();
-    }
+    let term = null;
+    let fitAddon = null;
+    let termWs = null;
 
     const chatScroller = document.getElementById("chat-messages");
     chatScroller.addEventListener("scroll", () => {
       autoScrollChat = (chatScroller.scrollHeight - chatScroller.scrollTop - chatScroller.clientHeight) < 48;
     }, { passive: true });
-
     function maybeScrollChat() {
       if (autoScrollChat) chatScroller.scrollTop = chatScroller.scrollHeight;
     }
-
-    let term = null;
-    let fitAddon = null;
-    let termWs = null;
 
     const toastEl = document.getElementById("toast");
     let toastTimer = null;
@@ -1218,45 +760,6 @@
       return data;
     }
 
-    function setMode(next) {
-      mode = next;
-      document.getElementById("mode-light").classList.toggle("active", mode === "light");
-      document.getElementById("mode-overnight").classList.toggle("active", mode === "overnight");
-      const sel = document.getElementById("model-select");
-      if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) sel.value = MODE_DEFAULTS[mode];
-    }
-
-    function switchPane(pane) {
-      activePane = pane;
-      document.querySelectorAll(".tab[data-pane]").forEach(b => b.classList.toggle("active", b.dataset.pane === pane));
-      ["chat", "terminal", "document"].forEach(p => {
-        document.getElementById(`pane-${p}`).classList.toggle("hidden", p !== pane);
-      });
-      renderCenterActions();
-      if (pane === "terminal" && fitAddon) setTimeout(() => fitAddon.fit(), 30);
-    }
-
-    function switchInsp(insp) {
-      activeInsp = insp;
-      document.querySelectorAll(".tab[data-insp]").forEach(b => b.classList.toggle("active", b.dataset.insp === insp));
-      document.getElementById("insp-swarm").classList.toggle("hidden", insp !== "swarm");
-      document.getElementById("insp-board").classList.toggle("hidden", insp !== "board");
-      document.getElementById("insp-diff").classList.toggle("hidden", insp !== "diff");
-      if (insp === "board") loadBoard();
-      if (insp === "diff" && activeWorker) loadDiff(activeWorker);
-    }
-
-    async function loadBoard() {
-      const box = document.getElementById("board-view");
-      try {
-        const res = await fetch("/api/board");
-        const data = await res.json();
-        renderMarkdownInto(box, data.content || "No swarm messages yet. Workers and the Coordinator post shared updates here.");
-      } catch {
-        box.textContent = "Unable to load message board.";
-      }
-    }
-
     function renderMarkdownInto(el, raw) {
       if (window.marked && window.DOMPurify) {
         el.className = "md-body";
@@ -1267,539 +770,182 @@
       }
     }
 
-    function syncDocView() {
-      const ed = document.getElementById("doc-editor");
-      const pv = document.getElementById("doc-preview");
-      if (!activeFile) return;
-      const isMd = activeFile.path.toLowerCase().endsWith(".md");
-      if (isMd && docPreviewMode) {
-        ed.classList.add("hidden");
-        pv.classList.remove("hidden");
-        renderMarkdownInto(pv, ed.value);
-        pv.classList.add("doc-preview");
-      } else {
-        pv.classList.add("hidden");
-        ed.classList.remove("hidden");
-      }
-    }
-
-    function renderCenterActions() {
-      const box = document.getElementById("center-actions");
-      box.innerHTML = "";
-      if (activePane === "document" && activeFile) {
-        if (activeFile.path.toLowerCase().endsWith(".md")) {
-          const toggleBtn = document.createElement("button");
-          toggleBtn.type = "button";
-          toggleBtn.className = "btn ghost sm";
-          toggleBtn.textContent = docPreviewMode ? "Edit" : "Preview";
-          toggleBtn.style.marginRight = "6px";
-          toggleBtn.onclick = () => { docPreviewMode = !docPreviewMode; syncDocView(); renderCenterActions(); };
-          box.appendChild(toggleBtn);
-        }
-        const saveBtn = document.createElement("button");
-        saveBtn.type = "button";
-        saveBtn.className = "btn primary sm";
-        saveBtn.textContent = "Save file";
-        saveBtn.onclick = saveActiveDocument;
-        box.appendChild(saveBtn);
-      } else if (activePane === "terminal" && activeWorker) {
-        const stopBtn = document.createElement("button");
-        stopBtn.type = "button";
-        stopBtn.className = "btn danger sm";
-        stopBtn.textContent = "Stop worker";
-        stopBtn.onclick = () => stopWorker(activeWorker);
-        box.appendChild(stopBtn);
-      }
-    }
-
-    async function fetchState() {
-      try {
-        const res = await fetch("/api/state");
-        if (!res.ok) return;
-        state = await res.json();
-      } catch {
-        return;
-      }
-
+    function setMode(next) {
+      mode = next;
+      document.getElementById("mode-light").classList.toggle("active", mode === "light");
+      document.getElementById("mode-overnight").classList.toggle("active", mode === "overnight");
       const sel = document.getElementById("model-select");
-      const prev = sel.value;
-      if (!sel.options.length) {
-        for (const m of state.models) {
-          const opt = document.createElement("option");
-          opt.value = m.id;
-          opt.textContent = m.name.replace(" (Local)", "");
-          sel.appendChild(opt);
-        }
-        if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) sel.value = MODE_DEFAULTS[mode];
-      } else if (prev) {
-        sel.value = prev;
-      }
-
-      renderSessions();
-      renderSidebar();
-      renderSwarmGraph();
-      renderAgentCards();
-      if (drawerWorker) renderDrawer(drawerWorker);
-      if (activeInsp === "board") loadBoard();
+      if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) sel.value = MODE_DEFAULTS[mode];
     }
 
-    function renderSidebar() {
-      const tree = document.getElementById("rooms-tree");
-      tree.innerHTML = "";
-      for (const room of Object.keys(ROOM_LABELS)) {
-        const files = state.rooms[room] || [];
-        const block = document.createElement("div");
-        block.className = "room-block";
+    function switchInsp(insp) {
+      activeInsp = insp;
+      document.querySelectorAll(".tab[data-insp]").forEach(b => b.classList.toggle("active", b.dataset.insp === insp));
+      ["swarm", "files", "board"].forEach(k => {
+        document.getElementById(`insp-${k}`).classList.toggle("hidden", k !== insp);
+      });
+      if (insp === "board") loadBoard();
+    }
 
-        const row = document.createElement("button");
-        row.type = "button";
-        row.className = "room-row";
-        const left = document.createElement("span");
-        left.style.display = "inline-flex";
-        left.style.alignItems = "center";
-        left.style.gap = "6px";
-        const chev = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-        chev.setAttribute("width", "12");
-        chev.setAttribute("height", "12");
-        chev.setAttribute("viewBox", "0 0 12 12");
-        chev.setAttribute("fill", "none");
-        chev.style.transform = expandedRooms[room] ? "rotate(90deg)" : "rotate(0deg)";
-        chev.style.transition = "transform 120ms ease";
-        const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        p.setAttribute("d", "M4.5 2.5L8 6L4.5 9.5");
-        p.setAttribute("stroke", "currentColor");
-        p.setAttribute("stroke-width", "1.4");
-        p.setAttribute("stroke-linecap", "round");
-        p.setAttribute("stroke-linejoin", "round");
-        chev.appendChild(p);
-        const lbl = document.createElement("span");
-        lbl.textContent = ROOM_LABELS[room];
-        left.append(chev, lbl);
-        const right = document.createElement("span");
-        right.style.color = "var(--ink-3)";
-        right.style.fontSize = "11.5px";
-        right.textContent = String(files.length);
-        row.append(left, right);
-        row.onclick = () => { expandedRooms[room] = !expandedRooms[room]; renderSidebar(); };
-        block.appendChild(row);
+    // Sessions (1 session = 1 Coordinator)
+    function makeSession(title = "New coordinator", messages = []) {
+      return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages };
+    }
 
-        if (expandedRooms[room] && files.length) {
-          const list = document.createElement("div");
-          list.className = "room-files";
-          for (const f of files) {
-            const btn = document.createElement("button");
-            btn.type = "button";
-            const isAct = activeFile && activeFile.room === room && activeFile.path === f;
-            btn.className = "file-item" + (isAct ? " active" : "");
-            const span = document.createElement("span");
-            span.className = "file-name";
-            span.textContent = f;
-            btn.appendChild(span);
-            btn.onclick = () => selectRoomFile(room, f);
-            list.appendChild(btn);
+    function currentSession() {
+      return sessions.find(s => s.id === currentSessionId) || sessions[0];
+    }
+
+    function persistChat() {
+      try {
+        const s = currentSession();
+        if (s) {
+          s.messages = chatHistory.slice(-60);
+          if ((s.title === "New coordinator" || s.title === "Coordinator 1") && chatHistory.length) {
+            const firstUser = chatHistory.find(m => m.role === "user");
+            if (firstUser) s.title = firstUser.content.trim().slice(0, 30) || "Coordinator";
           }
-          block.appendChild(list);
+          document.getElementById("session-crumb").textContent = s.title;
         }
-        tree.appendChild(block);
-      }
+        localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions }));
+      } catch {}
+      renderSessions();
+    }
 
-      const wList = document.getElementById("workers-list");
-      wList.innerHTML = "";
-      const liveCount = state.live_sessions.filter(s => s.status === "running").length;
-      document.getElementById("worker-count").textContent = `${liveCount} running`;
-
-      const seen = new Set();
-      const combined = [];
-      for (const s of state.live_sessions) {
-        seen.add(s.name);
-        combined.push({ name: s.name, running: s.status === "running", dirty: false });
-      }
-      for (const w of state.workers) {
-        if (seen.has(w.name)) {
-          const item = combined.find(c => c.name === w.name);
-          if (item) item.dirty = w.dirty;
-        } else {
-          combined.push({ name: w.name, running: false, dirty: w.dirty });
-        }
-      }
-
-      for (const item of combined) {
+    function renderSessions() {
+      const list = document.getElementById("sessions-list");
+      list.innerHTML = "";
+      for (const s of sessions) {
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "worker-item" + (activeWorker === item.name ? " active" : "");
-        const nameSpan = document.createElement("span");
-        nameSpan.className = "file-name";
-        nameSpan.textContent = item.name;
-        const dot = document.createElement("span");
-        dot.className = "dot" + (item.running ? " running" : item.dirty ? " dirty" : "");
-        btn.append(nameSpan, dot);
-        btn.onclick = () => selectWorker(item.name, item.running);
-        wList.appendChild(btn);
-      }
-    }
-
-    function renderSwarmGraph() {
-      const svg = document.getElementById("swarm-graph");
-      svg.innerHTML = "";
-      const ns = "http://www.w3.org/2000/svg";
-      const el = (tag, attrs) => {
-        const node = document.createElementNS(ns, tag);
-        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
-        return node;
-      };
-
-      const nodes = state.live_sessions.length
-        ? state.live_sessions.slice(0, 4)
-        : state.workers.slice(0, 4).map(w => ({ name: w.name, status: "idle" }));
-
-      // Coordinator node
-      svg.appendChild(el("rect", { x: 105, y: 12, width: 110, height: 30, rx: 6, fill: "#18181b", stroke: "#3f3f46" }));
-      const cText = el("text", { x: 160, y: 31, "text-anchor": "middle", fill: "#fafafa", "font-size": 11, "font-family": "Inter, sans-serif", "font-weight": 500 });
-      cText.textContent = "Coordinator";
-      svg.appendChild(cText);
-
-      if (!nodes.length) {
-        const hint = el("text", { x: 160, y: 108, "text-anchor": "middle", fill: "#71717a", "font-size": 11.5, "font-family": "Inter, sans-serif" });
-        hint.textContent = "Spawn a worker to visualize live subagents";
-        svg.appendChild(hint);
-        return;
-      }
-
-      const step = 312 / nodes.length;
-      const boxW = Math.min(72, Math.floor(step - 6));
-      nodes.forEach((n, idx) => {
-        const cx = Math.round(4 + step * idx + step / 2);
-        const cy = 122;
-        const isRun = n.status === "running";
-        svg.appendChild(el("path", {
-          d: `M 160 42 C 160 80, ${cx} 74, ${cx} ${cy - 18}`,
-          fill: "none",
-          stroke: isRun ? "#22c55e" : "#27272a",
-          "stroke-width": isRun ? 1.5 : 1
-        }));
-        const nodeGroup = el("g", { style: "cursor:pointer" });
-        nodeGroup.appendChild(el("rect", {
-          x: cx - boxW / 2, y: cy - 18, width: boxW, height: 36, rx: 7,
-          fill: "#111113", stroke: isRun ? "#22c55e" : "#27272a"
-        }));
-        nodeGroup.appendChild(el("circle", { cx: cx - boxW / 2 + 10, cy: cy, r: 3, fill: isRun ? "#22c55e" : "#71717a" }));
-        const t = el("text", { x: cx - boxW / 2 + 18, y: cy + 3.5, "text-anchor": "start", fill: "#fafafa", "font-size": 9.5, "font-family": "JetBrains Mono, monospace" });
-        t.textContent = n.name.length > 7 ? n.name.slice(0, 6) + ".." : n.name;
-        nodeGroup.appendChild(t);
-        nodeGroup.addEventListener("click", () => openAgentDrawer(n.name));
-        svg.appendChild(nodeGroup);
-      });
-    }
-
-    function renderAgentCards() {
-      const box = document.getElementById("agent-cards");
-      box.innerHTML = "";
-      const byName = new Map();
-      for (const w of state.workers) byName.set(w.name, { ...w });
-      for (const s of state.live_sessions) {
-        const prev = byName.get(s.name) || { name: s.name, branch: `worker/${s.name}`, changed_files: 0 };
-        byName.set(s.name, { ...prev, session: s });
-      }
-      const items = [...byName.values()].sort((a, b) => {
-        const aRun = a.session && a.session.status === "running" ? 1 : 0;
-        const bRun = b.session && b.session.status === "running" ? 1 : 0;
-        if (bRun !== aRun) return bRun - aRun;
-        return a.name.localeCompare(b.name);
-      });
-      if (!items.length) {
-        const p = document.createElement("div");
-        p.style.color = "var(--ink-3)";
-        p.style.fontSize = "12.5px";
-        p.textContent = "No active workers. Click New worker in the top bar to start a sandboxed OpenCode agent.";
-        box.appendChild(p);
-        return;
-      }
-
-      for (const item of items) {
-        const sess = item.session;
-        const isRun = sess && sess.status === "running";
-        const card = document.createElement("div");
-        card.className = "agent-card" + (activeWorker === item.name ? " selected" : "");
-        card.onclick = () => openAgentDrawer(item.name);
-
-        const top = document.createElement("div");
-        top.className = "agent-row";
-        const nameBox = document.createElement("div");
-        nameBox.className = "agent-name";
-        const dot = document.createElement("span");
-        dot.className = "dot" + (isRun ? " running" : item.dirty ? " dirty" : "");
-        const nSpan = document.createElement("span");
-        nSpan.textContent = item.name;
-        nameBox.append(dot, nSpan);
-
-        const rightBtns = document.createElement("div");
-        rightBtns.style.display = "flex";
-        rightBtns.style.gap = "4px";
+        btn.className = "session-item" + (s.id === currentSessionId ? " active" : "");
+        const title = document.createElement("span");
+        title.className = "truncate";
+        title.textContent = s.title;
+        const isRun = (chatStreaming && s.id === currentSessionId) || state.active_coordinator === s.id;
+        btn.appendChild(title);
         if (isRun) {
-          const openBtn = document.createElement("button");
-          openBtn.type = "button";
-          openBtn.className = "btn sm";
-          openBtn.textContent = "Terminal";
-          openBtn.onclick = (e) => { e.stopPropagation(); selectWorker(item.name, true); };
-          rightBtns.appendChild(openBtn);
+          const dot = document.createElement("span");
+          dot.className = "dot pulsing";
+          btn.appendChild(dot);
         }
-        const diffBtn = document.createElement("button");
-        diffBtn.type = "button";
-        diffBtn.className = "btn ghost sm";
-        diffBtn.textContent = "Diff";
-        diffBtn.onclick = (e) => { e.stopPropagation(); activeWorker = item.name; switchInsp("diff"); loadDiff(item.name); };
-        rightBtns.appendChild(diffBtn);
-        top.append(nameBox, rightBtns);
-        card.appendChild(top);
-
-        const sub = document.createElement("div");
-        sub.className = "agent-sub";
-        sub.textContent = sess
-          ? `${sess.mode} | ${sess.elapsed_sec}s | ${item.changed_files || 0} changed`
-          : `branch worker/${item.name} | ${item.changed_files || 0} changed`;
-        card.appendChild(sub);
-
-        if (sess && sess.last_line) {
-          const log = document.createElement("div");
-          log.className = "agent-log";
-          log.textContent = sess.last_line;
-          card.appendChild(log);
-        }
-
-        box.appendChild(card);
+        btn.onclick = () => switchSession(s.id);
+        list.appendChild(btn);
       }
     }
 
-    async function selectRoomFile(room, path) {
-      activeFile = { room, path };
-      document.getElementById("active-crumb").textContent = `${room}/${path}`;
-      document.getElementById("chat-context-label").textContent = `Context: ${room}/${path}`;
-      renderSidebar();
+    function switchSession(id) {
+      if (chatStreaming) { notify("Stop the active Coordinator before switching sessions"); return; }
+      const target = sessions.find(s => s.id === id);
+      if (!target) return;
+      currentSessionId = target.id;
+      chatHistory = [...(target.messages || [])];
+      persistChat();
+      renderChatMessages();
+    }
+
+    function restoreChat() {
       try {
-        const res = await fetch(`/api/file?room=${encodeURIComponent(room)}&path=${encodeURIComponent(path)}`);
-        const data = await res.json();
-        if (!res.ok) { notify(data.detail || "Unable to read file"); return; }
-        document.getElementById("doc-empty").classList.add("hidden");
-        const ed = document.getElementById("doc-editor");
-        ed.value = data.content || "";
-        syncDocView();
-        renderCenterActions();
-      } catch {
-        notify("Unable to load file");
-      }
-    }
-
-    async function saveActiveDocument() {
-      if (!activeFile) return;
-      try {
-        const content = document.getElementById("doc-editor").value;
-        const data = await apiPost("/api/file", { room: activeFile.room, path: activeFile.path, content });
-        notify(data.message || "Saved");
-        fetchState();
-      } catch (err) {
-        notify(err.message);
-      }
-    }
-
-    function openAgentDrawer(name) {
-      drawerWorker = name;
-      activeWorker = name;
-      renderDrawer(name);
-      document.getElementById("agent-drawer").classList.add("open");
-      renderSidebar();
-      renderAgentCards();
-    }
-
-    function closeAgentDrawer() {
-      drawerWorker = null;
-      document.getElementById("agent-drawer").classList.remove("open");
-    }
-
-    function renderDrawer(name) {
-      const w = state.workers.find(x => x.name === name);
-      const sess = state.live_sessions.find(x => x.name === name) || (w && w.session);
-      const isRun = sess && sess.status === "running";
-
-      document.getElementById("drawer-name").textContent = name;
-      const dot = document.getElementById("drawer-dot");
-      dot.className = "dot" + (isRun ? " running" : (w && w.dirty ? " dirty" : ""));
-
-      const modelShort = sess?.model ? sess.model.replace("ollama/huihui_ai/", "") : "branch only";
-      const statusStr = sess
-        ? `${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed files)`
-        : `idle | branch: worker/${name} (${w?.changed_files || 0} changed files)`;
-      document.getElementById("drawer-meta").textContent = statusStr;
-
-      document.getElementById("drawer-task").textContent =
-        (sess && sess.task) || (w && w.subject) || "Interactive session (no headless task prompt recorded).";
-
-      const prog = document.getElementById("drawer-progress");
-      prog.textContent = (sess && (sess.recent_output || sess.last_line)) || "No live output yet.";
-      prog.scrollTop = prog.scrollHeight;
-
-      const foot = document.getElementById("drawer-actions");
-      foot.innerHTML = "";
-      if (isRun) {
-        const tBtn = document.createElement("button");
-        tBtn.type = "button";
-        tBtn.className = "btn primary sm";
-        tBtn.textContent = "Open terminal";
-        tBtn.onclick = () => { closeAgentDrawer(); selectWorker(name, true); };
-        const sBtn = document.createElement("button");
-        sBtn.type = "button";
-        sBtn.className = "btn danger sm";
-        sBtn.textContent = "Stop";
-        sBtn.onclick = () => stopWorker(name);
-        foot.append(tBtn, sBtn);
-      }
-      const dBtn = document.createElement("button");
-      dBtn.type = "button";
-      dBtn.className = "btn sm";
-      dBtn.textContent = "Inspect diff";
-      dBtn.onclick = () => { closeAgentDrawer(); activeWorker = name; switchInsp("diff"); loadDiff(name); };
-      const mBtn = document.createElement("button");
-      mBtn.type = "button";
-      mBtn.className = "btn sm";
-      mBtn.textContent = "Merge";
-      mBtn.onclick = async () => {
-        try { const d = await apiPost("/api/merge", { worker: name }); notify(d.message); fetchState(); }
-        catch (e) { notify(e.message); }
-      };
-      foot.append(dBtn, mBtn);
-    }
-
-    document.getElementById("drawer-close").onclick = closeAgentDrawer;
-
-    function selectWorker(name, openTerminal) {
-      activeWorker = name;
-      document.getElementById("active-crumb").textContent = `worker/${name}`;
-      renderSidebar();
-      renderAgentCards();
-      renderCenterActions();
-      if (openTerminal) {
-        switchPane("terminal");
-        attachTerminal(name);
-      }
-      if (activeInsp === "diff") loadDiff(name);
-    }
-
-    function attachTerminal(worker) {
-      if (termWs) { try { termWs.close(); } catch {} termWs = null; }
-      const mount = document.getElementById("terminal-mount");
-      document.getElementById("term-empty").classList.add("hidden");
-      mount.classList.remove("hidden");
-
-      if (!window.Terminal) {
-        mount.textContent = "Terminal renderer failed to load. Check internet connection for xterm.js.";
-        return;
-      }
-
-      if (!term) {
-        term = new Terminal({
-          cursorBlink: true,
-          fontFamily: '"JetBrains Mono", ui-monospace, monospace',
-          fontSize: 12.5,
-          theme: { background: "#09090b", foreground: "#fafafa", cursor: "#fafafa" }
-        });
-        fitAddon = new FitAddon.FitAddon();
-        term.loadAddon(fitAddon);
-        term.open(mount);
-        term.onData(data => {
-          if (termWs && termWs.readyState === WebSocket.OPEN) {
-            termWs.send(JSON.stringify({ type: "input", data }));
+        const raw = localStorage.getItem(SESSIONS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed.sessions) && parsed.sessions.length) {
+            sessions = parsed.sessions;
+            currentSessionId = parsed.currentSessionId || sessions[0].id;
           }
-        });
-        window.addEventListener("resize", () => {
-          if (fitAddon && activePane === "terminal") {
-            fitAddon.fit();
-            if (termWs && termWs.readyState === WebSocket.OPEN) {
-              termWs.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
-            }
-          }
-        });
-      }
-      term.reset();
-      setTimeout(() => fitAddon.fit(), 30);
-
-      const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${location.host}/ws/terminal/${encodeURIComponent(worker)}?token=${encodeURIComponent(TOKEN)}`);
-      termWs = ws;
-      let sawExit = false;
-
-      ws.onopen = () => {
-        if (termWs !== ws) return;
-        fitAddon.fit();
-        ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
-      };
-      ws.onmessage = (ev) => {
-        if (termWs !== ws) return;
-        let msg;
-        try { msg = JSON.parse(ev.data); } catch { return; }
-        if (msg.type === "output") term.write(msg.data);
-        if (msg.type === "exit") {
-          sawExit = true;
-          term.write(`\r\n[worker exited with code ${msg.code}]\r\n`);
         }
-      };
-      ws.onerror = () => {
-        if (termWs !== ws) return;
-        term.write("\r\n[terminal connection error]\r\n");
-      };
-      ws.onclose = (ev) => {
-        if (termWs !== ws || sawExit) return;
-        term.write(`\r\n[disconnected (code ${ev.code})]\r\n`);
-      };
-    }
-
-    async function loadDiff(worker) {
-      const box = document.getElementById("diff-view");
-      const actions = document.getElementById("diff-actions");
-      actions.innerHTML = "";
-      box.textContent = "Loading diff...";
-
-      const mergeBtn = document.createElement("button");
-      mergeBtn.type = "button";
-      mergeBtn.className = "btn primary sm";
-      mergeBtn.textContent = "Merge into main";
-      mergeBtn.onclick = async () => {
-        try { const d = await apiPost("/api/merge", { worker }); notify(d.message); fetchState(); }
-        catch (e) { notify(e.message); }
-      };
-      const cleanBtn = document.createElement("button");
-      cleanBtn.type = "button";
-      cleanBtn.className = "btn danger sm";
-      cleanBtn.textContent = "Clean up";
-      cleanBtn.onclick = async () => {
-        try { const d = await apiPost("/api/cleanup", { worker, force: false }); notify(d.message); fetchState(); }
-        catch (e) { notify(e.message); }
-      };
-      actions.append(mergeBtn, cleanBtn);
-
-      try {
-        const res = await fetch(`/api/diff?worker=${encodeURIComponent(worker)}`);
-        const data = await res.json();
-        if (!res.ok) { box.textContent = data.detail || "No diff available."; return; }
-        box.innerHTML = "";
-        const raw = (data.log ? data.log + "\n" : "") + (data.diff || "No committed diff from main yet.");
-        for (const line of raw.split("\n")) {
-          const div = document.createElement("div");
-          if (line.startsWith("+") && !line.startsWith("+++")) div.className = "diff-add";
-          else if (line.startsWith("-") && !line.startsWith("---")) div.className = "diff-del";
-          else if (line.startsWith("@@")) div.className = "diff-hunk";
-          div.textContent = line;
-          box.appendChild(div);
+        if (!sessions.length) {
+          let legacy = [];
+          const oldRaw = localStorage.getItem(LEGACY_CHAT_KEY);
+          if (oldRaw) {
+            const old = JSON.parse(oldRaw);
+            if (Array.isArray(old)) legacy = old.filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string");
+          }
+          const s = makeSession(legacy.length ? legacy[0].content.trim().slice(0, 30) : "Coordinator 1", legacy);
+          sessions = [s];
+          currentSessionId = s.id;
         }
       } catch {
-        box.textContent = "Unable to load diff.";
+        const s = makeSession("Coordinator 1", []);
+        sessions = [s];
+        currentSessionId = s.id;
       }
+      const cur = currentSession();
+      document.getElementById("session-crumb").textContent = cur.title;
+      chatHistory = [...(cur.messages || [])];
+      renderSessions();
+      renderChatMessages();
+    }
+
+    function renderChatMessages() {
+      const col = document.getElementById("chat-col");
+      col.querySelectorAll(".msg").forEach(m => m.remove());
+      const empty = document.getElementById("chat-empty");
+      if (!chatHistory.length) { empty.classList.remove("hidden"); return; }
+      empty.classList.add("hidden");
+      for (const m of chatHistory) {
+        if (m.role === "user") {
+          appendChatBubble("user", m.content);
+        } else {
+          const slot = appendChatBubble("assistant", m.content);
+          slot.dot.classList.remove("pulsing");
+          slot.statusText.textContent = "Saved";
+          slot.rawText = m.content;
+          renderMarkdownInto(slot.body, m.content);
+        }
+      }
+    }
+
+    function appendChatBubble(role, text) {
+      const wrap = document.createElement("div");
+      wrap.className = `msg ${role}`;
+      const body = document.createElement("div");
+      body.className = "msg-body";
+      body.textContent = text;
+      const col = document.getElementById("chat-col");
+
+      if (role === "assistant") {
+        const meta = document.createElement("div");
+        meta.className = "msg-meta";
+        const pill = document.createElement("span");
+        pill.className = "live-pill";
+        const dot = document.createElement("span");
+        dot.className = "dot pulsing";
+        const label = document.createElement("span");
+        label.textContent = document.getElementById("model-select").selectedOptions[0]?.textContent || "Coordinator";
+        const statusText = document.createElement("span");
+        statusText.style.color = "var(--ink-3)";
+        statusText.textContent = "Starting (0.0s)";
+        pill.append(dot, label, statusText);
+        meta.appendChild(pill);
+
+        const toolsBox = document.createElement("div");
+        toolsBox.className = "tool-chips hidden";
+
+        const thinkBox = document.createElement("details");
+        thinkBox.className = "thinking-box hidden";
+        thinkBox.open = true;
+        const summary = document.createElement("summary");
+        summary.textContent = "Reasoning";
+        const thinkBody = document.createElement("div");
+        thinkBody.className = "thinking-body";
+        thinkBox.append(summary, thinkBody);
+
+        wrap.append(meta, toolsBox, thinkBox, body);
+        col.appendChild(wrap);
+        maybeScrollChat();
+        return { body, dot, statusText, toolsBox, thinkBox, thinkBody, rawText: text, lastChip: null };
+      }
+
+      wrap.appendChild(body);
+      col.appendChild(wrap);
+      maybeScrollChat();
+      return body;
     }
 
     async function sendChat() {
       const sendBtn = document.getElementById("send-chat-btn");
-      if (chatStreaming && chatAbort) {
-        chatAbort.abort();
-        return;
-      }
+      if (chatStreaming && chatAbort) { chatAbort.abort(); return; }
       if (state.active_coordinator && state.active_coordinator !== currentSessionId) {
         notify("Another Coordinator session is already running");
         return;
@@ -1834,9 +980,10 @@
           signal: chatAbort.signal,
           body: JSON.stringify({
             session_id: currentSessionId,
+            mode,
             model: document.getElementById("model-select").value,
             messages: chatHistory,
-            context: activeFile
+            context: attachedFile
           })
         });
         if (!res.ok) {
@@ -1845,6 +992,7 @@
           slot.dot.classList.remove("pulsing");
           slot.statusText.textContent = "Error";
           chatHistory.pop();
+          persistChat();
           return;
         }
         const reader = res.body.getReader();
@@ -1855,6 +1003,7 @@
         let hadError = false;
         let evalStats = "";
         let doneReason = "";
+
         const handleLine = (ln) => {
           if (!ln.trim()) return;
           const parsed = JSON.parse(ln);
@@ -1870,10 +1019,14 @@
             const chip = document.createElement("button");
             chip.type = "button";
             chip.className = "tool-chip";
-            const targetName = parsed.tool_call.args?.name || parsed.tool_call.args?.path || "";
-            chip.textContent = targetName ? `${parsed.tool_call.name}: ${targetName}` : parsed.tool_call.name;
-            if (parsed.tool_call.name === "spawn_worker" && targetName) {
-              chip.onclick = () => selectWorker(targetName, true);
+            const target = parsed.tool_call.args?.name || parsed.tool_call.args?.path || "";
+            chip.textContent = target ? `${parsed.tool_call.name}: ${target}` : parsed.tool_call.name;
+            if (parsed.tool_call.name === "spawn_worker" && target) {
+              chip.onclick = () => openAgentDrawer(target);
+            } else if ((parsed.tool_call.name === "write_room_file" || parsed.tool_call.name === "read_room_file") && parsed.tool_call.args?.room && parsed.tool_call.args?.path) {
+              const r = parsed.tool_call.args.room;
+              const p = parsed.tool_call.args.path.replace(new RegExp(`^${r}/`), "");
+              chip.onclick = () => openFileDrawer(r, p);
             }
             slot.toolsBox.classList.remove("hidden");
             slot.toolsBox.appendChild(chip);
@@ -1891,9 +1044,9 @@
             phase = "Thinking";
             thinking += parsed.message.thinking;
             slot.thinkBox.classList.remove("hidden");
-            const nearThinkBottom = (slot.thinkBody.scrollHeight - slot.thinkBody.scrollTop - slot.thinkBody.clientHeight) < 32;
+            const near = (slot.thinkBody.scrollHeight - slot.thinkBody.scrollTop - slot.thinkBody.clientHeight) < 32;
             slot.thinkBody.textContent = thinking;
-            if (nearThinkBottom) slot.thinkBody.scrollTop = slot.thinkBody.scrollHeight;
+            if (near) slot.thinkBody.scrollTop = slot.thinkBody.scrollHeight;
           }
           if (parsed.message && parsed.message.content) {
             if (!full && thinking) slot.thinkBox.open = false;
@@ -1901,7 +1054,6 @@
             full += parsed.message.content;
             slot.rawText = full;
             renderMarkdownInto(slot.body, full);
-            slot.saveBtn.classList.remove("hidden");
           }
           if (parsed.done) {
             doneReason = parsed.done_reason || "";
@@ -1911,6 +1063,7 @@
             }
           }
         };
+
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -1931,28 +1084,25 @@
           slot.statusText.textContent = "Error";
           chatHistory.pop();
         } else if (doneReason === "length") {
-          slot.statusText.textContent = `Truncated at context limit (${totalSecs}s)${evalStats}`;
+          slot.statusText.textContent = `Truncated (${totalSecs}s)${evalStats}`;
           chatHistory.push({ role: "assistant", content: full });
-          persistChat();
         } else {
           slot.statusText.textContent = `Done in ${totalSecs}s${evalStats}`;
           chatHistory.push({ role: "assistant", content: full });
-          persistChat();
         }
+        persistChat();
       } catch (err) {
         slot.dot.classList.remove("pulsing");
         if (err.name === "AbortError") {
           slot.statusText.textContent = "Stopped";
-          if (slot.rawText) {
-            chatHistory.push({ role: "assistant", content: slot.rawText });
-            persistChat();
-          } else {
-            chatHistory.pop();
-          }
+          if (slot.rawText) chatHistory.push({ role: "assistant", content: slot.rawText });
+          else chatHistory.pop();
+          persistChat();
         } else {
           slot.statusText.textContent = "Error";
           slot.body.textContent = `Error: ${err.message}`;
           chatHistory.pop();
+          persistChat();
         }
       } finally {
         clearInterval(tick);
@@ -1961,84 +1111,381 @@
         sendBtn.textContent = "Send";
         sendBtn.classList.remove("danger");
         sendBtn.classList.add("primary");
+        renderSessions();
       }
     }
 
-    function appendChatBubble(role, text) {
-      const wrap = document.createElement("div");
-      wrap.className = `msg ${role}`;
-      const body = document.createElement("div");
-      body.className = "msg-body";
-      body.textContent = text;
-
-      if (role === "assistant") {
-        const meta = document.createElement("div");
-        meta.className = "msg-meta";
-        const pill = document.createElement("span");
-        pill.className = "live-pill";
-        const dot = document.createElement("span");
-        dot.className = "dot pulsing";
-        const label = document.createElement("span");
-        label.textContent = document.getElementById("model-select").selectedOptions[0]?.textContent || "Local model";
-        const statusText = document.createElement("span");
-        statusText.style.color = "var(--ink-3)";
-        statusText.textContent = "Loading model (0.0s)";
-        pill.append(dot, label, statusText);
-
-        const saveBtn = document.createElement("button");
-        saveBtn.type = "button";
-        saveBtn.className = "btn ghost sm hidden";
-        saveBtn.textContent = "Save to room";
-        const thinkBox = document.createElement("details");
-        thinkBox.className = "thinking-box hidden";
-        thinkBox.open = true;
-        const summary = document.createElement("summary");
-        summary.textContent = "Reasoning";
-        const thinkBody = document.createElement("div");
-        thinkBody.className = "thinking-body";
-        thinkBox.append(summary, thinkBody);
-
-        const toolsBox = document.createElement("div");
-        toolsBox.className = "tool-chips hidden";
-
-        const slotObj = { body, dot, statusText, thinkBox, thinkBody, toolsBox, saveBtn, rawText: text, lastChip: null };
-        saveBtn.onclick = () => {
-          document.getElementById("item-modal").classList.remove("hidden");
-          document.getElementById("item-modal").dataset.prefill = slotObj.rawText || body.textContent;
-        };
-        meta.append(pill, saveBtn);
-
-        wrap.append(meta, toolsBox, thinkBox, body);
-        chatScroller.appendChild(wrap);
-        maybeScrollChat();
-        return slotObj;
-      }
-
-      wrap.appendChild(body);
-      chatScroller.appendChild(wrap);
-      maybeScrollChat();
-      return body;
-    }
-
-    async function stopWorker(name) {
+    // State polling & Right Inspector
+    async function fetchState() {
       try {
-        const data = await apiPost("/api/workers/stop", { worker: name });
-        notify(data.message);
-        fetchState();
-      } catch (err) {
-        notify(err.message);
+        const res = await fetch("/api/state");
+        if (!res.ok) return;
+        state = await res.json();
+      } catch { return; }
+
+      const sel = document.getElementById("model-select");
+      if (!sel.options.length) {
+        for (const m of state.models) {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          opt.textContent = m.name.replace(" (Local)", "");
+          sel.appendChild(opt);
+        }
+        if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) sel.value = MODE_DEFAULTS[mode];
+      }
+
+      renderSessions();
+      renderSwarmGraph();
+      renderAgentCards();
+      renderFilesList();
+      if (drawerWorker) renderAgentDrawer(drawerWorker);
+      if (activeInsp === "board") loadBoard();
+    }
+
+    function renderSwarmGraph() {
+      const svg = document.getElementById("swarm-graph");
+      svg.innerHTML = "";
+      const ns = "http://www.w3.org/2000/svg";
+      const el = (tag, attrs) => {
+        const node = document.createElementNS(ns, tag);
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+        return node;
+      };
+
+      const nodes = state.live_sessions.length
+        ? state.live_sessions.slice(0, 4)
+        : state.workers.slice(0, 4).map(w => ({ name: w.name, status: "idle" }));
+
+      svg.appendChild(el("rect", { x: 105, y: 12, width: 110, height: 30, rx: 7, fill: "#18181b", stroke: "#3f3f46" }));
+      const cText = el("text", { x: 160, y: 31, "text-anchor": "middle", fill: "#fafafa", "font-size": 11, "font-family": "Inter, sans-serif", "font-weight": 500 });
+      cText.textContent = "Coordinator";
+      svg.appendChild(cText);
+
+      if (!nodes.length) {
+        const hint = el("text", { x: 160, y: 106, "text-anchor": "middle", fill: "#71717a", "font-size": 11.5, "font-family": "Inter, sans-serif" });
+        hint.textContent = "Subagents appear here as the Coordinator spawns them";
+        svg.appendChild(hint);
+        return;
+      }
+
+      const step = 312 / nodes.length;
+      const boxW = Math.min(72, Math.floor(step - 6));
+      nodes.forEach((n, idx) => {
+        const cx = Math.round(4 + step * idx + step / 2);
+        const cy = 118;
+        const isRun = n.status === "running";
+        svg.appendChild(el("path", {
+          d: `M 160 42 C 160 78, ${cx} 72, ${cx} ${cy - 18}`,
+          fill: "none",
+          stroke: isRun ? "#22c55e" : "#27272a",
+          "stroke-width": isRun ? 1.5 : 1
+        }));
+        const g = el("g", { style: "cursor:pointer" });
+        g.appendChild(el("rect", { x: cx - boxW / 2, y: cy - 18, width: boxW, height: 36, rx: 7, fill: "#111113", stroke: isRun ? "#22c55e" : "#27272a" }));
+        g.appendChild(el("circle", { cx: cx - boxW / 2 + 10, cy: cy, r: 3, fill: isRun ? "#22c55e" : "#71717a" }));
+        const t = el("text", { x: cx - boxW / 2 + 18, y: cy + 3.5, "text-anchor": "start", fill: "#fafafa", "font-size": 9.5, "font-family": "JetBrains Mono, monospace" });
+        t.textContent = n.name.length > 7 ? n.name.slice(0, 6) + ".." : n.name;
+        g.appendChild(t);
+        g.addEventListener("click", () => openAgentDrawer(n.name));
+        svg.appendChild(g);
+      });
+    }
+
+    function renderAgentCards() {
+      const box = document.getElementById("agent-cards");
+      box.innerHTML = "";
+      const byName = new Map();
+      for (const w of state.workers) byName.set(w.name, { ...w });
+      for (const s of state.live_sessions) {
+        const prev = byName.get(s.name) || { name: s.name, branch: `worker/${s.name}`, changed_files: 0 };
+        byName.set(s.name, { ...prev, session: s });
+      }
+      const items = [...byName.values()].sort((a, b) => {
+        const aRun = a.session && a.session.status === "running" ? 1 : 0;
+        const bRun = b.session && b.session.status === "running" ? 1 : 0;
+        return bRun !== aRun ? bRun - aRun : a.name.localeCompare(b.name);
+      });
+
+      if (!items.length) {
+        const p = document.createElement("div");
+        p.style.color = "var(--ink-3)";
+        p.style.fontSize = "12.5px";
+        p.textContent = "Prompt the Coordinator on the left to spawn sandboxed subagents.";
+        box.appendChild(p);
+        return;
+      }
+
+      for (const item of items) {
+        const sess = item.session;
+        const isRun = sess && sess.status === "running";
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "agent-card";
+        card.onclick = () => openAgentDrawer(item.name);
+
+        const top = document.createElement("div");
+        top.className = "agent-row";
+        const nameBox = document.createElement("div");
+        nameBox.className = "agent-name";
+        const dot = document.createElement("span");
+        dot.className = "dot" + (isRun ? " running" : item.dirty ? " dirty" : "");
+        const nSpan = document.createElement("span");
+        nSpan.textContent = item.name;
+        nameBox.append(dot, nSpan);
+        const meta = document.createElement("span");
+        meta.className = "agent-sub";
+        meta.textContent = sess ? `${sess.mode} ${sess.elapsed_sec}s` : `${item.changed_files || 0} changed`;
+        top.append(nameBox, meta);
+        card.appendChild(top);
+
+        if (sess && sess.last_line) {
+          const log = document.createElement("div");
+          log.className = "agent-log";
+          log.textContent = sess.last_line;
+          card.appendChild(log);
+        }
+        box.appendChild(card);
       }
     }
 
-    // Event wiring
+    function renderFilesList() {
+      const box = document.getElementById("files-list");
+      box.innerHTML = "";
+      const all = [];
+      for (const room of ["ideas", "research", "experiments", "projects"]) {
+        for (const path of (state.rooms[room] || [])) all.push({ room, path });
+      }
+      if (!all.length) {
+        const p = document.createElement("div");
+        p.style.color = "var(--ink-3)";
+        p.style.fontSize = "12.5px";
+        p.textContent = "Files created by the Coordinator or its subagents appear here.";
+        box.appendChild(p);
+        return;
+      }
+      for (const f of all) {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "file-card";
+        card.onclick = () => openFileDrawer(f.room, f.path);
+        const top = document.createElement("div");
+        top.className = "agent-row";
+        const name = document.createElement("span");
+        name.className = "truncate";
+        name.style.fontFamily = "var(--font-mono)";
+        name.style.fontSize = "12px";
+        name.textContent = f.path;
+        const tag = document.createElement("span");
+        tag.className = "room-tag";
+        tag.textContent = f.room;
+        top.append(name, tag);
+        card.appendChild(top);
+        box.appendChild(card);
+      }
+    }
+
+    async function loadBoard() {
+      const box = document.getElementById("board-view");
+      try {
+        const res = await fetch("/api/board");
+        const data = await res.json();
+        renderMarkdownInto(box, data.content || "No swarm messages yet. The Coordinator and subagents post updates here.");
+      } catch {
+        box.textContent = "Unable to load message board.";
+      }
+    }
+
+    // Subagent Drawer
+    function setDrawerTab(tab) {
+      drawerView = tab;
+      ["info", "term", "diff"].forEach(t => {
+        document.getElementById(`drawer-${t}-pane`).classList.toggle("hidden", t !== tab);
+        const btn = document.getElementById(`drawer-tab-${t}`);
+        btn.classList.toggle("ghost", t !== tab);
+      });
+      if (tab === "term" && drawerWorker) attachDrawerTerminal(drawerWorker);
+      if (tab === "diff" && drawerWorker) loadDrawerDiff(drawerWorker);
+    }
+
+    function openAgentDrawer(name) {
+      closeFileDrawer();
+      drawerWorker = name;
+      setDrawerTab("info");
+      renderAgentDrawer(name);
+      document.getElementById("agent-drawer").classList.add("open");
+    }
+
+    function closeAgentDrawer() {
+      drawerWorker = null;
+      if (termWs) { try { termWs.close(); } catch {} termWs = null; }
+      document.getElementById("agent-drawer").classList.remove("open");
+    }
+
+    function renderAgentDrawer(name) {
+      const w = state.workers.find(x => x.name === name);
+      const sess = state.live_sessions.find(x => x.name === name) || (w && w.session);
+      const isRun = sess && sess.status === "running";
+
+      document.getElementById("drawer-name").textContent = name;
+      document.getElementById("drawer-dot").className = "dot" + (isRun ? " running" : (w && w.dirty ? " dirty" : ""));
+      const modelShort = sess?.model ? sess.model.replace("ollama/huihui_ai/", "") : "branch only";
+      document.getElementById("drawer-meta").textContent = sess
+        ? `${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed)`
+        : `idle | branch: worker/${name} (${w?.changed_files || 0} changed)`;
+      document.getElementById("drawer-task").textContent = (sess && sess.task) || (w && w.subject) || "No task description recorded.";
+      const prog = document.getElementById("drawer-progress");
+      const near = (prog.scrollHeight - prog.scrollTop - prog.clientHeight) < 36;
+      prog.textContent = (sess && (sess.recent_output || sess.last_line)) || "No live output yet.";
+      if (near) prog.scrollTop = prog.scrollHeight;
+
+      const foot = document.getElementById("drawer-actions");
+      foot.innerHTML = "";
+      if (isRun) {
+        const stopBtn = document.createElement("button");
+        stopBtn.type = "button";
+        stopBtn.className = "btn danger sm";
+        stopBtn.textContent = "Stop";
+        stopBtn.onclick = async () => {
+          try { const d = await apiPost("/api/workers/stop", { worker: name }); notify(d.message); fetchState(); }
+          catch (e) { notify(e.message); }
+        };
+        foot.appendChild(stopBtn);
+      }
+      const mergeBtn = document.createElement("button");
+      mergeBtn.type = "button";
+      mergeBtn.className = "btn primary sm";
+      mergeBtn.textContent = "Merge into main";
+      mergeBtn.onclick = async () => {
+        try { const d = await apiPost("/api/merge", { worker: name }); notify(d.message); fetchState(); }
+        catch (e) { notify(e.message); }
+      };
+      const cleanBtn = document.createElement("button");
+      cleanBtn.type = "button";
+      cleanBtn.className = "btn sm";
+      cleanBtn.textContent = "Clean up";
+      cleanBtn.onclick = async () => {
+        try { const d = await apiPost("/api/cleanup", { worker: name, force: false }); notify(d.message); closeAgentDrawer(); fetchState(); }
+        catch (e) { notify(e.message); }
+      };
+      foot.append(mergeBtn, cleanBtn);
+    }
+
+    function attachDrawerTerminal(worker) {
+      if (termWs) { try { termWs.close(); } catch {} termWs = null; }
+      const mount = document.getElementById("drawer-term-mount");
+      if (!window.Terminal) { mount.textContent = "Terminal unavailable offline."; return; }
+      if (!term) {
+        term = new Terminal({
+          cursorBlink: true,
+          fontFamily: '"JetBrains Mono", ui-monospace, monospace',
+          fontSize: 12,
+          theme: { background: "#09090b", foreground: "#fafafa", cursor: "#fafafa" }
+        });
+        fitAddon = new FitAddon.FitAddon();
+        term.loadAddon(fitAddon);
+        term.open(mount);
+        term.onData(data => {
+          if (termWs && termWs.readyState === WebSocket.OPEN) termWs.send(JSON.stringify({ type: "input", data }));
+        });
+      }
+      term.reset();
+      setTimeout(() => fitAddon.fit(), 30);
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/ws/terminal/${encodeURIComponent(worker)}?token=${encodeURIComponent(TOKEN)}`);
+      termWs = ws;
+      ws.onopen = () => {
+        if (termWs !== ws) return;
+        fitAddon.fit();
+        ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+      };
+      ws.onmessage = (ev) => {
+        if (termWs !== ws) return;
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "output") term.write(msg.data);
+          if (msg.type === "exit") term.write(`\r\n[exited ${msg.code}]\r\n`);
+        } catch {}
+      };
+    }
+
+    async function loadDrawerDiff(worker) {
+      const box = document.getElementById("drawer-diff-view");
+      box.textContent = "Loading diff...";
+      try {
+        const res = await fetch(`/api/diff?worker=${encodeURIComponent(worker)}`);
+        const data = await res.json();
+        if (!res.ok) { box.textContent = data.detail || "No diff available."; return; }
+        box.innerHTML = "";
+        const raw = (data.log ? data.log + "\n" : "") + (data.diff || "No committed diff yet.");
+        for (const line of raw.split("\n")) {
+          const div = document.createElement("div");
+          if (line.startsWith("+") && !line.startsWith("+++")) div.className = "diff-add";
+          else if (line.startsWith("-") && !line.startsWith("---")) div.className = "diff-del";
+          else if (line.startsWith("@@")) div.className = "diff-hunk";
+          div.textContent = line;
+          box.appendChild(div);
+        }
+      } catch {
+        box.textContent = "Unable to load diff.";
+      }
+    }
+
+    // File Drawer
+    async function openFileDrawer(room, path) {
+      closeAgentDrawer();
+      drawerFile = { room, path };
+      fileEditing = false;
+      document.getElementById("file-drawer-title").textContent = `${room}/${path}`;
+      document.getElementById("file-edit-toggle").textContent = "Edit";
+      document.getElementById("file-save-btn").classList.add("hidden");
+      document.getElementById("file-editor").classList.add("hidden");
+      document.getElementById("file-preview").classList.remove("hidden");
+      document.getElementById("file-drawer").classList.add("open");
+      try {
+        const res = await fetch(`/api/file?room=${encodeURIComponent(room)}&path=${encodeURIComponent(path)}`);
+        const data = await res.json();
+        document.getElementById("file-editor").value = data.content || "";
+        renderMarkdownInto(document.getElementById("file-preview"), data.content || data.detail || "");
+      } catch {
+        document.getElementById("file-preview").textContent = "Unable to read file.";
+      }
+    }
+
+    function closeFileDrawer() {
+      drawerFile = null;
+      document.getElementById("file-drawer").classList.remove("open");
+    }
+
+    // Wire events
     document.getElementById("mode-light").onclick = () => setMode("light");
     document.getElementById("mode-overnight").onclick = () => setMode("overnight");
-    document.querySelectorAll(".tab[data-pane]").forEach(b => b.onclick = () => switchPane(b.dataset.pane));
     document.querySelectorAll(".tab[data-insp]").forEach(b => b.onclick = () => switchInsp(b.dataset.insp));
     document.getElementById("refresh-btn").onclick = fetchState;
     document.getElementById("send-chat-btn").onclick = sendChat;
+    document.getElementById("chat-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
+    });
+
+    document.getElementById("new-session-btn").onclick = () => {
+      if (chatStreaming) { notify("Stop the active Coordinator before starting a new session"); return; }
+      const s = makeSession("New coordinator", []);
+      sessions.unshift(s);
+      currentSessionId = s.id;
+      chatHistory = [];
+      persistChat();
+      renderChatMessages();
+      document.getElementById("chat-input").focus();
+    };
+
+    document.getElementById("clear-chat-btn").onclick = () => {
+      if (chatStreaming && chatAbort) chatAbort.abort();
+      chatHistory = [];
+      persistChat();
+      renderChatMessages();
+    };
+
     document.getElementById("compact-chat-btn").onclick = async () => {
-      if (chatStreaming) { notify("Wait for current reply or click Stop first"); return; }
+      if (chatStreaming) { notify("Stop the active reply before compacting"); return; }
       if (chatHistory.length < 3) { notify("Need at least 3 messages to compact"); return; }
       notify("Compacting session...");
       try {
@@ -2048,20 +1495,7 @@
         });
         chatHistory = data.messages || [];
         persistChat();
-        const scroller = document.getElementById("chat-messages");
-        scroller.querySelectorAll(".msg").forEach(m => m.remove());
-        for (const m of chatHistory) {
-          if (m.role === "user") {
-            appendChatBubble("user", m.content);
-          } else {
-            const slot = appendChatBubble("assistant", m.content);
-            slot.dot.classList.remove("pulsing");
-            slot.statusText.textContent = "Compacted";
-            slot.rawText = m.content;
-            renderMarkdownInto(slot.body, m.content);
-            if (m.content) slot.saveBtn.classList.remove("hidden");
-          }
-        }
+        renderChatMessages();
         notify(data.message || "Session compacted");
       } catch (err) {
         notify(err.message);
@@ -2073,102 +1507,45 @@
       const msg = inp.value.trim();
       if (!msg) return;
       inp.value = "";
-      try {
-        await apiPost("/api/board", { sender: "kayne", message: msg });
-        loadBoard();
-      } catch (err) {
-        notify(err.message);
-      }
+      try { await apiPost("/api/board", { sender: "kayne", message: msg }); loadBoard(); }
+      catch (err) { notify(err.message); }
     };
-
     document.getElementById("board-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); document.getElementById("board-post-btn").click(); }
     });
-
     document.getElementById("board-compact-btn").onclick = async () => {
       notify("Compacting board...");
+      try { const d = await apiPost("/api/board/compact", { model: document.getElementById("model-select").value }); loadBoard(); notify(d.message); }
+      catch (err) { notify(err.message); }
+    };
+
+    document.getElementById("drawer-tab-info").onclick = () => setDrawerTab("info");
+    document.getElementById("drawer-tab-term").onclick = () => setDrawerTab("term");
+    document.getElementById("drawer-tab-diff").onclick = () => setDrawerTab("diff");
+    document.getElementById("drawer-close").onclick = closeAgentDrawer;
+
+    document.getElementById("file-drawer-close").onclick = closeFileDrawer;
+    document.getElementById("file-attach-btn").onclick = () => {
+      if (!drawerFile) return;
+      attachedFile = { ...drawerFile };
+      document.getElementById("context-pill").textContent = `Attached: ${drawerFile.room}/${drawerFile.path}`;
+      notify(`Attached ${drawerFile.room}/${drawerFile.path} to Chat`);
+    };
+    document.getElementById("file-edit-toggle").onclick = () => {
+      fileEditing = !fileEditing;
+      document.getElementById("file-edit-toggle").textContent = fileEditing ? "Preview" : "Edit";
+      document.getElementById("file-save-btn").classList.toggle("hidden", !fileEditing);
+      document.getElementById("file-editor").classList.toggle("hidden", !fileEditing);
+      document.getElementById("file-preview").classList.toggle("hidden", fileEditing);
+      if (!fileEditing) renderMarkdownInto(document.getElementById("file-preview"), document.getElementById("file-editor").value);
+    };
+    document.getElementById("file-save-btn").onclick = async () => {
+      if (!drawerFile) return;
       try {
-        const data = await apiPost("/api/board/compact", { model: document.getElementById("model-select").value });
-        loadBoard();
-        notify(data.message || "Board compacted");
-      } catch (err) {
-        notify(err.message);
-      }
-    };
-
-    document.getElementById("new-session-btn").onclick = () => {
-      if (chatStreaming) {
-        notify("Stop the active Coordinator before starting a new session");
-        return;
-      }
-      const s = makeSession("New coordinator", []);
-      sessions.unshift(s);
-      currentSessionId = s.id;
-      chatHistory = [];
-      persistChat();
-      renderChatMessages();
-      switchPane("chat");
-      document.getElementById("chat-input").focus();
-    };
-
-    document.getElementById("clear-chat-btn").onclick = () => {
-      if (chatStreaming && chatAbort) chatAbort.abort();
-      chatHistory = [];
-      persistChat();
-      renderChatMessages();
-    };
-    document.getElementById("chat-input").addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
-    });
-
-    const openSpawnModal = () => {
-      document.getElementById("spawn-modal").classList.remove("hidden");
-      document.getElementById("modal-worker-name").focus();
-    };
-    document.getElementById("new-worker-btn").onclick = openSpawnModal;
-    document.getElementById("term-spawn-cta").onclick = openSpawnModal;
-    document.getElementById("modal-cancel").onclick = () => document.getElementById("spawn-modal").classList.add("hidden");
-    document.getElementById("modal-confirm").onclick = async () => {
-      const name = document.getElementById("modal-worker-name").value.trim().toLowerCase();
-      if (!name) return;
-      document.getElementById("spawn-modal").classList.add("hidden");
-      try {
-        const data = await apiPost("/api/workers/spawn", {
-          worker: name,
-          mode,
-          model: document.getElementById("model-select").value
-        });
-        notify(data.message);
-        await fetchState();
-        selectWorker(name, true);
-      } catch (err) {
-        notify(err.message);
-      }
-    };
-
-    document.getElementById("new-item-btn").onclick = () => {
-      const m = document.getElementById("item-modal");
-      m.dataset.prefill = "";
-      m.classList.remove("hidden");
-      document.getElementById("item-path").focus();
-    };
-    document.getElementById("item-cancel").onclick = () => document.getElementById("item-modal").classList.add("hidden");
-    document.getElementById("item-confirm").onclick = async () => {
-      const m = document.getElementById("item-modal");
-      const room = document.getElementById("item-room").value;
-      const path = document.getElementById("item-path").value.trim();
-      if (!path) return;
-      const content = m.dataset.prefill || `# ${path.replace(/\.md$/, "")}\n\n`;
-      m.classList.add("hidden");
-      try {
-        await apiPost("/api/file", { room, path, content });
-        notify(`Saved ${room}/${path}`);
-        await fetchState();
-        await selectRoomFile(room, path);
-        switchPane("document");
-      } catch (err) {
-        notify(err.message);
-      }
+        const d = await apiPost("/api/file", { room: drawerFile.room, path: drawerFile.path, content: document.getElementById("file-editor").value });
+        notify(d.message || "Saved");
+        fetchState();
+      } catch (err) { notify(err.message); }
     };
 
     restoreChat();
