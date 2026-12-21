@@ -492,6 +492,8 @@ class WorkerSession:
 
 SESSIONS: dict[str, WorkerSession | None] = {}
 SESSIONS_LOCK = threading.Lock()
+COORDINATOR_LOCK = threading.Lock()
+ACTIVE_COORDINATOR: str | None = None
 
 
 def list_workers() -> list[dict[str, Any]]:
@@ -598,11 +600,14 @@ def get_index():
 def get_state():
     with SESSIONS_LOCK:
         live = [s.to_dict() for s in SESSIONS.values() if s is not None]
+    with COORDINATOR_LOCK:
+        active_coord = ACTIVE_COORDINATOR
     return {
         "repo": os.path.basename(REPO_ROOT),
         "rooms": {r: list_room_files(r) for r in ALLOWED_ROOMS},
         "workers": list_workers(),
         "live_sessions": live,
+        "active_coordinator": active_coord,
         "tasks": read_tasks(),
         "models": load_models(),
     }
@@ -899,7 +904,13 @@ async def merge_worker(request: Request):
 
 @app.post("/api/chat")
 async def chat_stream(request: Request):
+    global ACTIVE_COORDINATOR
     body = await read_json_object(request)
+    session_id = body.get("session_id", "default")
+    if not isinstance(session_id, str) or not session_id.strip():
+        session_id = "default"
+    session_id = session_id.strip()[:64]
+
     model_id = body.get("model", "ollama/huihui_ai/qwen3.5-abliterated:9b")
     if not isinstance(model_id, str):
         raise HTTPException(status_code=400, detail="Invalid model")
@@ -1035,7 +1046,16 @@ async def chat_stream(request: Request):
 
     convo: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}, *clean_messages]
 
+    with COORDINATOR_LOCK:
+        if ACTIVE_COORDINATOR is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Coordinator '{ACTIVE_COORDINATOR}' is already running. Stop it before starting another session.",
+            )
+        ACTIVE_COORDINATOR = session_id
+
     async def gen():
+        global ACTIVE_COORDINATOR
         try:
             timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
             async with httpx.AsyncClient(timeout=timeout) as client:
@@ -1071,7 +1091,6 @@ async def chat_stream(request: Request):
                                 round_content += msg["content"]
                             if msg.get("tool_calls"):
                                 round_tool_calls.extend(msg["tool_calls"])
-                            # Hold back final 'done' if we are about to execute tool calls
                             if chunk.get("done") and round_tool_calls:
                                 continue
                             yield line + "\n"
@@ -1095,6 +1114,10 @@ async def chat_stream(request: Request):
                         convo.append({"role": "tool", "name": t_name, "content": json.dumps(result)})
         except httpx.HTTPError as exc:
             yield json.dumps({"error": f"Cannot reach local Ollama at {OLLAMA_URL}: {exc}"}) + "\n"
+        finally:
+            with COORDINATOR_LOCK:
+                if ACTIVE_COORDINATOR == session_id:
+                    ACTIVE_COORDINATOR = None
 
     return StreamingResponse(gen(), media_type="application/x-ndjson")
 
