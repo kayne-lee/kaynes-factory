@@ -7,6 +7,7 @@ import json
 import os
 import pty
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -19,7 +20,6 @@ import httpx
 from fastapi import HTTPException
 
 from config import (
-    ALLOWED_ROOMS,
     ANSI_RE,
     DEFAULT_LIGHT_MODEL,
     DEFAULT_OVERNIGHT_MODEL,
@@ -31,14 +31,12 @@ from config import (
     WORKER_RE,
     load_models,
     run_git,
-    safe_room_path,
+    session_dir,
 )
 from sessions import (
     SESSION_FILE_LOCK,
-    list_disk_sessions,
     record_completed_worker,
-    record_session_ownership,
-    sessions_dir,
+    record_session_worker,
 )
 
 SESSIONS: dict[str, "WorkerSession | None"] = {}
@@ -496,11 +494,7 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
             )
 
     touched_out = run_git("diff", "--name-only", f"HEAD..{branch}").stdout.splitlines()
-    touched_arts = [
-        ln.strip()
-        for ln in touched_out
-        if "/" in ln.strip() and ln.strip().split("/", 1)[0] in ALLOWED_ROOMS
-    ]
+    touched_files = [ln.strip() for ln in touched_out if ln.strip()]
     res = run_git("merge", "--no-edit", branch)
     if res.returncode != 0:
         if run_git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
@@ -524,8 +518,10 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
         prev_sess = SESSIONS.pop(worker, None)
 
     owner_sid = session_id or (prev_sess.session_id if prev_sess else "")
+    prefix = f"sessions/{owner_sid}/files/" if owner_sid else ""
+    rel_files = [f[len(prefix):] if prefix and f.startswith(prefix) else f for f in touched_files]
     if owner_sid and SESSION_ID_RE.match(owner_sid):
-        record_session_ownership(owner_sid, worker=worker, artifacts=touched_arts)
+        record_session_worker(owner_sid, worker)
         record_completed_worker(owner_sid, {
             "name": worker,
             "mode": prev_sess.mode if prev_sess else "light",
@@ -533,13 +529,13 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
             "exit_code": prev_sess.exit_code if prev_sess else 0,
             "elapsed_sec": int((prev_sess.finished_at or time.time()) - prev_sess.started_at) if prev_sess else 0,
             "task": (prev_sess.task if prev_sess else "")[:400],
-            "summary": ("\n".join(prev_sess.output_lines)[-1200:] if prev_sess else "") or f"Merged into main ({len(touched_arts)} file(s))",
+            "summary": ("\n".join(prev_sess.output_lines)[-1200:] if prev_sess else "") or f"Merged into main ({len(rel_files)} file(s))",
             "events": list(prev_sess.events)[-30:] if prev_sess else [],
             "reasoning": ("\n".join(prev_sess.reasoning_lines)[-4000:] if prev_sess else ""),
-            "files": touched_arts,
+            "files": rel_files,
             "finished_at": time.time(),
         })
-    return 200, {"message": f"Merged {branch} into main and cleaned up worktree and branch", "files": touched_arts}
+    return 200, {"message": f"Merged {branch} into main and cleaned up worktree and branch", "files": rel_files}
 
 
 def delete_session_and_resources(sid: str) -> dict[str, Any]:
@@ -549,34 +545,20 @@ def delete_session_and_resources(sid: str) -> dict[str, Any]:
         if ACTIVE_ORCHESTRATOR == sid:
             raise HTTPException(status_code=409, detail="Stop the active Orchestrator before deleting this session")
 
-    removed_workers: list[str] = []
-    removed_artifacts: list[str] = []
+    sdir = session_dir(sid)
+    workers: list[str] = []
     with SESSION_FILE_LOCK:
-        target = os.path.join(sessions_dir(), f"{sid}.json")
-        workers: list[str] = []
-        artifacts: list[str] = []
+        target = os.path.join(sdir, "session.json")
         if os.path.isfile(target) and not os.path.islink(target):
             try:
                 with open(target, encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
                     workers = [str(w) for w in (data.get("workers") or []) if isinstance(w, str) and WORKER_RE.match(w)]
-                    artifacts = [str(a) for a in (data.get("artifacts") or []) if isinstance(a, str)]
             except Exception:
                 pass
-            os.remove(target)
-        sboard = os.path.join(sessions_dir(), f"{sid}.board.md")
-        if os.path.isfile(sboard) and not os.path.islink(sboard):
-            try:
-                os.remove(sboard)
-            except OSError:
-                pass
-        other_artifacts: set[str] = set()
-        for other in list_disk_sessions():
-            for a in (other.get("artifacts") or []):
-                if isinstance(a, str):
-                    other_artifacts.add(a)
 
+    removed_workers: list[str] = []
     for w in workers:
         with SESSIONS_LOCK:
             sess = SESSIONS.get(w)
@@ -604,18 +586,11 @@ def delete_session_and_resources(sid: str) -> dict[str, Any]:
             SESSIONS.pop(w, None)
         removed_workers.append(w)
 
-    for art in artifacts:
-        if art in other_artifacts or "/" not in art:
-            continue
-        room, rel = art.split("/", 1)
-        try:
-            real_target = safe_room_path(room, rel, must_exist=True)
-            os.remove(real_target)
-            removed_artifacts.append(art)
-        except (HTTPException, OSError):
-            pass
+    with SESSION_FILE_LOCK:
+        if os.path.isdir(sdir) and not os.path.islink(sdir):
+            shutil.rmtree(sdir, ignore_errors=True)
 
-    return {"deleted": sid, "removed_workers": removed_workers, "removed_artifacts": removed_artifacts}
+    return {"deleted": sid, "removed_workers": removed_workers}
 
 
 def stop_all_for_session(sid: str) -> dict[str, Any]:
@@ -628,7 +603,7 @@ def stop_all_for_session(sid: str) -> dict[str, Any]:
             ev.set()
 
     owned_names: set[str] = set()
-    target = os.path.join(sessions_dir(), f"{sid}.json")
+    target = os.path.join(session_dir(sid), "session.json")
     if os.path.isfile(target) and not os.path.islink(target):
         try:
             with open(target, encoding="utf-8") as f:

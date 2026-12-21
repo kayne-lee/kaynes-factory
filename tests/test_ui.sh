@@ -71,34 +71,37 @@ CSS_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/stat
 JS_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/static/app.js")"
 [[ "$CSS_CODE" == "200" && "$JS_CODE" == "200" ]] || { echo "FAIL: static assets returned CSS=$CSS_CODE JS=$JS_CODE"; exit 1; }
 
-# 4. GET /api/state returns rooms, workers, tasks, models, and live_sessions
-STATE_JSON="$(curl -sS "http://127.0.0.1:$PORT/api/state")"
+# 4. GET /api/state returns files, workers, models, and live_sessions
+STATE_JSON="$(curl -sS "http://127.0.0.1:$PORT/api/state?session_id=s-test1")"
 python3 - "$STATE_JSON" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
-assert set(["ideas", "research", "experiments", "projects"]).issubset(data["rooms"].keys())
+assert isinstance(data["files"], list)
 assert isinstance(data["workers"], list)
 assert isinstance(data["live_sessions"], list)
 assert isinstance(data["models"], list)
 PY
 
-# 5. Path traversal and disallowed rooms are blocked on GET and POST /api/file
-TRAV_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/file?room=ideas&path=../../.git/config")"
+# 5. Path traversal, bad session_id, and forbidden filenames are blocked on GET/POST /api/file
+TRAV_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/file?session_id=s-test1&path=../../.git/config")"
 [[ "$TRAV_CODE" == "400" || "$TRAV_CODE" == "403" ]] || { echo "FAIL: traversal GET returned $TRAV_CODE"; exit 1; }
 
-BAD_ROOM="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/file?room=swarm&path=spawn.sh")"
-[[ "$BAD_ROOM" == "400" ]] || { echo "FAIL: disallowed room returned $BAD_ROOM"; exit 1; }
+BAD_SID="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/file?session_id=../escape&path=note.md")"
+[[ "$BAD_SID" == "400" ]] || { echo "FAIL: bad session_id file GET returned $BAD_SID"; exit 1; }
 
-# 6. POST /api/file saves and reads back a room file with valid token
+ENV_FILE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"session_id":"s-test1","path":".env","content":"SECRET=1"}' "http://127.0.0.1:$PORT/api/file")"
+[[ "$ENV_FILE" == "403" ]] || { echo "FAIL: forbidden .env POST returned $ENV_FILE"; exit 1; }
+
+# 6. POST /api/file saves and reads back a session workspace file with valid token
 SAVE_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
   -H "Content-Type: application/json" \
   -H "X-Factory-Token: $TOKEN" \
-  -d '{"room":"ideas","path":"_ui_test_note.md","content":"# Test Idea\nHello.\n"}' \
+  -d '{"session_id":"s-test1","path":"_ui_test_note.md","content":"# Test Note\nHello.\n"}' \
   "http://127.0.0.1:$PORT/api/file")"
 [[ "$SAVE_CODE" == "200" ]] || { echo "FAIL: POST /api/file returned $SAVE_CODE"; exit 1; }
 
-READ_BACK="$(curl -sS "http://127.0.0.1:$PORT/api/file?room=ideas&path=_ui_test_note.md")"
-echo "$READ_BACK" | grep -q "Test Idea" || { echo "FAIL: saved file not readable"; exit 1; }
+READ_BACK="$(curl -sS "http://127.0.0.1:$PORT/api/file?session_id=s-test1&path=_ui_test_note.md")"
+echo "$READ_BACK" | grep -q "Test Note" || { echo "FAIL: saved session file not readable"; exit 1; }
 
 # 7. DNS rebinding (foreign Host) and CSRF (text/plain, foreign Origin, missing token) blocked
 HOST_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: evil.example:$PORT" "http://127.0.0.1:$PORT/api/state")"
@@ -150,15 +153,16 @@ SESS_OK="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: app
 SESS_GET="$(curl -sS "http://127.0.0.1:$PORT/api/sessions")"
 echo "$SESS_GET" | grep -q "Test Coord" || { echo "FAIL: saved session not returned by GET /api/sessions"; exit 1; }
 
-# Save a file owned by s-test1, post to its per-session board, test stop_all, auto-title it, then delete the session
-OWNED_FILE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"room":"ideas","path":"owned-by-test.md","content":"# hi","session_id":"s-test1"}' "http://127.0.0.1:$PORT/api/file")"
-[[ "$OWNED_FILE" == "200" ]] || { echo "FAIL: POST /api/file with session_id returned $OWNED_FILE"; exit 1; }
-[[ -f "$REPO_ROOT/ideas/owned-by-test.md" ]] || { echo "FAIL: owned file not created"; exit 1; }
+# Verify per-session directory layout (sessions/s-test1/{session.json,board.md,files/}), intake API, stop_all, auto-title, and cascading delete
+[[ -f "$REPO_ROOT/sessions/s-test1/files/_ui_test_note.md" ]] || { echo "FAIL: session file not in sessions/s-test1/files/"; exit 1; }
 
 SBOARD_OK="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"sender":"test","message":"session-only note","session_id":"s-test1"}' "http://127.0.0.1:$PORT/api/board")"
 [[ "$SBOARD_OK" == "200" ]] || { echo "FAIL: per-session board POST returned $SBOARD_OK"; exit 1; }
 SBOARD_GET="$(curl -sS "http://127.0.0.1:$PORT/api/board?session_id=s-test1")"
 echo "$SBOARD_GET" | grep -q "session-only note" || { echo "FAIL: per-session board GET missing note"; exit 1; }
+
+INTAKE_RES="$(curl -sS -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"session_id":"s-test1","prompt":"Research startup opportunities in freight logistics"}' "http://127.0.0.1:$PORT/api/chat/intake")"
+echo "$INTAKE_RES" | grep -q '"questions"' || { echo "FAIL: /api/chat/intake did not return questions: $INTAKE_RES"; exit 1; }
 
 STOP_BAD="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"session_id":"../bad"}' "http://127.0.0.1:$PORT/api/sessions/stop_all")"
 [[ "$STOP_BAD" == "400" ]] || { echo "FAIL: stop_all bad id returned $STOP_BAD"; exit 1; }
@@ -170,9 +174,7 @@ echo "$TITLE_RES" | grep -q '"title"' || { echo "FAIL: /api/sessions/title did n
 
 DEL_OK="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"id":"s-test1"}' "http://127.0.0.1:$PORT/api/sessions/delete")"
 [[ "$DEL_OK" == "200" ]] || { echo "FAIL: POST /api/sessions/delete returned $DEL_OK"; exit 1; }
-[[ ! -f "$REPO_ROOT/ideas/owned-by-test.md" ]] || { echo "FAIL: owned artifact was not deleted with session"; exit 1; }
-[[ ! -f "$REPO_ROOT/sessions/s-test1.json" ]] || { echo "FAIL: session file was not deleted"; exit 1; }
-[[ ! -f "$REPO_ROOT/sessions/s-test1.board.md" ]] || { echo "FAIL: session board file was not deleted"; exit 1; }
+[[ ! -d "$REPO_ROOT/sessions/s-test1" ]] || { echo "FAIL: session directory was not deleted"; exit 1; }
 
 SYNC_PUB="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"reason":"test"}' "http://127.0.0.1:$PORT/api/sessions/sync")"
 [[ "$SYNC_PUB" == "403" ]] || { echo "FAIL: public repo sync guard returned $SYNC_PUB (expected 403)"; exit 1; }

@@ -140,9 +140,9 @@ WORKER_TMP_REAL="$(realpath_sbpl "$WORKER_TMP")"
 mkdir -p "$COMMON_DIR/refs/heads/worker" "$COMMON_DIR/logs/refs/heads/worker"
 
 BOARD_FILE="$MAIN_REAL/BOARD.md"
-if [[ -n "${FACTORY_SESSION_ID:-}" ]] && LC_ALL=C bash -c '[[ "$1" =~ ^[a-zA-Z0-9_-]{1,64}$ ]]' _ "$FACTORY_SESSION_ID"; then
-  mkdir -p "$MAIN_REAL/sessions"
-  BOARD_FILE="$MAIN_REAL/sessions/$FACTORY_SESSION_ID.board.md"
+if [[ -n "${FACTORY_SESSION_ID:-}" ]] && LC_ALL=C bash -c '[[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]]' _ "$FACTORY_SESSION_ID"; then
+  mkdir -p "$MAIN_REAL/sessions/$FACTORY_SESSION_ID"
+  BOARD_FILE="$MAIN_REAL/sessions/$FACTORY_SESSION_ID/board.md"
 fi
 touch "$BOARD_FILE"
 
