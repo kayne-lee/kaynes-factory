@@ -54,6 +54,7 @@ FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
 ## Security Model
 
 - **Filesystem isolation:** Seatbelt denies `$HOME` reads and sibling worktrees by default, allowing writes only inside the worker's own worktree, its session board, and per-worker `TMPDIR`.
+- **Network isolation:** On localhost, `--task` and `--exec` workers can reach only the Ollama port (11434, or the port in a localhost `OLLAMA_HOST`), so they can't call the Command Center or a server they start themselves. Interactive OpenCode workers need their own local server, so they can still reach every localhost port. All workers can reach the internet on ports 80 and 443.
 - **Git RCE protection:** Writes to `.git/hooks`, `.git/config*`, `HEAD`, `refs/heads/main`, and `refs/remotes` are explicitly blocked at the kernel level.
 - **Localhost-only Web UI:** Bound strictly to `127.0.0.1`, protected with Host allowlisting (DNS rebinding), Origin + `Sec-Fetch-Site` + per-startup `X-Factory-Token` (CSRF), and strict CSP.
 - **Private-only sync:** Before every push, `gh repo view` must report the workspace remote as private. Public, internal, and framework repos are always refused. If visibility can't be checked (no `gh`, offline, not GitHub), sync is refused unless you set `FACTORY_ALLOW_UNVERIFIED_SYNC=1`.

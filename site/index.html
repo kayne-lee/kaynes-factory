@@ -139,6 +139,10 @@
             <div class="spec-val">macOS <code>sandbox-exec</code> denies reads across <code>$HOME</code> and sibling worktrees by default, allowing writes only inside the worker's own worktree, session board, and temp directory.</div>
           </div>
           <div class="spec-row">
+            <div class="spec-key">Restricted local network</div>
+            <div class="spec-val">On localhost, swarm workers can reach only the Ollama port, so they cannot call the Command Center or other local services.</div>
+          </div>
+          <div class="spec-row">
             <div class="spec-key">Git host-RCE protection</div>
             <div class="spec-val">Kernel rules block writes to <code>.git/hooks</code>, <code>.git/config</code>, <code>HEAD</code>, <code>refs/heads/main</code>, and <code>refs/remotes</code>. Workers commit only to their own <code>worker/&lt;name&gt;</code> branch.</div>
           </div>
