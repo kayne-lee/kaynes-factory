@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -67,6 +68,18 @@ def is_private_vault() -> bool:
     if "kaynes-factory" in url:
         return False
     return True
+
+
+def atomic_write(path: str, text: str) -> None:
+    """Replace a file in one step so a crash or full disk can't leave it half written."""
+    tmp = f"{path}.{os.getpid()}-{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def sessions_root() -> str:

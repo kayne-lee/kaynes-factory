@@ -1,6 +1,7 @@
 """Self-contained per-session storage (sessions/<id>/session.json, board.md, files/) and private GitHub sync."""
 
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -20,6 +21,7 @@ from config import (
     REPO_ROOT,
     SESSION_ID_RE,
     WORKER_RE,
+    atomic_write,
     is_private_vault,
     load_models,
     run_git,
@@ -116,10 +118,12 @@ def _read_session_unlocked(sid: str) -> dict[str, Any]:
         try:
             with open(target, encoding="utf-8") as f:
                 loaded = json.load(f)
-            if isinstance(loaded, dict):
-                data.update(loaded)
-        except Exception:
-            pass
+            if not isinstance(loaded, dict):
+                raise ValueError("session.json is not an object")
+            data.update(loaded)
+        except ValueError:
+            # The next write would replace the damaged file for good, so keep a copy to recover from.
+            os.replace(target, f"{target}.corrupt-{int(time.time())}")
     return data
 
 
@@ -127,8 +131,7 @@ def _write_session_unlocked(sid: str, data: dict[str, Any]) -> None:
     sdir = session_dir(sid)
     os.makedirs(sdir, exist_ok=True)
     target = os.path.join(sdir, "session.json")
-    with open(target, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    atomic_write(target, json.dumps(data, indent=2))
 
 
 def record_session_worker(sid: str, worker: str) -> None:
@@ -297,6 +300,7 @@ def append_board_entry(sender: str, message: str, session_id: str = "") -> str:
             with open(p, "w", encoding="utf-8") as f:
                 f.write("# Swarm Message Board\n\n")
         with open(p, "a", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
             f.write(line)
         text = read_board_text(session_id)
     if len(text.splitlines()) > BOARD_MAX_LINES:
@@ -304,39 +308,62 @@ def append_board_entry(sender: str, message: str, session_id: str = "") -> str:
     return line.strip()
 
 
-def compact_board_sync(model_name: str = DEFAULT_OLLAMA_MODEL, session_id: str = "") -> str:
-    with BOARD_LOCK:
-        text = read_board_text(session_id)
-        lines = [ln for ln in text.splitlines() if ln.strip()]
-        if len(lines) <= 24:
-            return text
-        older = "\n".join(lines[:-20])
-        recent = "\n".join(lines[-20:])
-        summary = ""
-        try:
-            resp = httpx.post(
-                f"{OLLAMA_URL}/api/chat",
-                json={
-                    "model": model_name,
-                    "stream": False,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "Summarize these older swarm board messages into 5-8 crisp bullet points preserving key findings, file paths, and decisions.",
-                        },
-                        {"role": "user", "content": older[:16000]},
-                    ],
-                    "options": {"num_ctx": 8192},
-                },
-                timeout=45.0,
-            )
-            if resp.status_code == 200:
-                summary = (resp.json().get("message") or {}).get("content", "").strip()
-        except Exception:
-            summary = ""
+def summarize(model_name: str, instruction: str, entries: list[str], timeout: float = 60.0) -> str:
+    """Summarize every entry, in chunks that fit the context window. Raises if the model returns nothing."""
+    chunks = [""]
+    for entry in entries:
+        if chunks[-1] and len(chunks[-1]) + len(entry) > 12000:
+            chunks.append("")
+        chunks[-1] += entry + "\n\n"
+    summary = ""
+    for chunk in chunks:
+        content = f"Summary so far:\n{summary}\n\nAdd these newer entries to it:\n{chunk}" if summary else chunk
+        resp = httpx.post(
+            f"{OLLAMA_URL}/api/chat",
+            json={
+                "model": model_name,
+                "stream": False,
+                "think": False,
+                "messages": [{"role": "system", "content": instruction}, {"role": "user", "content": content}],
+                "options": {"num_ctx": 8192},
+            },
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        summary = (resp.json().get("message") or {}).get("content", "").strip()
         if not summary:
-            summary = f"- Compacted {len(lines) - 20} earlier board entries."
-        compacted = f"# Swarm Message Board\n\n## Compacted Summary\n{summary}\n\n## Recent Messages\n{recent}\n"
-        with open(board_path(session_id), "w", encoding="utf-8") as f:
-            f.write(compacted)
-        return compacted
+            raise ValueError("The model returned an empty summary")
+    return summary
+
+
+def compact_board_sync(model_name: str = DEFAULT_OLLAMA_MODEL, session_id: str = "") -> str:
+    p = board_path(session_id)
+    if not os.path.isfile(p):
+        return ""
+    with open(p, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) <= 24:
+        return text
+    try:
+        summary = summarize(
+            model_name,
+            "Summarize these older swarm board messages into 5-8 crisp bullet points preserving key findings, file paths, and decisions.",
+            lines[:-20],
+            timeout=45.0,
+        )
+    except Exception:
+        return text  # a long board is better than a lost one
+    recent = "\n".join(lines[-20:])
+    compacted = f"# Swarm Message Board\n\n## Compacted Summary\n{summary}\n\n## Recent Messages\n{recent}\n"
+    # Workers append from their own processes, so lock the file itself and keep notes that arrived meanwhile.
+    with open(p, "r+", encoding="utf-8", errors="replace") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        current = f.read()
+        if not current.startswith(text):
+            return current  # another compaction finished first
+        compacted += current[len(text):]
+        f.seek(0)
+        f.write(compacted)
+        f.truncate()
+    return compacted

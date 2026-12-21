@@ -26,7 +26,7 @@ from config import (
     load_models,
     safe_session_file_path,
 )
-from sessions import append_board_entry, read_board_text, record_session_worker
+from sessions import append_board_entry, read_board_text, record_session_worker, summarize
 import workers as wk
 
 ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
@@ -315,7 +315,7 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
             _code, payload = wk.merge_worker_branch(w_name, session_id=session_id, auto_commit_dirty=True)
             return payload
         if name == "read_board":
-            return {"board": read_board_text(session_id) or "(empty)"}
+            return {"board": read_board_text(session_id)[-32 * 1024:] or "(empty)"}
         if name == "post_board":
             entry = append_board_entry("orchestrator", str(args.get("message", "")), session_id)
             return {"ok": True, "entry": entry}
@@ -336,33 +336,15 @@ async def compact_chat_messages(body: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Need at least 3 messages to compact")
     keep_recent = raw_messages[-4:]
     older = raw_messages[:-4] if len(raw_messages) > 4 else raw_messages[:-1]
-    transcript = "\n\n".join(
-        f"{m.get('role', 'user')}: {str(m.get('content', ''))[:3000]}"
-        for m in older
-        if isinstance(m, dict)
-    )
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                f"{OLLAMA_URL}/api/chat",
-                json={
-                    "model": models[model_id],
-                    "stream": False,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "Compact this chat session into a concise Markdown summary capturing the user's goal, intake answers, decisions made, files created, and current swarm status so the conversation can continue seamlessly.",
-                        },
-                        {"role": "user", "content": transcript[:24000]},
-                    ],
-                    "options": {"num_ctx": 8192},
-                },
-            )
-            if resp.status_code != 200:
-                raise HTTPException(status_code=502, detail=f"Ollama error ({resp.status_code})")
-            summary = (resp.json().get("message") or {}).get("content", "").strip()
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"Cannot reach Ollama: {exc}")
+        summary = await asyncio.to_thread(
+            summarize,
+            models[model_id],
+            "Compact this chat session into a concise Markdown summary capturing the user's goal, intake answers, decisions made, files created, and current swarm status so the conversation can continue seamlessly.",
+            [f"{m.get('role', 'user')}: {str(m.get('content', ''))[:3000]}" for m in older if isinstance(m, dict)],
+        )
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Could not compact, chat left unchanged: {exc}")
     compacted_messages = [
         {"role": "assistant", "content": f"### Session Summary (Compacted)\n\n{summary}"},
         *[{"role": m["role"], "content": str(m["content"])} for m in keep_recent if isinstance(m, dict) and m.get("role") in ("user", "assistant")],
