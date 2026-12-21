@@ -652,9 +652,93 @@
       display: flex;
       flex-direction: column;
       gap: 6px;
+      cursor: pointer;
     }
 
+    .agent-card:hover { border-color: var(--border-strong); }
     .agent-card.selected { border-color: var(--border-strong); }
+
+    .drawer {
+      position: fixed;
+      top: 48px;
+      right: 0;
+      bottom: 0;
+      width: 400px;
+      max-width: 94vw;
+      z-index: 30;
+      background: rgba(15, 17, 23, 0.86);
+      backdrop-filter: blur(28px) saturate(150%);
+      -webkit-backdrop-filter: blur(28px) saturate(150%);
+      border-left: 1px solid var(--border-strong);
+      box-shadow: var(--glass-highlight), -16px 0 48px rgba(0, 0, 0, 0.5);
+      display: flex;
+      flex-direction: column;
+      transform: translateX(100%);
+      transition: transform 200ms ease;
+    }
+
+    .drawer.open { transform: translateX(0); }
+
+    .drawer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .drawer-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .drawer-sec h4 {
+      margin: 0 0 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-3);
+    }
+
+    .drawer-box {
+      background: rgba(9, 10, 14, 0.65);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--ink);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .drawer-box.mono {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-2);
+      max-height: 260px;
+      overflow-y: auto;
+    }
+
+    .drawer-foot {
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
 
     .agent-row {
       display: flex;
@@ -913,6 +997,31 @@
     </div>
   </div>
 
+  <aside class="drawer" id="agent-drawer" aria-label="Subagent details">
+    <div class="drawer-head">
+      <div class="drawer-title">
+        <span class="dot" id="drawer-dot"></span>
+        <span id="drawer-name">worker</span>
+      </div>
+      <button type="button" id="drawer-close" class="btn ghost sm">Close</button>
+    </div>
+    <div class="drawer-body">
+      <div class="drawer-sec">
+        <h4>Status</h4>
+        <div class="drawer-box mono" id="drawer-meta"></div>
+      </div>
+      <div class="drawer-sec">
+        <h4>Assigned task</h4>
+        <div class="drawer-box" id="drawer-task"></div>
+      </div>
+      <div class="drawer-sec">
+        <h4>Live progress</h4>
+        <div class="drawer-box mono" id="drawer-progress"></div>
+      </div>
+    </div>
+    <div class="drawer-foot" id="drawer-actions"></div>
+  </aside>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script>
@@ -930,6 +1039,7 @@
     let docPreviewMode = true;
     let activeFile = null; // { room, path }
     let activeWorker = null;
+    let drawerWorker = null;
     const CHAT_STORAGE_KEY = "kaynes_factory_chat_v1";
     let chatHistory = [];
     let chatStreaming = false;
@@ -1107,6 +1217,7 @@
       renderSidebar();
       renderSwarmGraph();
       renderAgentCards();
+      if (drawerWorker) renderDrawer(drawerWorker);
     }
 
     function renderSidebar() {
@@ -1243,14 +1354,17 @@
           stroke: isRun ? "#22c55e" : "#27272a",
           "stroke-width": isRun ? 1.5 : 1
         }));
-        svg.appendChild(el("rect", {
+        const nodeGroup = el("g", { style: "cursor:pointer" });
+        nodeGroup.appendChild(el("rect", {
           x: cx - boxW / 2, y: cy - 18, width: boxW, height: 36, rx: 7,
           fill: "#111113", stroke: isRun ? "#22c55e" : "#27272a"
         }));
-        svg.appendChild(el("circle", { cx: cx - boxW / 2 + 10, cy: cy, r: 3, fill: isRun ? "#22c55e" : "#71717a" }));
+        nodeGroup.appendChild(el("circle", { cx: cx - boxW / 2 + 10, cy: cy, r: 3, fill: isRun ? "#22c55e" : "#71717a" }));
         const t = el("text", { x: cx - boxW / 2 + 18, y: cy + 3.5, "text-anchor": "start", fill: "#fafafa", "font-size": 9.5, "font-family": "JetBrains Mono, monospace" });
         t.textContent = n.name.length > 7 ? n.name.slice(0, 6) + ".." : n.name;
-        svg.appendChild(t);
+        nodeGroup.appendChild(t);
+        nodeGroup.addEventListener("click", () => openAgentDrawer(n.name));
+        svg.appendChild(nodeGroup);
       });
     }
 
@@ -1283,6 +1397,7 @@
         const isRun = sess && sess.status === "running";
         const card = document.createElement("div");
         card.className = "agent-card" + (activeWorker === item.name ? " selected" : "");
+        card.onclick = () => openAgentDrawer(item.name);
 
         const top = document.createElement("div");
         top.className = "agent-row";
@@ -1302,14 +1417,14 @@
           openBtn.type = "button";
           openBtn.className = "btn sm";
           openBtn.textContent = "Terminal";
-          openBtn.onclick = () => selectWorker(item.name, true);
+          openBtn.onclick = (e) => { e.stopPropagation(); selectWorker(item.name, true); };
           rightBtns.appendChild(openBtn);
         }
         const diffBtn = document.createElement("button");
         diffBtn.type = "button";
         diffBtn.className = "btn ghost sm";
         diffBtn.textContent = "Diff";
-        diffBtn.onclick = () => { activeWorker = item.name; switchInsp("diff"); loadDiff(item.name); };
+        diffBtn.onclick = (e) => { e.stopPropagation(); activeWorker = item.name; switchInsp("diff"); loadDiff(item.name); };
         rightBtns.appendChild(diffBtn);
         top.append(nameBox, rightBtns);
         card.appendChild(top);
@@ -1362,6 +1477,75 @@
         notify(err.message);
       }
     }
+
+    function openAgentDrawer(name) {
+      drawerWorker = name;
+      activeWorker = name;
+      renderDrawer(name);
+      document.getElementById("agent-drawer").classList.add("open");
+      renderSidebar();
+      renderAgentCards();
+    }
+
+    function closeAgentDrawer() {
+      drawerWorker = null;
+      document.getElementById("agent-drawer").classList.remove("open");
+    }
+
+    function renderDrawer(name) {
+      const w = state.workers.find(x => x.name === name);
+      const sess = state.live_sessions.find(x => x.name === name) || (w && w.session);
+      const isRun = sess && sess.status === "running";
+
+      document.getElementById("drawer-name").textContent = name;
+      const dot = document.getElementById("drawer-dot");
+      dot.className = "dot" + (isRun ? " running" : (w && w.dirty ? " dirty" : ""));
+
+      const modelShort = sess?.model ? sess.model.replace("ollama/huihui_ai/", "") : "branch only";
+      const statusStr = sess
+        ? `${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed files)`
+        : `idle | branch: worker/${name} (${w?.changed_files || 0} changed files)`;
+      document.getElementById("drawer-meta").textContent = statusStr;
+
+      document.getElementById("drawer-task").textContent =
+        (sess && sess.task) || (w && w.subject) || "Interactive session (no headless task prompt recorded).";
+
+      const prog = document.getElementById("drawer-progress");
+      prog.textContent = (sess && (sess.recent_output || sess.last_line)) || "No live output yet.";
+      prog.scrollTop = prog.scrollHeight;
+
+      const foot = document.getElementById("drawer-actions");
+      foot.innerHTML = "";
+      if (isRun) {
+        const tBtn = document.createElement("button");
+        tBtn.type = "button";
+        tBtn.className = "btn primary sm";
+        tBtn.textContent = "Open terminal";
+        tBtn.onclick = () => { closeAgentDrawer(); selectWorker(name, true); };
+        const sBtn = document.createElement("button");
+        sBtn.type = "button";
+        sBtn.className = "btn danger sm";
+        sBtn.textContent = "Stop";
+        sBtn.onclick = () => stopWorker(name);
+        foot.append(tBtn, sBtn);
+      }
+      const dBtn = document.createElement("button");
+      dBtn.type = "button";
+      dBtn.className = "btn sm";
+      dBtn.textContent = "Inspect diff";
+      dBtn.onclick = () => { closeAgentDrawer(); activeWorker = name; switchInsp("diff"); loadDiff(name); };
+      const mBtn = document.createElement("button");
+      mBtn.type = "button";
+      mBtn.className = "btn sm";
+      mBtn.textContent = "Merge";
+      mBtn.onclick = async () => {
+        try { const d = await apiPost("/api/merge", { worker: name }); notify(d.message); fetchState(); }
+        catch (e) { notify(e.message); }
+      };
+      foot.append(dBtn, mBtn);
+    }
+
+    document.getElementById("drawer-close").onclick = closeAgentDrawer;
 
     function selectWorker(name, openTerminal) {
       activeWorker = name;
