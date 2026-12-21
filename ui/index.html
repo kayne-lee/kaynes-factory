@@ -498,6 +498,32 @@
       overflow-y: auto;
     }
 
+    .tool-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .tool-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: rgba(34, 197, 94, 0.1);
+      border: 1px solid rgba(34, 197, 94, 0.28);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+
+    .tool-chip.err {
+      background: rgba(239, 68, 68, 0.12);
+      border-color: rgba(239, 68, 68, 0.35);
+      color: #fca5a5;
+    }
+
     .composer {
       border-top: 1px solid var(--border);
       background: var(--panel);
@@ -1519,6 +1545,28 @@
             slot.body.textContent = full;
             return;
           }
+          if (parsed.tool_call) {
+            phase = `Running ${parsed.tool_call.name}`;
+            const chip = document.createElement("button");
+            chip.type = "button";
+            chip.className = "tool-chip";
+            const targetName = parsed.tool_call.args?.name || parsed.tool_call.args?.path || "";
+            chip.textContent = targetName ? `${parsed.tool_call.name}: ${targetName}` : parsed.tool_call.name;
+            if (parsed.tool_call.name === "spawn_worker" && targetName) {
+              chip.onclick = () => selectWorker(targetName, true);
+            }
+            slot.toolsBox.classList.remove("hidden");
+            slot.toolsBox.appendChild(chip);
+            slot.lastChip = chip;
+            fetchState();
+          }
+          if (parsed.tool_result) {
+            if (parsed.tool_result.result?.error && slot.lastChip) {
+              slot.lastChip.classList.add("err");
+              slot.lastChip.title = parsed.tool_result.result.error;
+            }
+            fetchState();
+          }
           if (parsed.message && parsed.message.thinking) {
             phase = "Thinking";
             thinking += parsed.message.thinking;
@@ -1630,14 +1678,17 @@
         thinkBody.className = "thinking-body";
         thinkBox.append(summary, thinkBody);
 
-        const slotObj = { body, dot, statusText, thinkBox, thinkBody, saveBtn, rawText: text };
+        const toolsBox = document.createElement("div");
+        toolsBox.className = "tool-chips hidden";
+
+        const slotObj = { body, dot, statusText, thinkBox, thinkBody, toolsBox, saveBtn, rawText: text, lastChip: null };
         saveBtn.onclick = () => {
           document.getElementById("item-modal").classList.remove("hidden");
           document.getElementById("item-modal").dataset.prefill = slotObj.rawText || body.textContent;
         };
         meta.append(pill, saveBtn);
 
-        wrap.append(meta, thinkBox, body);
+        wrap.append(meta, toolsBox, thinkBox, body);
         chatScroller.appendChild(wrap);
         maybeScrollChat();
         return slotObj;
