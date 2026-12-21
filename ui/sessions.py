@@ -174,7 +174,9 @@ def record_completed_worker(sid: str, summary: dict[str, Any]) -> None:
 
 def clean_chat(raw: list[Any]) -> list[dict[str, Any]]:
     clean = []
-    for m in raw[-60:]:
+    if len(raw) > 500:
+        raw = [raw[0], *raw[-499:]]  # the first message holds the goal
+    for m in raw:
         if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
             entry: dict[str, Any] = {"role": m["role"], "content": m["content"]}
             if isinstance(m.get("updates"), list):

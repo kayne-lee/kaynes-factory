@@ -171,7 +171,7 @@ function renameSessionById(id) {
 function persistChat() {
   const s = currentSession();
   if (s) {
-    s.messages = chatHistory.slice(-60);
+    s.messages = [...chatHistory];
     const needsAutoTitle = (s.title === "New orchestrator" || s.title === "Orchestrator 1" || s.title === "New coordinator" || s.title === "Coordinator 1") && chatHistory.length;
     if (needsAutoTitle) {
       const firstUser = chatHistory.find(m => m.role === "user");
@@ -1294,7 +1294,7 @@ document.getElementById("sync-btn").onclick = async () => {
   notify("Syncing to private GitHub...");
   try {
     const s = currentSession();
-    if (s) await apiPost("/api/sessions", { id: s.id, title: s.title, messages: chatHistory.slice(-60) });
+    if (s) await apiPost("/api/sessions", { id: s.id, title: s.title, messages: chatHistory });
     const d = await apiPost("/api/sessions/sync", { reason: s?.title || "manual sync" });
     notify(d.message || "Synced");
   } catch (err) {

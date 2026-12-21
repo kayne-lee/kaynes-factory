@@ -404,6 +404,14 @@ class VaultPrivacy(Base):
             self.assert_refused("public framework repo")
 
 
+class SavedChats(Base):
+    def test_saved_chat_keeps_the_goal(self):
+        for total, kept in ((120, 120), (700, 500)):
+            msgs = [{"role": "user", "content": f"m{i}"} for i in range(total)]
+            saved = sessions.save_disk_session({"id": "s-1", "messages": msgs})["messages"]
+            self.assertEqual((len(saved), saved[0]["content"], saved[-1]["content"]), (kept, "m0", f"m{total - 1}"))
+
+
 class UiServer(Base):
     def get(self, path):
         async def call():
