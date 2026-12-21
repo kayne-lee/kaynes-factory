@@ -144,10 +144,11 @@ cat > "$PROFILE" <<EOF
 (version 1)
 (allow default)
 
-; 1. Deny all writes everywhere by default, then allow only worker worktree, worker tmp, and scoped git dirs
+; Allow writes strictly inside this worker's worktree, shared BOARD.md, worker tmp, and scoped git dirs
 (deny file-write*)
 (allow file-write*
   (subpath "$WORKTREE_REAL")
+  (literal "$MAIN_REAL/BOARD.md")
   (subpath "$WORKER_TMP_REAL")
   (subpath "$COMMON_REAL/worktrees/$WORKER")
   (subpath "$COMMON_REAL/objects")
@@ -174,6 +175,7 @@ cat > "$PROFILE" <<EOF
 (allow file-read-data
   (subpath "$WORKTREE_REAL")
   (subpath "$COMMON_REAL")
+  (literal "$MAIN_REAL/BOARD.md")
   (literal "$MAIN_REAL/swarm/pre-commit")
   (literal "$FRAMEWORK_REAL/swarm/pre-commit")
   (literal "$FRAMEWORK_REAL/swarm/worker.py")
@@ -218,6 +220,8 @@ CLEAN_ENV=(
   "OPENCODE_CONFIG_CONTENT=$OC_CONFIG"
   "FACTORY_MODE=$MODE"
   "FACTORY_MODEL=$MODEL"
+  "FACTORY_WORKER=$WORKER"
+  "FACTORY_BOARD=$MAIN_REAL/BOARD.md"
 )
 
 RUN_CMD=(env -i "${CLEAN_ENV[@]}")

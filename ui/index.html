@@ -906,6 +906,7 @@
             <div class="composer-bar">
               <span id="chat-context-label">No room file attached</span>
               <div style="display:flex; gap:8px;">
+                <button type="button" id="compact-chat-btn" class="btn ghost sm">Compact</button>
                 <button type="button" id="clear-chat-btn" class="btn ghost sm">Clear</button>
                 <button type="button" id="send-chat-btn" class="btn primary sm">Send</button>
               </div>
@@ -940,6 +941,7 @@
         <div class="pane-tabs">
           <div class="tab-group">
             <button type="button" class="tab active" data-insp="swarm">Swarm</button>
+            <button type="button" class="tab" data-insp="board">Board</button>
             <button type="button" class="tab" data-insp="diff">Diff</button>
           </div>
           <button type="button" id="refresh-btn" class="btn ghost sm">Refresh</button>
@@ -950,6 +952,15 @@
             <svg id="swarm-graph" viewBox="0 0 320 170" role="img" aria-label="Live subagent swarm topology"></svg>
           </div>
           <div id="agent-cards" style="display:flex; flex-direction:column; gap:8px;"></div>
+        </div>
+
+        <div class="insp-body hidden" id="insp-board">
+          <div style="display:flex; gap:6px;">
+            <input type="text" id="board-input" placeholder="Post note to swarm..." style="flex:1; min-width:0;">
+            <button type="button" id="board-post-btn" class="btn primary sm">Post</button>
+            <button type="button" id="board-compact-btn" class="btn ghost sm">Compact</button>
+          </div>
+          <div id="board-view" class="md-body" style="flex:1; overflow-y:auto; background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:12px;"></div>
         </div>
 
         <div class="insp-body hidden" id="insp-diff">
@@ -1132,8 +1143,21 @@
       activeInsp = insp;
       document.querySelectorAll(".tab[data-insp]").forEach(b => b.classList.toggle("active", b.dataset.insp === insp));
       document.getElementById("insp-swarm").classList.toggle("hidden", insp !== "swarm");
+      document.getElementById("insp-board").classList.toggle("hidden", insp !== "board");
       document.getElementById("insp-diff").classList.toggle("hidden", insp !== "diff");
+      if (insp === "board") loadBoard();
       if (insp === "diff" && activeWorker) loadDiff(activeWorker);
+    }
+
+    async function loadBoard() {
+      const box = document.getElementById("board-view");
+      try {
+        const res = await fetch("/api/board");
+        const data = await res.json();
+        renderMarkdownInto(box, data.content || "No swarm messages yet. Workers and the Coordinator post shared updates here.");
+      } catch {
+        box.textContent = "Unable to load message board.";
+      }
     }
 
     function renderMarkdownInto(el, raw) {
@@ -1218,6 +1242,7 @@
       renderSwarmGraph();
       renderAgentCards();
       if (drawerWorker) renderDrawer(drawerWorker);
+      if (activeInsp === "board") loadBoard();
     }
 
     function renderSidebar() {
@@ -1909,6 +1934,65 @@
     document.querySelectorAll(".tab[data-insp]").forEach(b => b.onclick = () => switchInsp(b.dataset.insp));
     document.getElementById("refresh-btn").onclick = fetchState;
     document.getElementById("send-chat-btn").onclick = sendChat;
+    document.getElementById("compact-chat-btn").onclick = async () => {
+      if (chatStreaming) { notify("Wait for current reply or click Stop first"); return; }
+      if (chatHistory.length < 3) { notify("Need at least 3 messages to compact"); return; }
+      notify("Compacting session...");
+      try {
+        const data = await apiPost("/api/chat/compact", {
+          model: document.getElementById("model-select").value,
+          messages: chatHistory
+        });
+        chatHistory = data.messages || [];
+        persistChat();
+        const scroller = document.getElementById("chat-messages");
+        scroller.querySelectorAll(".msg").forEach(m => m.remove());
+        for (const m of chatHistory) {
+          if (m.role === "user") {
+            appendChatBubble("user", m.content);
+          } else {
+            const slot = appendChatBubble("assistant", m.content);
+            slot.dot.classList.remove("pulsing");
+            slot.statusText.textContent = "Compacted";
+            slot.rawText = m.content;
+            renderMarkdownInto(slot.body, m.content);
+            if (m.content) slot.saveBtn.classList.remove("hidden");
+          }
+        }
+        notify(data.message || "Session compacted");
+      } catch (err) {
+        notify(err.message);
+      }
+    };
+
+    document.getElementById("board-post-btn").onclick = async () => {
+      const inp = document.getElementById("board-input");
+      const msg = inp.value.trim();
+      if (!msg) return;
+      inp.value = "";
+      try {
+        await apiPost("/api/board", { sender: "kayne", message: msg });
+        loadBoard();
+      } catch (err) {
+        notify(err.message);
+      }
+    };
+
+    document.getElementById("board-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); document.getElementById("board-post-btn").click(); }
+    });
+
+    document.getElementById("board-compact-btn").onclick = async () => {
+      notify("Compacting board...");
+      try {
+        const data = await apiPost("/api/board/compact", { model: document.getElementById("model-select").value });
+        loadBoard();
+        notify(data.message || "Board compacted");
+      } catch (err) {
+        notify(err.message);
+      }
+    };
+
     document.getElementById("clear-chat-btn").onclick = () => {
       if (chatStreaming && chatAbort) chatAbort.abort();
       chatHistory = [];

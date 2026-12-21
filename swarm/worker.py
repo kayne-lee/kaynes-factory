@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Lightweight headless swarm worker running inside Kayne's Factory Seatbelt jail."""
 
+import datetime
 import html
 import ipaddress
 import json
@@ -15,6 +16,8 @@ import urllib.request
 
 OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
 WORKTREE_ROOT = os.path.realpath(os.getcwd())
+BOARD_PATH = os.environ.get("FACTORY_BOARD", "")
+WORKER_NAME = os.environ.get("FACTORY_WORKER", "worker")
 
 TOOLS = [
     {
@@ -88,6 +91,26 @@ TOOLS = [
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_board",
+            "description": "Read the shared swarm message board (BOARD.md) to see updates, discoveries, or coordination notes from other workers and the Coordinator.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "post_board",
+            "description": "Post a short status update, discovery, or handoff note to the shared swarm message board (BOARD.md) so other workers can see it.",
+            "parameters": {
+                "type": "object",
+                "properties": {"message": {"type": "string"}},
+                "required": ["message"],
             },
         },
     },
@@ -189,6 +212,21 @@ def run_tool(name: str, args: dict) -> dict:
             return web_search(str(args.get("query", "")))
         if name == "fetch_url":
             return fetch_url(str(args.get("url", "")))
+        if name == "read_board":
+            if not BOARD_PATH or not os.path.isfile(BOARD_PATH):
+                return {"board": "(empty)"}
+            with open(BOARD_PATH, "rb") as f:
+                return {"board": f.read(32 * 1024).decode("utf-8", errors="replace")}
+        if name == "post_board":
+            if not BOARD_PATH:
+                return {"error": "Message board not configured"}
+            msg = str(args.get("message", "")).strip().replace("\n", " ")[:500]
+            if not msg:
+                return {"error": "Empty message"}
+            ts = datetime.datetime.now().strftime("%H:%M")
+            with open(BOARD_PATH, "a", encoding="utf-8") as f:
+                f.write(f"- [{ts}] **{WORKER_NAME}**: {msg}\n")
+            return {"ok": True}
         return {"error": f"Unknown tool: {name}"}
     except Exception as exc:
         return {"error": str(exc)}

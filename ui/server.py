@@ -12,6 +12,7 @@
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+import datetime
 import fcntl
 import hmac
 import json
@@ -47,7 +48,77 @@ MAX_FILE_BYTES = 512 * 1024
 MAX_CHAT_MESSAGES = 100
 MAX_CHAT_BYTES = 128 * 1024
 MAX_CONCURRENT_WORKERS = 4
+BOARD_MAX_LINES = 80
 OLLAMA_URL = "http://127.0.0.1:11434"
+BOARD_LOCK = threading.Lock()
+
+
+def board_path() -> str:
+    return os.path.join(REPO_ROOT, "BOARD.md")
+
+
+def read_board_text() -> str:
+    p = board_path()
+    try:
+        with open(p, "rb") as f:
+            return f.read(MAX_FILE_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def append_board_entry(sender: str, message: str) -> str:
+    clean = " ".join(message.strip().splitlines())[:600]
+    if not clean:
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
+    ts = datetime.datetime.now().strftime("%H:%M")
+    line = f"- [{ts}] **{sender}**: {clean}\n"
+    with BOARD_LOCK:
+        p = board_path()
+        if not os.path.isfile(p):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("# Swarm Message Board\n\n")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(line)
+        text = read_board_text()
+    lines = text.splitlines()
+    if len(lines) > BOARD_MAX_LINES:
+        compact_board_sync()
+    return line.strip()
+
+
+def compact_board_sync(model_name: str = "huihui_ai/qwen3.5-abliterated:9b") -> str:
+    with BOARD_LOCK:
+        text = read_board_text()
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        if len(lines) <= 24:
+            return text
+        older = "\n".join(lines[:-20])
+        recent = "\n".join(lines[-20:])
+        summary = ""
+        try:
+            resp = httpx.post(
+                f"{OLLAMA_URL}/api/chat",
+                json={
+                    "model": model_name,
+                    "stream": False,
+                    "messages": [
+                        {"role": "system", "content": "Summarize these older swarm board messages into 5-8 crisp bullet points preserving key findings, file paths, and decisions."},
+                        {"role": "user", "content": older[:16000]},
+                    ],
+                    "options": {"num_ctx": 8192},
+                },
+                timeout=45.0,
+            )
+            if resp.status_code == 200:
+                summary = (resp.json().get("message") or {}).get("content", "").strip()
+        except Exception:
+            summary = ""
+        if not summary:
+            summary = f"- Compacted {len(lines) - 20} earlier board entries."
+        compacted = f"# Swarm Message Board\n\n## Compacted Summary\n{summary}\n\n## Recent Messages\n{recent}\n"
+        with open(board_path(), "w", encoding="utf-8") as f:
+            f.write(compacted)
+        return compacted
 
 COORDINATOR_TOOLS = [
     {
@@ -149,6 +220,26 @@ COORDINATOR_TOOLS = [
                 "type": "object",
                 "properties": {"name": {"type": "string"}},
                 "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_board",
+            "description": "Read the shared swarm message board (BOARD.md) to see updates from workers.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "post_board",
+            "description": "Post a coordination update or instruction to the shared swarm message board (BOARD.md).",
+            "parameters": {
+                "type": "object",
+                "properties": {"message": {"type": "string"}},
+                "required": ["message"],
             },
         },
     },
@@ -552,6 +643,79 @@ async def save_file(request: Request):
     return {"message": f"Saved {room}/{rel}", "room": room, "path": rel}
 
 
+@app.get("/api/board")
+def get_board():
+    text = read_board_text()
+    return {"content": text, "lines": len(text.splitlines())}
+
+
+@app.post("/api/board")
+async def post_board_api(request: Request):
+    body = await read_json_object(request)
+    msg = body.get("message")
+    sender = body.get("sender", "kayne")
+    if not isinstance(msg, str) or not isinstance(sender, str):
+        raise HTTPException(status_code=400, detail="message and sender must be strings")
+    entry = await asyncio.to_thread(append_board_entry, sender[:32] or "kayne", msg)
+    return {"message": "Posted to board", "entry": entry, "content": read_board_text()}
+
+
+@app.post("/api/board/compact")
+async def compact_board_api(request: Request):
+    body = await read_json_object(request)
+    model_id = body.get("model", "ollama/huihui_ai/qwen3.5-abliterated:9b")
+    models = {m["id"]: m["ollama_name"] for m in load_models()}
+    ollama_model = models.get(model_id, "huihui_ai/qwen3.5-abliterated:9b")
+    compacted = await asyncio.to_thread(compact_board_sync, ollama_model)
+    return {"message": "Board compacted", "content": compacted, "lines": len(compacted.splitlines())}
+
+
+@app.post("/api/chat/compact")
+async def compact_chat_api(request: Request):
+    body = await read_json_object(request)
+    model_id = body.get("model", "ollama/huihui_ai/qwen3.5-abliterated:9b")
+    models = {m["id"]: m["ollama_name"] for m in load_models()}
+    if not isinstance(model_id, str) or model_id not in models:
+        raise HTTPException(status_code=400, detail="Unknown local model")
+    raw_messages = body.get("messages")
+    if not isinstance(raw_messages, list) or len(raw_messages) < 3:
+        raise HTTPException(status_code=400, detail="Need at least 3 messages to compact")
+    keep_recent = raw_messages[-4:]
+    older = raw_messages[:-4] if len(raw_messages) > 4 else raw_messages[:-1]
+    transcript = "\n\n".join(
+        f"{m.get('role', 'user')}: {str(m.get('content', ''))[:3000]}"
+        for m in older
+        if isinstance(m, dict)
+    )
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{OLLAMA_URL}/api/chat",
+                json={
+                    "model": models[model_id],
+                    "stream": False,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "Compact this chat session into a concise Markdown summary capturing the user's goal, decisions made, files created, and current swarm status so the conversation can continue seamlessly.",
+                        },
+                        {"role": "user", "content": transcript[:24000]},
+                    ],
+                    "options": {"num_ctx": 8192},
+                },
+            )
+            if resp.status_code != 200:
+                raise HTTPException(status_code=502, detail=f"Ollama error ({resp.status_code})")
+            summary = (resp.json().get("message") or {}).get("content", "").strip()
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Cannot reach Ollama: {exc}")
+    compacted_messages = [
+        {"role": "assistant", "content": f"### Session Summary (Compacted)\n\n{summary}"},
+        *[{"role": m["role"], "content": str(m["content"])} for m in keep_recent if isinstance(m, dict) and m.get("role") in ("user", "assistant")],
+    ]
+    return {"message": f"Compacted {len(raw_messages)} messages to {len(compacted_messages)}", "messages": compacted_messages}
+
+
 @app.get("/api/diff")
 def get_diff(worker: str = ""):
     if not WORKER_RE.match(worker):
@@ -858,6 +1022,11 @@ async def chat_stream(request: Request):
                 with SESSIONS_LOCK:
                     SESSIONS.pop(w_name, None)
                 return {"message": f"Merged {branch} into main and cleaned worktree"}
+            if name == "read_board":
+                return {"board": read_board_text() or "(empty)"}
+            if name == "post_board":
+                entry = append_board_entry("coordinator", str(args.get("message", "")))
+                return {"ok": True, "entry": entry}
             return {"error": f"Unknown tool: {name}"}
         except HTTPException as exc:
             return {"error": str(exc.detail)}

@@ -40,7 +40,7 @@ PID=$!
 cleanup() {
   kill "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
-  rm -f "$LOG_FILE" "$REPO_ROOT/ideas/_ui_test_note.md"
+  rm -f "$LOG_FILE" "$REPO_ROOT/ideas/_ui_test_note.md" "$REPO_ROOT/BOARD.md"
 }
 trap cleanup EXIT
 
@@ -124,5 +124,15 @@ BAD_FORCE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: a
 
 BAD_JSON="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{not-json' "http://127.0.0.1:$PORT/api/cleanup")"
 [[ "$BAD_JSON" == "400" ]] || { echo "FAIL: invalid JSON returned $BAD_JSON"; exit 1; }
+
+# 10. Message board GET/POST works with token and rejects without token
+BOARD_NO_TOK="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -d '{"message":"hi"}' "http://127.0.0.1:$PORT/api/board")"
+[[ "$BOARD_NO_TOK" == "403" ]] || { echo "FAIL: unauthenticated board POST returned $BOARD_NO_TOK"; exit 1; }
+
+BOARD_OK="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"sender":"test","message":"hello swarm"}' "http://127.0.0.1:$PORT/api/board")"
+[[ "$BOARD_OK" == "200" ]] || { echo "FAIL: board POST returned $BOARD_OK"; exit 1; }
+
+BOARD_GET="$(curl -sS "http://127.0.0.1:$PORT/api/board")"
+echo "$BOARD_GET" | grep -q "hello swarm" || { echo "FAIL: board GET did not return posted message"; exit 1; }
 
 echo "PASS: all command-center UI, API, and security tests passed"
