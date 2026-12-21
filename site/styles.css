@@ -199,6 +199,8 @@ code {
   background: #080a0f;
 }
 
+.sample-note { margin: 0; padding: 9px 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+
 /* Interactive Command Center Preview */
 .demo-shell {
   background: var(--glass);
