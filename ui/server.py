@@ -101,11 +101,13 @@ def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
     raw_msgs = session.get("messages", [])
     if not isinstance(raw_msgs, list):
         raise HTTPException(status_code=400, detail="messages must be a list")
-    clean_msgs = [
-        {"role": m["role"], "content": str(m["content"])}
-        for m in raw_msgs[-60:]
-        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
-    ]
+    clean_msgs = []
+    for m in raw_msgs[-60:]:
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
+            entry: dict[str, Any] = {"role": m["role"], "content": str(m["content"])}
+            if isinstance(m.get("updates"), list):
+                entry["updates"] = [str(u)[:300] for u in m["updates"][-50:]]
+            clean_msgs.append(entry)
     record = {
         "id": sid,
         "title": title,
@@ -975,6 +977,7 @@ async def cleanup_worker(request: Request):
     )
     if res.returncode != 0:
         raise HTTPException(status_code=409, detail=res.stderr.strip() or res.stdout.strip())
+    run_git("branch", "-d", f"worker/{worker}")
     with SESSIONS_LOCK:
         SESSIONS.pop(worker, None)
     return {"message": res.stdout.strip()}
@@ -1001,7 +1004,15 @@ async def merge_worker(request: Request):
             if run_git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
                 run_git("merge", "--abort")
             return 409, res.stderr.strip() or res.stdout.strip()
-        return 200, f"Merged {branch} into main"
+        wt_path = os.path.join(REPO_ROOT, ".worktrees", worker)
+        if os.path.isdir(wt_path):
+            clean_env = os.environ.copy()
+            clean_env["FACTORY_WORKSPACE"] = REPO_ROOT
+            subprocess.run([os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), worker, "--force"], cwd=REPO_ROOT, env=clean_env, capture_output=True, text=True, check=False, timeout=20)
+        run_git("branch", "-d", branch)
+        with SESSIONS_LOCK:
+            SESSIONS.pop(worker, None)
+        return 200, f"Merged {branch} into main and cleaned up"
 
     code, msg = await asyncio.to_thread(_merge)
     if code != 200:
@@ -1141,9 +1152,10 @@ async def chat_stream(request: Request):
                     clean_env = os.environ.copy()
                     clean_env["FACTORY_WORKSPACE"] = REPO_ROOT
                     subprocess.run([os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), w_name, "--force"], cwd=REPO_ROOT, env=clean_env, capture_output=True, text=True, check=False, timeout=20)
+                run_git("branch", "-d", branch)
                 with SESSIONS_LOCK:
                     SESSIONS.pop(w_name, None)
-                return {"message": f"Merged {branch} into main and cleaned worktree"}
+                return {"message": f"Merged {branch} into main and cleaned up worktree and branch"}
             if name == "read_board":
                 return {"board": read_board_text() or "(empty)"}
             if name == "post_board":
@@ -1209,6 +1221,29 @@ async def chat_stream(request: Request):
                     if not round_tool_calls:
                         return
 
+                    def _status_line(tool: str, t_args: dict[str, Any], res: dict[str, Any]) -> str | None:
+                        if res.get("error"):
+                            return f"Tool {tool} failed: {res['error']}"
+                        if tool == "spawn_worker":
+                            nm = t_args.get("name", "worker")
+                            md = t_args.get("mode") or chat_mode
+                            return f"Spawned worker `{nm}` ({md} mode)."
+                        if tool == "wait_for_workers":
+                            ws = res.get("workers") or []
+                            running = [w["name"] for w in ws if (w.get("session") or {}).get("status") == "running"]
+                            if running:
+                                return f"Workers update: {len(running)} still running ({', '.join(running)})."
+                            return "All active workers have finished."
+                        if tool == "merge_worker":
+                            return f"Merged `{t_args.get('name', 'worker')}` into main and cleaned up its branch."
+                        if tool == "write_room_file":
+                            return f"Saved `{t_args.get('room', '')}/{str(t_args.get('path', '')).lstrip('/')}`."
+                        if tool == "post_board":
+                            return "Posted a progress update to the Board."
+                        if tool == "web_search":
+                            return f"Searched the web for \"{str(t_args.get('query', ''))[:80]}\"."
+                        return None
+
                     convo.append({"role": "assistant", "content": round_content, "tool_calls": round_tool_calls})
                     for tc in round_tool_calls:
                         fn = tc.get("function") or {}
@@ -1222,6 +1257,9 @@ async def chat_stream(request: Request):
                         yield json.dumps({"tool_call": {"name": t_name, "args": t_args}}) + "\n"
                         result = await asyncio.to_thread(execute_coordinator_tool, t_name, t_args)
                         yield json.dumps({"tool_result": {"name": t_name, "result": result}}) + "\n"
+                        status_msg = _status_line(t_name, t_args, result)
+                        if status_msg:
+                            yield json.dumps({"status_update": status_msg}) + "\n"
                         convo.append({"role": "tool", "name": t_name, "content": json.dumps(result)})
         except httpx.HTTPError as exc:
             yield json.dumps({"error": f"Cannot reach local Ollama at {OLLAMA_URL}: {exc}"}) + "\n"
