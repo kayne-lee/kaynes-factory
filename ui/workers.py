@@ -1,0 +1,656 @@
+"""Sandboxed PTY worker lifecycle, structured progress parsing, git merge/cleanup, and Ollama memory unload."""
+
+import asyncio
+from collections import deque
+import fcntl
+import json
+import os
+import pty
+import re
+import signal
+import struct
+import subprocess
+import termios
+import threading
+import time
+from typing import Any
+
+import httpx
+from fastapi import HTTPException
+
+from config import (
+    ALLOWED_ROOMS,
+    ANSI_RE,
+    DEFAULT_LIGHT_MODEL,
+    DEFAULT_OVERNIGHT_MODEL,
+    FRAMEWORK_ROOT,
+    MAX_CONCURRENT_WORKERS,
+    OLLAMA_URL,
+    REPO_ROOT,
+    SESSION_ID_RE,
+    WORKER_RE,
+    load_models,
+    run_git,
+    safe_room_path,
+)
+from sessions import (
+    SESSION_FILE_LOCK,
+    list_disk_sessions,
+    record_completed_worker,
+    record_session_ownership,
+    sessions_dir,
+)
+
+SESSIONS: dict[str, "WorkerSession | None"] = {}
+SESSIONS_LOCK = threading.Lock()
+ORCHESTRATOR_LOCK = threading.Lock()
+ACTIVE_ORCHESTRATOR: str | None = None
+STOP_EVENTS: dict[str, threading.Event] = {}
+
+
+def format_worker_tool_line(raw_line: str) -> str:
+    m = re.match(r"^\[Tool\]\s+([a-z_]+)\((.*?)\)?$", raw_line)
+    if not m:
+        return raw_line[:160]
+    t_name, raw_args = m.group(1), m.group(2)
+    args: dict[str, Any] = {}
+    try:
+        parsed = json.loads(raw_args)
+        if isinstance(parsed, dict):
+            args = parsed
+    except Exception:
+        for key in ("path", "command", "query", "url"):
+            km = re.search(rf'"{key}"\s*:\s*"([^"]+)', raw_args)
+            if km:
+                args[key] = km.group(1)
+    if t_name == "web_search":
+        q = str(args.get("query", "")).strip()
+        return f'Searching web: "{q[:80]}"' if q else "Searching the web"
+    if t_name == "fetch_url":
+        u = str(args.get("url", "")).strip()
+        return f"Reading page: {u[:80]}" if u else "Reading webpage"
+    if t_name == "write_file":
+        return f"Writing {args.get('path', 'file')}"
+    if t_name == "read_file":
+        return f"Reading {args.get('path', 'file')}"
+    if t_name == "list_files":
+        return f"Listing files in {args.get('path', '.')}"
+    if t_name == "run_shell":
+        cmd = str(args.get("command", "")).strip()
+        return f"Running command: {cmd[:72]}" if cmd else "Running shell command"
+    if t_name == "post_board":
+        return "Posted update to Board"
+    if t_name == "read_board":
+        return "Checked session Board"
+    return f"Ran {t_name}"
+
+
+def unload_idle_ollama_models(force: bool = False) -> list[str]:
+    """Unload Ollama models from RAM once no Orchestrator or subagents are running."""
+    if not force:
+        with ORCHESTRATOR_LOCK:
+            if ACTIVE_ORCHESTRATOR is not None:
+                return []
+        with SESSIONS_LOCK:
+            if any(s is not None and s.status == "running" for s in SESSIONS.values()):
+                return []
+    unloaded: list[str] = []
+    try:
+        resp = httpx.get(f"{OLLAMA_URL}/api/ps", timeout=3.0)
+        if resp.status_code != 200:
+            return []
+        for m in (resp.json().get("models") or []):
+            name = m.get("name") or m.get("model")
+            if not isinstance(name, str) or not name:
+                continue
+            r = httpx.post(f"{OLLAMA_URL}/api/generate", json={"model": name, "keep_alive": 0}, timeout=5.0)
+            if r.status_code == 200:
+                unloaded.append(name)
+    except Exception:
+        pass
+    return unloaded
+
+
+class WorkerSession:
+    """Manages one sandboxed PTY worker process and its structured activity stream."""
+
+    def __init__(
+        self,
+        name: str,
+        mode: str,
+        model: str,
+        proc: subprocess.Popen[bytes],
+        fd: int,
+        task: str = "",
+        session_id: str = "",
+    ):
+        self.name = name
+        self.mode = mode
+        self.model = model
+        self.task = task
+        self.session_id = session_id
+        self.proc = proc
+        self.fd = fd
+        self.started_at = time.time()
+        self.finished_at: float | None = None
+        self.status = "running"
+        self.exit_code: int | None = None
+        self.last_line = "Starting sandboxed worker..."
+        self.last_event = "Starting sandboxed worker..."
+        self.events: deque[str] = deque(maxlen=60)
+        self.reasoning_lines: list[str] = []
+        self.output_lines: list[str] = []
+        self.recent_lines: deque[str] = deque(maxlen=400)
+        self.buffer: deque[bytes] = deque(maxlen=1024)
+        self._partial = ""
+        self._section = "log"
+        self.subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[bytes | None]]] = set()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._thread.start()
+
+    def _ingest_line(self, raw_ln: str) -> None:
+        ln = raw_ln.strip()
+        if not ln:
+            return
+        self.recent_lines.append(ln[:240])
+        if ln == "[Reasoning]":
+            self._section = "reasoning"
+            return
+        if ln == "[Output]":
+            self._section = "output"
+            return
+        if ln.startswith("[Tool] "):
+            self._section = "log"
+            ev = format_worker_tool_line(ln)
+            self.events.append(ev)
+            self.last_event = ev
+            self.last_line = ev
+            return
+        if ln.startswith("[Result] "):
+            self._section = "log"
+            if '"error"' in ln:
+                ev = f"Tool error: {ln[9:120]}"
+                self.events.append(ev)
+                self.last_event = ev
+                self.last_line = ev
+            return
+        if ln.startswith("[Checkpointed") or ln.startswith("[Ollama error") or ln.startswith("[Worker "):
+            self._section = "log"
+            clean = ln.strip("[]")
+            self.events.append(clean[:160])
+            self.last_event = clean[:140]
+            self.last_line = clean[:140]
+            return
+        if ln.startswith("Launching worker "):
+            ev = "Launched inside macOS Seatbelt sandbox"
+            self.events.append(ev)
+            self.last_event = ev
+            self.last_line = ev
+            return
+        if self._section == "reasoning":
+            self.reasoning_lines.append(ln)
+            if len(self.reasoning_lines) > 300:
+                self.reasoning_lines = self.reasoning_lines[-300:]
+            return
+        if self._section == "output":
+            self.output_lines.append(ln)
+            if len(self.output_lines) > 200:
+                self.output_lines = self.output_lines[-200:]
+            self.last_line = ln[:140]
+            return
+        self.last_line = ln[:140]
+
+    def _notify_subs(self, payload: bytes | None) -> None:
+        with self._lock:
+            subs = list(self.subscribers)
+        dead: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[bytes | None]]] = []
+        for item in subs:
+            loop, q = item
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, payload)
+            except RuntimeError:
+                dead.append(item)
+        if dead:
+            with self._lock:
+                for item in dead:
+                    self.subscribers.discard(item)
+
+    def _read_loop(self) -> None:
+        try:
+            while True:
+                with self._lock:
+                    fd = self.fd
+                if fd < 0:
+                    break
+                data = os.read(fd, 4096)
+                if not data:
+                    break
+                text = ANSI_RE.sub("", data.decode("utf-8", errors="replace")).replace("\r\n", "\n").replace("\r", "\n")
+                with self._lock:
+                    self.buffer.append(data)
+                    combined = self._partial + text
+                    parts = combined.split("\n")
+                    self._partial = parts.pop()
+                    for ln in parts:
+                        self._ingest_line(ln)
+                self._notify_subs(data)
+        except OSError:
+            pass
+        finally:
+            code = self.proc.wait()
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            completed_rec: dict[str, Any] | None = None
+            owner_sid = ""
+            with self._lock:
+                if self._partial:
+                    self._ingest_line(self._partial)
+                    self._partial = ""
+                self.exit_code = code
+                self.status = "exited"
+                self.finished_at = time.time()
+                fd = self.fd
+                self.fd = -1
+                owner_sid = self.session_id
+                if owner_sid:
+                    completed_rec = {
+                        "name": self.name,
+                        "mode": self.mode,
+                        "status": "finished" if code == 0 else "failed",
+                        "exit_code": code,
+                        "elapsed_sec": int(self.finished_at - self.started_at),
+                        "task": self.task[:400],
+                        "summary": "\n".join(self.output_lines)[-1200:] or self.last_event,
+                        "events": list(self.events)[-30:],
+                        "reasoning": "\n".join(self.reasoning_lines)[-4000:],
+                        "files": [],
+                        "finished_at": self.finished_at,
+                    }
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if completed_rec is not None and owner_sid:
+                try:
+                    record_completed_worker(owner_sid, completed_rec)
+                except Exception:
+                    pass
+            self._notify_subs(None)
+            threading.Thread(target=unload_idle_ollama_models, daemon=True).start()
+
+    def write(self, data: str) -> None:
+        with self._lock:
+            if self.status != "running" or self.fd < 0:
+                return
+            fd = self.fd
+        try:
+            os.write(fd, data.encode("utf-8"))
+        except OSError:
+            pass
+
+    def resize(self, cols: int, rows: int) -> None:
+        cols = max(20, min(cols, 400))
+        rows = max(5, min(rows, 200))
+        with self._lock:
+            if self.status != "running" or self.fd < 0:
+                return
+            fd = self.fd
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        except OSError:
+            pass
+
+    def stop(self, wait_timeout: float = 2.0) -> None:
+        with self._lock:
+            if self.status != "running":
+                return
+            pid = self.proc.pid
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=wait_timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+
+    def subscribe(self, loop: asyncio.AbstractEventLoop) -> tuple[bytes, asyncio.Queue[bytes | None]]:
+        q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        with self._lock:
+            snapshot = b"".join(self.buffer)
+            if self.status == "running":
+                self.subscribers.add((loop, q))
+            else:
+                q.put_nowait(None)
+        return snapshot, q
+
+    def unsubscribe(self, loop: asyncio.AbstractEventLoop, q: asyncio.Queue[bytes | None]) -> None:
+        with self._lock:
+            self.subscribers.discard((loop, q))
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            end_t = self.finished_at or time.time()
+            return {
+                "name": self.name,
+                "session_id": self.session_id,
+                "mode": self.mode,
+                "model": self.model,
+                "task": self.task,
+                "status": self.status,
+                "exit_code": self.exit_code,
+                "elapsed_sec": int(end_t - self.started_at),
+                "last_line": self.last_event or self.last_line,
+                "last_event": self.last_event,
+                "events": list(self.events),
+                "final_output": "\n".join(self.output_lines)[-12000:],
+                "reasoning": "\n".join(self.reasoning_lines)[-12000:],
+                "recent_output": "\n".join(self.recent_lines),
+            }
+
+
+def list_workers() -> list[dict[str, Any]]:
+    res = run_git("for-each-ref", "--format=%(refname:short)|%(objectname:short)|%(subject)", "refs/heads/worker")
+    workers: list[dict[str, Any]] = []
+    with SESSIONS_LOCK:
+        live = {k: v.to_dict() for k, v in SESSIONS.items() if v is not None}
+    for line in res.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("|", 2)
+        branch = parts[0]
+        if not branch.startswith("worker/"):
+            continue
+        name = branch[len("worker/"):]
+        if not WORKER_RE.match(name):
+            continue
+        wt_path = os.path.join(REPO_ROOT, ".worktrees", name)
+        active = os.path.isdir(wt_path)
+        dirty = False
+        changed_files = 0
+        if active:
+            st = subprocess.run(["git", "-C", wt_path, "status", "--porcelain"], capture_output=True, text=True, check=False, timeout=10)
+            if st.returncode == 0:
+                lines = [l for l in st.stdout.splitlines() if l.strip()]
+                dirty = bool(lines)
+                changed_files = len(lines)
+        workers.append({
+            "name": name,
+            "branch": branch,
+            "commit": parts[1] if len(parts) > 1 else "",
+            "subject": parts[2] if len(parts) > 2 else "",
+            "active_worktree": active,
+            "dirty": dirty,
+            "changed_files": changed_files,
+            "session": live.get(name),
+        })
+    return workers
+
+
+def start_worker_session(worker: str, mode: str = "light", model: str = "", task: str = "", session_id: str = "") -> dict[str, Any]:
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
+        raise HTTPException(status_code=400, detail="Invalid worker name")
+    if not isinstance(mode, str) or mode not in ("light", "overnight"):
+        raise HTTPException(status_code=400, detail="Mode must be light or overnight")
+    if not isinstance(model, str):
+        raise HTTPException(status_code=400, detail="Invalid model")
+
+    valid_models = {m["id"] for m in load_models()}
+    if not model:
+        model = DEFAULT_LIGHT_MODEL if mode == "light" else DEFAULT_OVERNIGHT_MODEL
+    elif model not in valid_models:
+        raise HTTPException(status_code=400, detail="Unknown model")
+
+    with SESSIONS_LOCK:
+        existing = SESSIONS.get(worker)
+        if existing is not None and existing.status == "running":
+            return {"message": f"Worker '{worker}' is already running", "session": existing.to_dict()}
+        if worker in SESSIONS and existing is None:
+            raise HTTPException(status_code=409, detail=f"Worker '{worker}' is already starting")
+        running_count = sum(1 for s in SESSIONS.values() if s is not None and s.status == "running")
+        if running_count >= MAX_CONCURRENT_WORKERS:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Max concurrent workers ({MAX_CONCURRENT_WORKERS}) reached; wait for one to finish or stop one first",
+            )
+        SESSIONS[worker] = None
+
+    spawn_script = os.path.join(FRAMEWORK_ROOT, "swarm", "spawn.sh")
+    argv = [spawn_script, worker, "--native", "--mode", mode, "--model", model]
+    if task:
+        argv.extend(["--task", task])
+
+    spawn_env = os.environ.copy()
+    spawn_env["FACTORY_WORKSPACE"] = REPO_ROOT
+    if session_id and SESSION_ID_RE.match(session_id):
+        spawn_env["FACTORY_SESSION_ID"] = session_id
+
+    master_fd = -1
+    slave_fd = -1
+    try:
+        master_fd, slave_fd = pty.openpty()
+        proc = subprocess.Popen(
+            argv,
+            cwd=REPO_ROOT,
+            env=spawn_env,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            start_new_session=True,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+        session = WorkerSession(worker, mode, model, proc, master_fd, task=task, session_id=session_id)
+        master_fd = -1
+        with SESSIONS_LOCK:
+            SESSIONS[worker] = session
+        return {"message": f"Spawned sandboxed worker '{worker}'", "session": session.to_dict()}
+    except OSError as exc:
+        with SESSIONS_LOCK:
+            SESSIONS.pop(worker, None)
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        if master_fd >= 0:
+            os.close(master_fd)
+        raise HTTPException(status_code=500, detail=f"Failed to spawn worker: {exc}")
+
+
+def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bool = True) -> tuple[int, dict[str, Any]]:
+    """Merge worker/<name> into main, clean its worktree + branch, and record session ownership."""
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
+        return 400, {"error": "Invalid worker name"}
+    branch = f"worker/{worker}"
+    if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+        return 404, {"error": f"Branch {branch} not found"}
+    cur = run_git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if cur != "main":
+        return 409, {"error": f"Checkout main first (currently on {cur})"}
+    if not auto_commit_dirty and run_git("status", "--porcelain").stdout.strip():
+        return 409, {"error": "Main working tree has uncommitted changes"}
+
+    wt_path = os.path.join(REPO_ROOT, ".worktrees", worker)
+    if auto_commit_dirty and os.path.isdir(wt_path):
+        st = subprocess.run(["git", "-C", wt_path, "status", "--porcelain"], capture_output=True, text=True, check=False, timeout=10)
+        if st.stdout.strip():
+            subprocess.run(["git", "-C", wt_path, "add", "-A"], capture_output=True, text=True, check=False, timeout=15)
+            subprocess.run(
+                ["git", "-C", wt_path, "-c", "commit.gpgsign=false", "commit", "-m", f"chore: save work from {worker}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+
+    touched_out = run_git("diff", "--name-only", f"HEAD..{branch}").stdout.splitlines()
+    touched_arts = [
+        ln.strip()
+        for ln in touched_out
+        if "/" in ln.strip() and ln.strip().split("/", 1)[0] in ALLOWED_ROOMS
+    ]
+    res = run_git("merge", "--no-edit", branch)
+    if res.returncode != 0:
+        if run_git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+            run_git("merge", "--abort")
+        return 409, {"error": res.stderr.strip() or res.stdout.strip()}
+
+    if os.path.isdir(wt_path):
+        clean_env = os.environ.copy()
+        clean_env["FACTORY_WORKSPACE"] = REPO_ROOT
+        subprocess.run(
+            [os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), worker, "--force"],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+    run_git("branch", "-d", branch)
+    with SESSIONS_LOCK:
+        prev_sess = SESSIONS.pop(worker, None)
+
+    owner_sid = session_id or (prev_sess.session_id if prev_sess else "")
+    if owner_sid and SESSION_ID_RE.match(owner_sid):
+        record_session_ownership(owner_sid, worker=worker, artifacts=touched_arts)
+        record_completed_worker(owner_sid, {
+            "name": worker,
+            "mode": prev_sess.mode if prev_sess else "light",
+            "status": "merged",
+            "exit_code": prev_sess.exit_code if prev_sess else 0,
+            "elapsed_sec": int((prev_sess.finished_at or time.time()) - prev_sess.started_at) if prev_sess else 0,
+            "task": (prev_sess.task if prev_sess else "")[:400],
+            "summary": ("\n".join(prev_sess.output_lines)[-1200:] if prev_sess else "") or f"Merged into main ({len(touched_arts)} file(s))",
+            "events": list(prev_sess.events)[-30:] if prev_sess else [],
+            "reasoning": ("\n".join(prev_sess.reasoning_lines)[-4000:] if prev_sess else ""),
+            "files": touched_arts,
+            "finished_at": time.time(),
+        })
+    return 200, {"message": f"Merged {branch} into main and cleaned up worktree and branch", "files": touched_arts}
+
+
+def delete_session_and_resources(sid: str) -> dict[str, Any]:
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    with ORCHESTRATOR_LOCK:
+        if ACTIVE_ORCHESTRATOR == sid:
+            raise HTTPException(status_code=409, detail="Stop the active Orchestrator before deleting this session")
+
+    removed_workers: list[str] = []
+    removed_artifacts: list[str] = []
+    with SESSION_FILE_LOCK:
+        target = os.path.join(sessions_dir(), f"{sid}.json")
+        workers: list[str] = []
+        artifacts: list[str] = []
+        if os.path.isfile(target) and not os.path.islink(target):
+            try:
+                with open(target, encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    workers = [str(w) for w in (data.get("workers") or []) if isinstance(w, str) and WORKER_RE.match(w)]
+                    artifacts = [str(a) for a in (data.get("artifacts") or []) if isinstance(a, str)]
+            except Exception:
+                pass
+            os.remove(target)
+        sboard = os.path.join(sessions_dir(), f"{sid}.board.md")
+        if os.path.isfile(sboard) and not os.path.islink(sboard):
+            try:
+                os.remove(sboard)
+            except OSError:
+                pass
+        other_artifacts: set[str] = set()
+        for other in list_disk_sessions():
+            for a in (other.get("artifacts") or []):
+                if isinstance(a, str):
+                    other_artifacts.add(a)
+
+    for w in workers:
+        with SESSIONS_LOCK:
+            sess = SESSIONS.get(w)
+        if sess is not None:
+            with sess._lock:
+                sess.session_id = ""
+            if sess.status == "running":
+                sess.stop(wait_timeout=1.5)
+        wt_path = os.path.join(REPO_ROOT, ".worktrees", w)
+        if os.path.isdir(wt_path):
+            clean_env = os.environ.copy()
+            clean_env["FACTORY_WORKSPACE"] = REPO_ROOT
+            subprocess.run(
+                [os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), w, "--force"],
+                cwd=REPO_ROOT,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20,
+            )
+        if run_git("show-ref", "--verify", "--quiet", f"refs/heads/worker/{w}").returncode == 0:
+            run_git("branch", "-D", f"worker/{w}")
+        with SESSIONS_LOCK:
+            SESSIONS.pop(w, None)
+        removed_workers.append(w)
+
+    for art in artifacts:
+        if art in other_artifacts or "/" not in art:
+            continue
+        room, rel = art.split("/", 1)
+        try:
+            real_target = safe_room_path(room, rel, must_exist=True)
+            os.remove(real_target)
+            removed_artifacts.append(art)
+        except (HTTPException, OSError):
+            pass
+
+    return {"deleted": sid, "removed_workers": removed_workers, "removed_artifacts": removed_artifacts}
+
+
+def stop_all_for_session(sid: str) -> dict[str, Any]:
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        raise HTTPException(status_code=400, detail="Invalid session_id")
+
+    with ORCHESTRATOR_LOCK:
+        ev = STOP_EVENTS.get(sid)
+        if ev is not None:
+            ev.set()
+
+    owned_names: set[str] = set()
+    target = os.path.join(sessions_dir(), f"{sid}.json")
+    if os.path.isfile(target) and not os.path.islink(target):
+        try:
+            with open(target, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                owned_names.update(str(w) for w in (data.get("workers") or []) if isinstance(w, str))
+        except Exception:
+            pass
+
+    to_stop: list[WorkerSession] = []
+    with SESSIONS_LOCK:
+        for w_name, sess in SESSIONS.items():
+            if sess is not None and sess.status == "running" and (sess.session_id == sid or w_name in owned_names):
+                to_stop.append(sess)
+
+    stopped: list[str] = []
+    for sess in to_stop:
+        sess.stop(wait_timeout=1.5)
+        stopped.append(sess.name)
+
+    unloaded = unload_idle_ollama_models(force=True)
+    msg = f"Stopped Orchestrator and {len(stopped)} subagent(s)" if stopped else "Stopped Orchestrator"
+    if unloaded:
+        msg += " (unloaded Ollama memory)"
+    return {"session_id": sid, "stopped_workers": stopped, "unloaded_models": unloaded, "message": msg}

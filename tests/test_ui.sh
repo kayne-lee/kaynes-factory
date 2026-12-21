@@ -16,18 +16,20 @@ if [[ -e "$REPO_ROOT/ui/static/painting.jpg" ]]; then
   exit 1
 fi
 
-# 1. Zero AI-slop copy/style checks (no em/en dashes, no ALL-CAPS eyebrows)
-python3 - "$HTML" <<'PY'
+# 1. Zero AI-slop copy/style checks across HTML, CSS, and JS
+python3 - "$HTML" "$REPO_ROOT/ui/static/styles.css" "$REPO_ROOT/ui/static/app.js" <<'PY'
 import sys
-text = open(sys.argv[1], encoding="utf-8").read()
-if "\u2014" in text or "\u2013" in text:
-    print("FAIL: em/en dash found in ui/index.html")
-    sys.exit(1)
-if "text-transform: uppercase" in text.lower():
-    print("FAIL: text-transform: uppercase found in ui/index.html")
-    sys.exit(1)
-for required in ("xterm", "swarm-graph", "chat-input"):
-    if required not in text:
+for path in sys.argv[1:]:
+    text = open(path, encoding="utf-8").read()
+    if "\u2014" in text or "\u2013" in text:
+        print(f"FAIL: em/en dash found in {path}")
+        sys.exit(1)
+    if "text-transform: uppercase" in text.lower():
+        print(f"FAIL: text-transform: uppercase found in {path}")
+        sys.exit(1)
+html_text = open(sys.argv[1], encoding="utf-8").read()
+for required in ("xterm", "agent-cards", "chat-input", "stop-all-btn", "/static/styles.css", "/static/app.js"):
+    if required not in html_text:
         print(f"FAIL: missing expected UI element '{required}' in ui/index.html")
         sys.exit(1)
 PY
@@ -58,13 +60,16 @@ if [[ "$READY" -ne 1 ]]; then
   exit 1
 fi
 
-# 3. GET / returns HTML with CSRF token
+# 3. GET / returns HTML with CSRF token, and static CSS/JS assets load cleanly
 HOME_HTML="$(curl -sS "http://127.0.0.1:$PORT/")"
 TOKEN="$(printf '%s' "$HOME_HTML" | sed -n 's/.*name="factory-token" content="\([^"]*\)".*/\1/p')"
 if [[ -z "$TOKEN" ]]; then
   echo "FAIL: missing factory-token meta tag in /"
   exit 1
 fi
+CSS_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/static/styles.css")"
+JS_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/static/app.js")"
+[[ "$CSS_CODE" == "200" && "$JS_CODE" == "200" ]] || { echo "FAIL: static assets returned CSS=$CSS_CODE JS=$JS_CODE"; exit 1; }
 
 # 4. GET /api/state returns rooms, workers, tasks, models, and live_sessions
 STATE_JSON="$(curl -sS "http://127.0.0.1:$PORT/api/state")"

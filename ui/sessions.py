@@ -1,0 +1,320 @@
+"""Disk-backed Orchestrator sessions, per-session boards, ownership, and private GitHub sync."""
+
+import datetime
+import json
+import os
+import re
+import threading
+import time
+from typing import Any
+
+import httpx
+from fastapi import HTTPException
+
+from config import (
+    ALLOWED_ROOMS,
+    BOARD_MAX_LINES,
+    DEFAULT_OLLAMA_MODEL,
+    MAX_FILE_BYTES,
+    OLLAMA_URL,
+    REPO_ROOT,
+    SESSION_ID_RE,
+    WORKER_RE,
+    is_private_vault,
+    load_models,
+    run_git,
+)
+
+SESSION_FILE_LOCK = threading.Lock()
+BOARD_LOCK = threading.Lock()
+SYNC_LOCK = threading.Lock()
+
+
+def sessions_dir() -> str:
+    return os.path.join(REPO_ROOT, "sessions")
+
+
+def heuristic_title(prompt: str) -> str:
+    text = re.sub(r"\s+", " ", (prompt or "").strip())
+    text = re.sub(
+        r"^(you are (the )?(orchestrator|coordinator)(\s+of(\s+(a|an|the))?)?(\s+[^.,:]+?)?[.,:\s]+|act as [^.,:]+[.,:\s]*|please\s+)",
+        "",
+        text,
+        flags=re.I,
+    ).strip()
+    text = re.sub(r"^(of\s+(a|an|the)\s+|of\s+|a\s+|an\s+|the\s+)", "", text, flags=re.I).strip()
+    words = [w for w in re.split(r"[\s/`*_#]+", text) if w]
+    title = " ".join(words[:5]).strip(" .,:;-\"'")
+    return title[:44] if title else "Orchestrator"
+
+
+def list_disk_sessions() -> list[dict[str, Any]]:
+    sdir = sessions_dir()
+    if not os.path.isdir(sdir):
+        return []
+    out: list[dict[str, Any]] = []
+    for name in sorted(os.listdir(sdir)):
+        if not name.endswith(".json"):
+            continue
+        full = os.path.join(sdir, name)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        try:
+            with open(full, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("id"), str):
+                out.append(data)
+        except Exception:
+            continue
+    out.sort(key=lambda s: float(s.get("updated_at", 0)), reverse=True)
+    return out
+
+
+def _read_session_unlocked(sid: str) -> dict[str, Any]:
+    target = os.path.join(sessions_dir(), f"{sid}.json")
+    data: dict[str, Any] = {
+        "id": sid,
+        "title": "Orchestrator",
+        "updated_at": time.time(),
+        "messages": [],
+        "workers": [],
+        "artifacts": [],
+        "completed_workers": [],
+    }
+    if os.path.isfile(target) and not os.path.islink(target):
+        try:
+            with open(target, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data.update(loaded)
+        except Exception:
+            pass
+    return data
+
+
+def _write_session_unlocked(sid: str, data: dict[str, Any]) -> None:
+    sdir = sessions_dir()
+    os.makedirs(sdir, exist_ok=True)
+    target = os.path.join(sdir, f"{sid}.json")
+    with open(target, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def record_session_ownership(sid: str, worker: str | None = None, artifacts: list[str] | None = None) -> None:
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        return
+    with SESSION_FILE_LOCK:
+        data = _read_session_unlocked(sid)
+        w_list = [str(w) for w in (data.get("workers") or []) if isinstance(w, str)]
+        a_list = [str(a) for a in (data.get("artifacts") or []) if isinstance(a, str)]
+        if worker and WORKER_RE.match(worker) and worker not in w_list:
+            w_list.append(worker)
+        for art in (artifacts or []):
+            clean = art.lstrip("/")
+            if "/" in clean and clean.split("/", 1)[0] in ALLOWED_ROOMS and clean not in a_list:
+                a_list.append(clean)
+        data["workers"] = w_list
+        data["artifacts"] = a_list
+        data["updated_at"] = time.time()
+        _write_session_unlocked(sid, data)
+
+
+def record_completed_worker(sid: str, summary: dict[str, Any]) -> None:
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        return
+    w_name = str(summary.get("name", ""))
+    if not WORKER_RE.match(w_name):
+        return
+    with SESSION_FILE_LOCK:
+        data = _read_session_unlocked(sid)
+        w_list = [str(w) for w in (data.get("workers") or []) if isinstance(w, str)]
+        if w_name not in w_list:
+            w_list.append(w_name)
+        completed = [c for c in (data.get("completed_workers") or []) if isinstance(c, dict) and c.get("name") != w_name]
+        completed.append(summary)
+        data["workers"] = w_list
+        data["completed_workers"] = completed[-40:]
+        data["updated_at"] = time.time()
+        _write_session_unlocked(sid, data)
+
+
+def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
+    sid = session.get("id")
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    title = str(session.get("title", "Orchestrator"))[:80]
+    raw_msgs = session.get("messages", [])
+    if not isinstance(raw_msgs, list):
+        raise HTTPException(status_code=400, detail="messages must be a list")
+    clean_msgs = []
+    for m in raw_msgs[-60:]:
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
+            entry: dict[str, Any] = {"role": m["role"], "content": str(m["content"])}
+            if isinstance(m.get("updates"), list):
+                entry["updates"] = [str(u)[:300] for u in m["updates"][-50:]]
+            clean_msgs.append(entry)
+    with SESSION_FILE_LOCK:
+        prev = _read_session_unlocked(sid)
+        workers = [str(w) for w in (prev.get("workers") or []) if isinstance(w, str)]
+        artifacts = [str(a) for a in (prev.get("artifacts") or []) if isinstance(a, str)]
+        completed = [c for c in (prev.get("completed_workers") or []) if isinstance(c, dict)]
+        for w in (session.get("workers") or []):
+            if isinstance(w, str) and WORKER_RE.match(w) and w not in workers:
+                workers.append(w)
+        for a in (session.get("artifacts") or []):
+            if isinstance(a, str) and "/" in a and a.split("/", 1)[0] in ALLOWED_ROOMS and a not in artifacts:
+                artifacts.append(a)
+        record = {
+            "id": sid,
+            "title": title,
+            "updated_at": time.time(),
+            "messages": clean_msgs,
+            "workers": workers,
+            "artifacts": artifacts,
+            "completed_workers": completed[-40:],
+        }
+        _write_session_unlocked(sid, record)
+    return record
+
+
+async def generate_session_title(sid: str, prompt: str, model_id: str) -> str:
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    title = heuristic_title(prompt)
+    models = {m["id"]: m["ollama_name"] for m in load_models()}
+    ollama_model = models.get(model_id, DEFAULT_OLLAMA_MODEL)
+    if prompt:
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.post(
+                    f"{OLLAMA_URL}/api/chat",
+                    json={
+                        "model": ollama_model,
+                        "stream": False,
+                        "think": False,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": "Generate a concise 3 to 5 word title summarizing the user's goal. Return ONLY the title with no quotes, no markdown, and no trailing punctuation.",
+                            },
+                            {"role": "user", "content": prompt[:1200]},
+                        ],
+                        "options": {"num_ctx": 2048, "num_predict": 24},
+                    },
+                )
+                if resp.status_code == 200:
+                    raw_t = ((resp.json().get("message") or {}).get("content") or "").strip()
+                    first_line = raw_t.splitlines()[0] if raw_t else ""
+                    cleaned = re.sub(r"^[\"'`*#:\-\s]+|[\"'`*#.,:;!\s]+$", "", first_line).strip()
+                    if 2 <= len(cleaned) <= 48:
+                        title = cleaned
+        except Exception:
+            pass
+    with SESSION_FILE_LOCK:
+        target = os.path.join(sessions_dir(), f"{sid}.json")
+        if os.path.isfile(target) and not os.path.islink(target):
+            data = _read_session_unlocked(sid)
+            data["title"] = title
+            _write_session_unlocked(sid, data)
+    return title
+
+
+def sync_private_vault(reason: str = "update sessions") -> dict[str, Any]:
+    if not is_private_vault():
+        raise HTTPException(
+            status_code=403,
+            detail="Auto-push disabled for public framework repo (set FACTORY_WORKSPACE to a private repo)",
+        )
+    with SYNC_LOCK:
+        paths = [
+            p
+            for p in ("sessions", "BOARD.md", "ideas", "research", "experiments", "projects")
+            if os.path.exists(os.path.join(REPO_ROOT, p)) or run_git("ls-files", "--", p).stdout.strip()
+        ]
+        if not paths:
+            return {"message": "Nothing to sync", "pushed": False}
+        run_git("add", "-A", "--", *paths)
+        st = run_git("diff", "--cached", "--name-only")
+        if st.stdout.strip():
+            safe_reason = re.sub(r"[^a-zA-Z0-9 _.:/-]", "", reason)[:72] or "update sessions"
+            cm = run_git("-c", "commit.gpgsign=false", "commit", "-m", f"chore(session): {safe_reason}")
+            if cm.returncode != 0:
+                raise HTTPException(status_code=409, detail=cm.stderr.strip() or cm.stdout.strip())
+        push = run_git("push", "origin", "main", timeout=45)
+        if push.returncode != 0:
+            raise HTTPException(status_code=502, detail=push.stderr.strip() or push.stdout.strip())
+        return {"message": "Synced to private GitHub", "pushed": True}
+
+
+def board_path(session_id: str = "") -> str:
+    if isinstance(session_id, str) and SESSION_ID_RE.match(session_id):
+        sdir = sessions_dir()
+        os.makedirs(sdir, exist_ok=True)
+        return os.path.join(sdir, f"{session_id}.board.md")
+    return os.path.join(REPO_ROOT, "BOARD.md")
+
+
+def read_board_text(session_id: str = "") -> str:
+    p = board_path(session_id)
+    try:
+        with open(p, "rb") as f:
+            return f.read(MAX_FILE_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def append_board_entry(sender: str, message: str, session_id: str = "") -> str:
+    clean = " ".join(message.strip().splitlines())[:600]
+    if not clean:
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
+    ts = datetime.datetime.now().strftime("%H:%M")
+    line = f"- [{ts}] **{sender}**: {clean}\n"
+    with BOARD_LOCK:
+        p = board_path(session_id)
+        if not os.path.isfile(p):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("# Swarm Message Board\n\n")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(line)
+        text = read_board_text(session_id)
+    if len(text.splitlines()) > BOARD_MAX_LINES:
+        compact_board_sync(session_id=session_id)
+    return line.strip()
+
+
+def compact_board_sync(model_name: str = DEFAULT_OLLAMA_MODEL, session_id: str = "") -> str:
+    with BOARD_LOCK:
+        text = read_board_text(session_id)
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        if len(lines) <= 24:
+            return text
+        older = "\n".join(lines[:-20])
+        recent = "\n".join(lines[-20:])
+        summary = ""
+        try:
+            resp = httpx.post(
+                f"{OLLAMA_URL}/api/chat",
+                json={
+                    "model": model_name,
+                    "stream": False,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "Summarize these older swarm board messages into 5-8 crisp bullet points preserving key findings, file paths, and decisions.",
+                        },
+                        {"role": "user", "content": older[:16000]},
+                    ],
+                    "options": {"num_ctx": 8192},
+                },
+                timeout=45.0,
+            )
+            if resp.status_code == 200:
+                summary = (resp.json().get("message") or {}).get("content", "").strip()
+        except Exception:
+            summary = ""
+        if not summary:
+            summary = f"- Compacted {len(lines) - 20} earlier board entries."
+        compacted = f"# Swarm Message Board\n\n## Compacted Summary\n{summary}\n\n## Recent Messages\n{recent}\n"
+        with open(board_path(session_id), "w", encoding="utf-8") as f:
+            f.write(compacted)
+        return compacted

@@ -1,48 +1,48 @@
 # Kayne's Factory
 
-A sandboxed public "agent house" for running local AI agent swarms (OpenCode + Ollama) on macOS Apple Silicon without letting agents escape to sensitive host files or leak secrets into public commits.
+A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for macOS Apple Silicon (Ollama + macOS Seatbelt / Docker `sbx`). Run long-horizon research, ideation, and coding swarms locally without letting agents escape to host files or leak secrets into public commits.
 
-## Rooms
-- `ideas/` — brainstorms, specs, and pitches
-- `research/` — research notes and comparisons
-- `experiments/` — quick spikes and prototypes
-- `projects/` — small apps, tools, and features
-- `swarm/` — task board (`TASKS.md`), worker launcher (`spawn.sh`), cleanup (`cleanup.sh`), and pre-commit secret guard
+## Architecture
 
-## Quick Start
+- **`ui/`** — Localhost-only FastAPI command center (`http://127.0.0.1:8787`, zero build step):
+  - `ui/server.py` — FastAPI app, Host/Origin/CSRF/CSP security middleware, HTTP & WebSocket routes
+  - `ui/config.py` — workspace paths, regex validators, git/room/model helpers
+  - `ui/sessions.py` — disk-backed sessions (`sessions/<id>.json`), auto-naming, per-session boards (`sessions/<id>.board.md`), private GitHub sync
+  - `ui/workers.py` — sandboxed PTY `WorkerSession`, structured progress parser, git merge/cleanup, Ollama memory auto-unload
+  - `ui/orchestrator.py` — Orchestrator tool suite, streaming auto-continue loop, retries, and session compaction
+  - `ui/index.html`, `ui/static/styles.css`, `ui/static/app.js` — frosted dark-glass UI with session-scoped **Swarm** (Running/Completed), **Files**, and **Board** panels plus unified **Stop all**
+- **`swarm/`** — Sandboxed worker execution:
+  - `swarm/spawn.sh` — isolated git worktree + macOS Seatbelt (`--native`) or Docker `sbx` jail with `light` (9B, `nice -n 10`) and `overnight` (30B, `caffeinate -i`) modes
+  - `swarm/worker.py` — zero-dependency Python stdlib headless worker with web search (DuckDuckGo Lite), URL fetch, file/shell tools, session board, retries, and crash checkpointing
+  - `swarm/cleanup.sh`, `swarm/pre-commit`, `swarm/install-hooks.sh`, `swarm/ui.sh`
+- **`tests/`** — `test_ui.sh`, `test_pre_commit.sh`, `test_sandbox.sh`
 
-1. **Install the local secret-scanning pre-commit hook** (once per clone):
-   ```bash
-   ./swarm/install-hooks.sh
-   ```
+## Public Framework + Private Vault Setup
 
-2. **Spawn an isolated swarm worker** (creates `.worktrees/<name>` on branch `worker/<name>`):
-   ```bash
-   # Light mode (default): 9B model (6.6 GB) + nice -n 10 (lowers client/tool CPU priority)
-   ./swarm/spawn.sh research-1 --native --mode light
+Keep `kaynes-factory` 100% public while storing all real ideas, research, sessions, and worker branches in a separate private git repo:
 
-   # Overnight / away mode: 30B model (18 GB) + caffeinate -i (prevents idle sleep)
-   ./swarm/spawn.sh coder-1 --native --mode overnight
+```bash
+# 1. Install the secret-scanning pre-commit hook (once per repo)
+./swarm/install-hooks.sh
 
-   # Override model in either mode (e.g. Gemma 4 26B overnight)
-   ./swarm/spawn.sh idea-1 --native --mode overnight --model ollama/huihui_ai/gemma-4-abliterated:26b
+# 2. Launch the Command Center pointed at your private vault repo
+FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
+# Opens at http://127.0.0.1:8787
+```
 
-   # Docker Sandboxes (sbx) microVM (--mode applies host nice/caffeinate; pick model via /models inside OpenCode)
-   ./swarm/spawn.sh exp-1 --mode overnight
-   ```
+- **Auto-sync guard:** `Sync` and post-turn auto-commits push only to your private `FACTORY_WORKSPACE` repo and refuse (`403`) to push to the public `kaynes-factory` repo.
+- **Session isolation:** Each session is one Orchestrator with its own Running/Completed subagents, owned artifacts, and isolated message board. Deleting a session removes its chat history, tied workers/branches, board, and exclusively-owned artifacts.
+- **Memory cleanup:** Idle Ollama models are automatically unloaded (`keep_alive: 0`) when a run finishes or when you click **Stop all**.
 
-3. **Optional local web command center (Chat + live worker terminals + swarm graph, localhost only):**
-   ```bash
-   ./swarm/ui.sh
-   # Opens at http://127.0.0.1:8787 (0 MB RAM when not running)
+## CLI Usage (Optional)
 
-   # Keep your work in a separate private git repo while keeping this framework public:
-   FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
-   ```
+```bash
+# Spawn an isolated worker manually
+./swarm/spawn.sh scout-1 --native --mode light
+./swarm/spawn.sh coder-1 --native --mode overnight
 
-4. **Review and merge worker output:**
-   ```bash
-   git diff main..worker/coder-1
-   git merge worker/coder-1
-   ./swarm/cleanup.sh coder-1
-   ```
+# Review, merge, and clean up
+git diff main..worker/coder-1
+git merge worker/coder-1
+./swarm/cleanup.sh coder-1
+```
