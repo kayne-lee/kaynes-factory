@@ -172,6 +172,7 @@ cat > "$PROFILE" <<EOF
   (subpath "$WORKTREE_REAL")
   (subpath "$COMMON_REAL")
   (literal "$MAIN_REAL/swarm/pre-commit")
+  (literal "$MAIN_REAL/swarm/worker.py")
   (subpath "$WORKER_TMP_REAL")
   (subpath "$HOME_REAL/.opencode")
   (subpath "$HOME_REAL/.config/opencode")
@@ -190,6 +191,12 @@ cat > "$PROFILE" <<EOF
   (remote unix-socket (literal "/private/var/run/mDNSResponder")))
 EOF
 
+if [[ -n "$TASK_PROMPT" ]]; then
+  OC_CONFIG="{\"model\":\"$MODEL\",\"plugins\":[]}"
+else
+  OC_CONFIG="{\"model\":\"$MODEL\"}"
+fi
+
 CLEAN_ENV=(
   "PATH=$PATH"
   "HOME=$HOME"
@@ -200,10 +207,11 @@ CLEAN_ENV=(
   "XDG_DATA_HOME=$WORKER_TMP_REAL/xdg-data"
   "XDG_STATE_HOME=$WORKER_TMP_REAL/xdg-state"
   "XDG_CACHE_HOME=$WORKER_TMP_REAL/xdg-cache"
+  "npm_config_cache=$WORKER_TMP_REAL/npm-cache"
   "GIT_CONFIG_COUNT=1"
   "GIT_CONFIG_KEY_0=commit.gpgsign"
   "GIT_CONFIG_VALUE_0=false"
-  "OPENCODE_CONFIG_CONTENT={\"model\":\"$MODEL\"}"
+  "OPENCODE_CONFIG_CONTENT=$OC_CONFIG"
   "FACTORY_MODE=$MODE"
   "FACTORY_MODEL=$MODEL"
 )
@@ -218,6 +226,9 @@ fi
 cd "$WORKTREE_DIR"
 if [[ -n "$EXEC_CMD" ]]; then
   "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" /bin/bash -c "$EXEC_CMD"
+elif [[ -n "$TASK_PROMPT" ]]; then
+  echo "Launching worker '$WORKER' in macOS Seatbelt ($WORKTREE_DIR, mode: $MODE, model: $MODEL)..."
+  "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" /usr/bin/python3 -u "$MAIN_REAL/swarm/worker.py" "$MODEL" "$TASK_PROMPT"
 else
   OPENCODE_BIN="$(command -v opencode || echo "$HOME/.opencode/bin/opencode")"
   if [[ ! -x "$OPENCODE_BIN" ]]; then
@@ -225,9 +236,5 @@ else
     exit 1
   fi
   echo "Launching worker '$WORKER' in macOS Seatbelt ($WORKTREE_DIR, mode: $MODE, model: $MODEL)..."
-  if [[ -n "$TASK_PROMPT" ]]; then
-    "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" run --standalone --auto --thinking --model "$MODEL" "$TASK_PROMPT"
-  else
-    "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" --standalone
-  fi
+  "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" --standalone
 fi
