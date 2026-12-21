@@ -59,6 +59,7 @@ function makePage({ files = {}, chat }) {
     page.calls.push({ url, body });
     const { server } = page;
     if (url === "/api/chat") return chat(page, opts);
+    if (url === "/api/chat/intake") return new Promise(r => { page.answerIntake = () => r(json({ questions: [] })); });
     if (url.startsWith("/api/state")) return json({ files: server.files, workers: server.workers, live_sessions: server.live, models: [], active_coordinator: server.active });
     if (url.startsWith("/api/sessions?")) return json({ sessions: [] });
     if (url === "/api/sessions" && body) { server.saved = body; return json({ session: {} }); }
@@ -99,6 +100,23 @@ async function start(page, text = "go") {
 }
 
 const tests = {
+  async "clearing or switching during intake drops the late questions"() {
+    for (const leave of ['document.getElementById("clear-chat-btn").onclick()', 'switchSession("s-2")']) {
+      const page = makePage({ chat: hangingChat("hi") });
+      await settle();
+      page.run("sessions.forEach(s => { s.intake_done = false; })");
+      await start(page);
+      assert.ok(page.answerIntake, "intake did not start");
+      page.run(leave);
+      page.answerIntake();
+      await settle();
+      assert.equal(chatCalls(page), 0, "the old prompt was sent");
+      page.run("sessions.forEach(s => { s.intake_done = true; })");
+      await start(page, "next");
+      assert.equal(chatCalls(page), 1, "sending is still blocked");
+    }
+  },
+
   async "clearing mid-run leaves an empty chat (#61)"() {
     for (const text of ["partial reply", ""]) {
       const page = makePage({ chat: hangingChat(text) });

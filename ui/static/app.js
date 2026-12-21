@@ -425,7 +425,8 @@ function appendChatBubble(role, text) {
 async function startIntakeFlow(initialPrompt) {
   const cur = currentSession();
   if (!cur || intakePending || chatStreaming) return;
-  intakePending = true;
+  // Clearing, switching or starting a session resets this, so late questions can't land in another chat.
+  const mine = intakePending = {};
   document.getElementById("chat-empty").classList.add("hidden");
   const col = document.getElementById("chat-col");
 
@@ -447,6 +448,7 @@ async function startIntakeFlow(initialPrompt) {
   } catch {
     questions = [];
   }
+  if (intakePending !== mine) return;
 
   if (!questions.length) {
     card.remove();
@@ -1255,6 +1257,7 @@ async function openFileDrawer(path) {
     document.getElementById("file-editor").value = data.content;
     file.saved = document.getElementById("file-editor").value;
     renderMarkdownInto(preview, data.content);
+    if (data.lossy) problem = "Editing is off: this file is not UTF-8 text, so saving would damage it.";
     if (data.truncated) problem = "Editing is off: this file is too large, so only the first part is shown.";
   } catch (err) {
     if (drawerFile !== file) return;
@@ -1324,6 +1327,7 @@ document.getElementById("sync-btn").onclick = async () => {
 
 document.getElementById("clear-chat-btn").onclick = () => {
   if (chatStreaming && chatAbort) chatAbort.abort();
+  intakePending = false;
   chatHistory = [];
   persistChat();
   renderChatMessages();

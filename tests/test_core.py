@@ -421,6 +421,14 @@ class UiServer(Base):
         full = self.get("/api/sessions").json()["sessions"]
         self.assertEqual([len(s["messages"]) for s in full], [1, 1])
 
+    def test_files_that_are_not_utf8_are_flagged(self):
+        os.makedirs(os.path.join(WS, "sessions/s-1/files"))
+        for name, data in {"ok.md": "caf\u00e9".encode(), "latin.txt": "caf\u00e9".encode("latin-1")}.items():
+            with open(os.path.join(WS, "sessions/s-1/files", name), "wb") as f:
+                f.write(data)
+        lossy = {n: self.get(f"/api/file?session_id=s-1&path=files/{n}").json()["lossy"] for n in ("ok.md", "latin.txt")}
+        self.assertEqual(lossy, {"ok.md": False, "latin.txt": True})
+
     def test_page_loads_nothing_from_other_hosts(self):
         page = self.get("/")
         csp = page.headers["content-security-policy"]

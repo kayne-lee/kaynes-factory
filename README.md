@@ -68,6 +68,7 @@ bash tests/test_ui.sh
 bash tests/test_sandbox.sh
 bash tests/test_evals.sh
 uv run --script tests/test_core.py
+node tests/test_ui_logic.mjs
 ```
 
 ## Evals

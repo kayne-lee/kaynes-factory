@@ -146,8 +146,10 @@ def get_file(session_id: str = "", path: str = ""):
     except OSError:
         raise HTTPException(status_code=500, detail="Unable to read file")
     truncated = len(raw) > MAX_FILE_BYTES
-    content = raw[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
-    return {"session_id": session_id, "path": path, "content": content, "truncated": truncated}
+    raw = raw[:MAX_FILE_BYTES]
+    content = raw.decode("utf-8", errors="replace")
+    lossy = content.encode("utf-8") != raw
+    return {"session_id": session_id, "path": path, "content": content, "truncated": truncated, "lossy": lossy}
 
 
 @app.post("/api/file")
