@@ -635,6 +635,28 @@
     .diff-del { color: #fca5a5; }
     .diff-hunk { color: #93c5fd; }
 
+    .run-banner {
+      width: 100%;
+      max-width: 760px;
+      margin: 0 auto 8px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: rgba(34, 197, 94, 0.08);
+      border: 1px solid rgba(34, 197, 94, 0.28);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+
+    .run-banner-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .swarm-sec-title { font-size: 12px; font-weight: 500; color: var(--ink-3); margin: 4px 0 2px; }
+    .agent-task { font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .drawer-events { display: flex; flex-direction: column; gap: 5px; }
+    .drawer-event { font-size: 12.5px; color: var(--ink-2); padding: 5px 9px; border-radius: 6px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border); }
+
     .toast {
       position: fixed;
       right: 16px;
@@ -665,10 +687,10 @@
       <div class="brand">
         <div class="brand-mark">KF</div>
         <h1>Kayne's Factory</h1>
-        <span class="crumb" id="session-crumb">Coordinator 1</span>
+        <span class="crumb" id="session-crumb">Orchestrator 1</span>
       </div>
       <div class="top-actions">
-        <div class="seg" role="group" aria-label="Coordinator mode">
+        <div class="seg" role="group" aria-label="Orchestrator mode">
           <button type="button" id="mode-light" class="active">Light</button>
           <button type="button" id="mode-overnight">Overnight</button>
         </div>
@@ -689,15 +711,22 @@
         <div class="chat-scroll" id="chat-messages">
           <div class="chat-col" id="chat-col">
             <div class="empty-state" id="chat-empty">
-              <h2>What should this Coordinator work on?</h2>
-              <p>Each session runs continuously until finished, spawning sandboxed swarms in Light or Overnight mode and coordinating on the shared Board.</p>
+              <h2>What should this Orchestrator work on?</h2>
+              <p>Each session runs continuously until finished, spawning sandboxed subagents in Light or Overnight mode and coordinating on its own session Board.</p>
             </div>
           </div>
         </div>
 
-        <div class="composer-wrap">
+        <div class="composer-wrap" style="flex-direction:column; align-items:center;">
+          <div class="run-banner hidden" id="run-banner">
+            <div class="run-banner-left">
+              <span class="dot pulsing"></span>
+              <span id="run-banner-text">Orchestrator running</span>
+            </div>
+            <button type="button" id="stop-all-btn" class="btn danger sm">Stop all</button>
+          </div>
           <div class="composer">
-            <textarea id="chat-input" placeholder="Give the Coordinator a research or ideation goal... (Enter to send, Shift+Enter for newline)"></textarea>
+            <textarea id="chat-input" placeholder="Give the Orchestrator a research or ideation goal... (Enter to send, Shift+Enter for newline)"></textarea>
             <div class="composer-bar">
               <span id="context-pill">No file attached</span>
               <div style="display:flex; gap:6px;">
@@ -721,9 +750,6 @@
         </div>
 
         <div class="insp-body" id="insp-swarm">
-          <div class="graph-box">
-            <svg id="swarm-graph" viewBox="0 0 320 164" role="img" aria-label="Live subagent swarm topology"></svg>
-          </div>
           <div id="agent-cards" style="display:flex; flex-direction:column; gap:8px;"></div>
         </div>
 
@@ -767,9 +793,17 @@
         <div class="drawer-box" id="drawer-task"></div>
       </div>
       <div class="drawer-sec">
-        <h4>Live progress and reasoning</h4>
-        <div class="drawer-box mono" id="drawer-progress"></div>
+        <h4>Activity updates</h4>
+        <div class="drawer-events" id="drawer-events"></div>
       </div>
+      <div class="drawer-sec hidden" id="drawer-output-sec">
+        <h4>Output summary</h4>
+        <div class="drawer-box" id="drawer-output"></div>
+      </div>
+      <details class="thinking-box hidden" id="drawer-reason-box">
+        <summary>Reasoning</summary>
+        <div class="thinking-body" id="drawer-reason-body"></div>
+      </details>
     </div>
     <div class="drawer-body hidden" id="drawer-term-pane">
       <div id="drawer-term-mount"></div>
@@ -889,8 +923,8 @@
     }
 
     // Sessions (1 session = 1 Coordinator)
-    function makeSession(title = "New coordinator", messages = []) {
-      return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages, workers: [], artifacts: [] };
+    function makeSession(title = "New orchestrator", messages = []) {
+      return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages, workers: [], artifacts: [], completed_workers: [] };
     }
 
     function currentSession() {
@@ -919,7 +953,7 @@
       const target = sessions.find(s => s.id === id);
       if (!target) return;
       if (chatStreaming && id === currentSessionId) {
-        notify("Stop the active Coordinator before deleting this session");
+        notify("Stop the active Orchestrator before deleting this session");
         return;
       }
       if (!confirm(`Delete "${target.title}" along with its chat history, workers, and session files?`)) return;
@@ -927,7 +961,7 @@
         const res = await apiPost("/api/sessions/delete", { id });
         sessions = sessions.filter(s => s.id !== id);
         if (!sessions.length) {
-          const fresh = makeSession("New coordinator", []);
+          const fresh = makeSession("New orchestrator", []);
           sessions = [fresh];
           currentSessionId = fresh.id;
         } else if (currentSessionId === id) {
@@ -963,11 +997,11 @@
       const s = currentSession();
       if (s) {
         s.messages = chatHistory.slice(-60);
-        const needsAutoTitle = (s.title === "New coordinator" || s.title === "Coordinator 1") && chatHistory.length;
+        const needsAutoTitle = (s.title === "New orchestrator" || s.title === "Orchestrator 1" || s.title === "New coordinator" || s.title === "Coordinator 1") && chatHistory.length;
         if (needsAutoTitle) {
           const firstUser = chatHistory.find(m => m.role === "user");
           if (firstUser) {
-            s.title = firstUser.content.trim().slice(0, 30) || "Coordinator";
+            s.title = firstUser.content.trim().slice(0, 30) || "Orchestrator";
             requestAutoTitle(s.id, firstUser.content);
           }
         }
@@ -1052,13 +1086,18 @@
     }
 
     function switchSession(id) {
-      if (chatStreaming) { notify("Stop the active Coordinator before switching sessions"); return; }
+      if (chatStreaming) { notify("Stop the active Orchestrator before switching sessions"); return; }
       const target = sessions.find(s => s.id === id);
       if (!target) return;
+      closeAgentDrawer();
       currentSessionId = target.id;
       chatHistory = [...(target.messages || [])];
       persistChat();
       renderChatMessages();
+      renderAgentCards();
+      renderFilesList();
+      updateRunBanner();
+      if (activeInsp === "board") loadBoard();
     }
 
     async function restoreChat() {
@@ -1090,7 +1129,7 @@
               const old = JSON.parse(oldRaw);
               if (Array.isArray(old)) legacy = old.filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string");
             }
-            const s = makeSession(legacy.length ? legacy[0].content.trim().slice(0, 30) : "Coordinator 1", legacy);
+            const s = makeSession(legacy.length ? legacy[0].content.trim().slice(0, 30) : "Orchestrator 1", legacy);
             sessions = [s];
             currentSessionId = s.id;
           }
@@ -1099,7 +1138,7 @@
             apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages || [] }).catch(() => {});
           }
         } catch {
-          const s = makeSession("Coordinator 1", []);
+          const s = makeSession("Orchestrator 1", []);
           sessions = [s];
           currentSessionId = s.id;
         }
@@ -1155,7 +1194,7 @@
         const dot = document.createElement("span");
         dot.className = "dot pulsing";
         const label = document.createElement("span");
-        label.textContent = document.getElementById("model-select").selectedOptions[0]?.textContent || "Coordinator";
+        label.textContent = document.getElementById("model-select").selectedOptions[0]?.textContent || "Orchestrator";
         const statusText = document.createElement("span");
         statusText.style.color = "var(--ink-3)";
         statusText.textContent = "Starting (0.0s)";
@@ -1200,7 +1239,7 @@
       const sendBtn = document.getElementById("send-chat-btn");
       if (chatStreaming && chatAbort && !hasOverride) { chatAbort.abort(); return; }
       if (state.active_coordinator && state.active_coordinator !== currentSessionId) {
-        notify("Another Coordinator session is already running");
+        notify("Another Orchestrator session is already running");
         return;
       }
       const input = document.getElementById("chat-input");
@@ -1213,6 +1252,7 @@
       autoScrollChat = true;
       chatStreaming = true;
       chatAbort = new AbortController();
+      updateRunBanner();
       sendBtn.textContent = "Stop";
       sendBtn.classList.remove("primary");
       sendBtn.classList.add("danger");
@@ -1398,6 +1438,7 @@
         sendBtn.classList.remove("danger");
         sendBtn.classList.add("primary");
         renderSessions();
+        updateRunBanner();
       }
       if (shouldAutoResume) {
         for (let i = 0; i < 6; i++) {
@@ -1447,6 +1488,7 @@
               if (disk) {
                 s.workers = disk.workers || [];
                 s.artifacts = disk.artifacts || [];
+                s.completed_workers = disk.completed_workers || [];
               }
             }
           }
@@ -1454,117 +1496,160 @@
       } catch {}
 
       renderSessions();
-      renderSwarmGraph();
       renderAgentCards();
       renderFilesList();
+      updateRunBanner();
       if (drawerWorker) renderAgentDrawer(drawerWorker);
       if (activeInsp === "board") loadBoard();
     }
 
-    function renderSwarmGraph() {
-      const svg = document.getElementById("swarm-graph");
-      svg.innerHTML = "";
-      const ns = "http://www.w3.org/2000/svg";
-      const el = (tag, attrs) => {
-        const node = document.createElementNS(ns, tag);
-        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
-        return node;
-      };
+    function getSessionRunningWorkers() {
+      const cur = currentSession();
+      if (!cur) return [];
+      const owned = new Set(cur.workers || []);
+      return state.live_sessions.filter(s => s.status === "running" && (s.session_id === cur.id || owned.has(s.name)));
+    }
 
-      const nodes = state.live_sessions.length
-        ? state.live_sessions.slice(0, 4)
-        : state.workers.slice(0, 4).map(w => ({ name: w.name, status: "idle" }));
-
-      svg.appendChild(el("rect", { x: 105, y: 12, width: 110, height: 30, rx: 7, fill: "#18181b", stroke: "#3f3f46" }));
-      const cText = el("text", { x: 160, y: 31, "text-anchor": "middle", fill: "#fafafa", "font-size": 11, "font-family": "Inter, sans-serif", "font-weight": 500 });
-      cText.textContent = "Coordinator";
-      svg.appendChild(cText);
-
-      if (!nodes.length) {
-        const hint = el("text", { x: 160, y: 106, "text-anchor": "middle", fill: "#71717a", "font-size": 11.5, "font-family": "Inter, sans-serif" });
-        hint.textContent = "Subagents appear here as the Coordinator spawns them";
-        svg.appendChild(hint);
+    function updateRunBanner() {
+      const banner = document.getElementById("run-banner");
+      const text = document.getElementById("run-banner-text");
+      const running = getSessionRunningWorkers();
+      const orchActive = chatStreaming || state.active_coordinator === currentSessionId;
+      if (!orchActive && !running.length) {
+        banner.classList.add("hidden");
         return;
       }
-
-      const step = 312 / nodes.length;
-      const boxW = Math.min(72, Math.floor(step - 6));
-      nodes.forEach((n, idx) => {
-        const cx = Math.round(4 + step * idx + step / 2);
-        const cy = 118;
-        const isRun = n.status === "running";
-        svg.appendChild(el("path", {
-          d: `M 160 42 C 160 78, ${cx} 72, ${cx} ${cy - 18}`,
-          fill: "none",
-          stroke: isRun ? "#22c55e" : "#27272a",
-          "stroke-width": isRun ? 1.5 : 1
-        }));
-        const g = el("g", { style: "cursor:pointer" });
-        g.appendChild(el("rect", { x: cx - boxW / 2, y: cy - 18, width: boxW, height: 36, rx: 7, fill: "#111113", stroke: isRun ? "#22c55e" : "#27272a" }));
-        g.appendChild(el("circle", { cx: cx - boxW / 2 + 10, cy: cy, r: 3, fill: isRun ? "#22c55e" : "#71717a" }));
-        const t = el("text", { x: cx - boxW / 2 + 18, y: cy + 3.5, "text-anchor": "start", fill: "#fafafa", "font-size": 9.5, "font-family": "JetBrains Mono, monospace" });
-        const shortLabel = n.name.length > 7 && n.name.includes("-") ? n.name.split("-").slice(-1)[0].slice(0, 7) : n.name.slice(0, 7);
-        t.textContent = shortLabel;
-        g.appendChild(t);
-        g.addEventListener("click", () => openAgentDrawer(n.name));
-        svg.appendChild(g);
-      });
+      const parts = [];
+      if (orchActive) parts.push("Orchestrator active");
+      if (running.length) parts.push(`${running.length} subagent${running.length === 1 ? "" : "s"} running`);
+      text.textContent = parts.join(" | ");
+      banner.classList.remove("hidden");
     }
 
     function renderAgentCards() {
       const box = document.getElementById("agent-cards");
       box.innerHTML = "";
-      const byName = new Map();
-      for (const w of state.workers) byName.set(w.name, { ...w });
-      for (const s of state.live_sessions) {
-        const prev = byName.get(s.name) || { name: s.name, branch: `worker/${s.name}`, changed_files: 0 };
-        byName.set(s.name, { ...prev, session: s });
-      }
-      const items = [...byName.values()].sort((a, b) => {
-        const aRun = a.session && a.session.status === "running" ? 1 : 0;
-        const bRun = b.session && b.session.status === "running" ? 1 : 0;
-        return bRun !== aRun ? bRun - aRun : a.name.localeCompare(b.name);
-      });
+      const cur = currentSession();
+      const owned = new Set((cur && cur.workers) || []);
+      const completedDisk = (cur && cur.completed_workers) || [];
 
-      if (!items.length) {
+      const runningMap = new Map();
+      for (const s of state.live_sessions) {
+        if (s.status === "running" && (s.session_id === cur?.id || owned.has(s.name))) {
+          runningMap.set(s.name, { name: s.name, session: s });
+        }
+      }
+
+      const completedMap = new Map();
+      for (const c of completedDisk) {
+        if (!runningMap.has(c.name)) completedMap.set(c.name, c);
+      }
+      for (const w of state.workers) {
+        if (owned.has(w.name) && !runningMap.has(w.name) && !completedMap.has(w.name)) {
+          const live = state.live_sessions.find(s => s.name === w.name) || w.session;
+          completedMap.set(w.name, {
+            name: w.name,
+            mode: live?.mode || "light",
+            status: live?.exit_code ? "failed" : "finished",
+            elapsed_sec: live?.elapsed_sec || 0,
+            task: live?.task || w.subject || "",
+            summary: live?.last_event || live?.last_line || `${w.changed_files || 0} changed`,
+            files: [],
+            dirty: w.dirty
+          });
+        }
+      }
+
+      const runningList = [...runningMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+      const completedList = [...completedMap.values()].sort((a, b) => (b.finished_at || 0) - (a.finished_at || 0));
+
+      if (!runningList.length && !completedList.length) {
         const p = document.createElement("div");
         p.style.color = "var(--ink-3)";
         p.style.fontSize = "12.5px";
-        p.textContent = "Prompt the Coordinator on the left to spawn sandboxed subagents.";
+        p.textContent = "Subagents spawned by this Orchestrator session appear here.";
         box.appendChild(p);
         return;
       }
 
-      for (const item of items) {
-        const sess = item.session;
-        const isRun = sess && sess.status === "running";
-        const card = document.createElement("button");
-        card.type = "button";
-        card.className = "agent-card";
-        card.onclick = () => openAgentDrawer(item.name);
+      if (runningList.length) {
+        const h = document.createElement("div");
+        h.className = "swarm-sec-title";
+        h.textContent = `Running (${runningList.length})`;
+        box.appendChild(h);
+        for (const item of runningList) {
+          const sess = item.session;
+          const card = document.createElement("button");
+          card.type = "button";
+          card.className = "agent-card";
+          card.onclick = () => openAgentDrawer(item.name);
 
-        const top = document.createElement("div");
-        top.className = "agent-row";
-        const nameBox = document.createElement("div");
-        nameBox.className = "agent-name";
-        const dot = document.createElement("span");
-        dot.className = "dot" + (isRun ? " running" : item.dirty ? " dirty" : "");
-        const nSpan = document.createElement("span");
-        nSpan.textContent = item.name;
-        nameBox.append(dot, nSpan);
-        const meta = document.createElement("span");
-        meta.className = "agent-sub";
-        meta.textContent = sess ? `${sess.mode} ${sess.elapsed_sec}s` : `${item.changed_files || 0} changed`;
-        top.append(nameBox, meta);
-        card.appendChild(top);
+          const top = document.createElement("div");
+          top.className = "agent-row";
+          const nameBox = document.createElement("div");
+          nameBox.className = "agent-name";
+          const dot = document.createElement("span");
+          dot.className = "dot pulsing";
+          const nSpan = document.createElement("span");
+          nSpan.textContent = item.name;
+          nameBox.append(dot, nSpan);
+          const meta = document.createElement("span");
+          meta.className = "agent-sub";
+          meta.textContent = `${sess.mode} ${sess.elapsed_sec}s`;
+          top.append(nameBox, meta);
+          card.appendChild(top);
 
-        if (sess && sess.last_line) {
+          if (sess.task) {
+            const tDiv = document.createElement("div");
+            tDiv.className = "agent-task";
+            tDiv.textContent = sess.task;
+            card.appendChild(tDiv);
+          }
+
           const log = document.createElement("div");
           log.className = "agent-log";
-          log.textContent = sess.last_line;
+          log.textContent = sess.last_event || sess.last_line || "Working...";
           card.appendChild(log);
+          box.appendChild(card);
         }
-        box.appendChild(card);
+      }
+
+      if (completedList.length) {
+        const h = document.createElement("div");
+        h.className = "swarm-sec-title";
+        h.textContent = `Completed (${completedList.length})`;
+        box.appendChild(h);
+        for (const c of completedList) {
+          const card = document.createElement("button");
+          card.type = "button";
+          card.className = "agent-card";
+          card.onclick = () => openAgentDrawer(c.name);
+
+          const top = document.createElement("div");
+          top.className = "agent-row";
+          const nameBox = document.createElement("div");
+          nameBox.className = "agent-name";
+          const dot = document.createElement("span");
+          dot.className = "dot" + (c.status === "failed" ? " dirty" : "");
+          const nSpan = document.createElement("span");
+          nSpan.textContent = c.name;
+          nameBox.append(dot, nSpan);
+          const meta = document.createElement("span");
+          meta.className = "agent-sub";
+          meta.textContent = c.elapsed_sec ? `${c.status} ${c.elapsed_sec}s` : c.status;
+          top.append(nameBox, meta);
+          card.appendChild(top);
+
+          const detail = document.createElement("div");
+          detail.className = "agent-task";
+          if (Array.isArray(c.files) && c.files.length) {
+            detail.textContent = `Wrote ${c.files.join(", ")}`;
+          } else {
+            detail.textContent = (c.summary || c.task || "Completed").split("\n")[0];
+          }
+          card.appendChild(detail);
+          box.appendChild(card);
+        }
       }
     }
 
@@ -1601,7 +1686,7 @@
         p.style.fontSize = "12.5px";
         p.textContent = filesFilter === "session"
           ? "Files created or merged by this session appear here."
-          : "Files created by the Coordinator or its subagents appear here.";
+          : "Files created by the Orchestrator or its subagents appear here.";
         box.appendChild(p);
         return;
       }
@@ -1629,9 +1714,10 @@
     async function loadBoard() {
       const box = document.getElementById("board-view");
       try {
-        const res = await fetch("/api/board");
+        const q = currentSessionId ? `?session_id=${encodeURIComponent(currentSessionId)}` : "";
+        const res = await fetch(`/api/board${q}`);
         const data = await res.json();
-        renderMarkdownInto(box, data.content || "No swarm messages yet. The Coordinator and subagents post updates here.");
+        renderMarkdownInto(box, data.content || "No messages for this session yet. The Orchestrator and its subagents post updates here.");
       } catch {
         box.textContent = "Unable to load message board.";
       }
@@ -1664,21 +1750,59 @@
     }
 
     function renderAgentDrawer(name) {
+      const cur = currentSession();
       const w = state.workers.find(x => x.name === name);
       const sess = state.live_sessions.find(x => x.name === name) || (w && w.session);
+      const comp = (cur && cur.completed_workers || []).find(x => x.name === name);
       const isRun = sess && sess.status === "running";
 
       document.getElementById("drawer-name").textContent = name;
-      document.getElementById("drawer-dot").className = "dot" + (isRun ? " running" : (w && w.dirty ? " dirty" : ""));
-      const modelShort = sess?.model ? sess.model.replace("ollama/huihui_ai/", "") : "branch only";
-      document.getElementById("drawer-meta").textContent = sess
-        ? `${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed)`
-        : `idle | branch: worker/${name} (${w?.changed_files || 0} changed)`;
-      document.getElementById("drawer-task").textContent = (sess && sess.task) || (w && w.subject) || "No task description recorded.";
-      const prog = document.getElementById("drawer-progress");
-      const near = (prog.scrollHeight - prog.scrollTop - prog.clientHeight) < 36;
-      prog.textContent = (sess && (sess.recent_output || sess.last_line)) || "No live output yet.";
-      if (near) prog.scrollTop = prog.scrollHeight;
+      document.getElementById("drawer-dot").className = "dot" + (isRun ? " pulsing" : (w && w.dirty ? " dirty" : ""));
+      const modelShort = sess?.model ? sess.model.replace("ollama/huihui_ai/", "") : (comp ? comp.status : "branch only");
+      if (sess) {
+        document.getElementById("drawer-meta").textContent = `${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed)`;
+      } else if (comp) {
+        const filesLine = comp.files?.length ? `\nfiles: ${comp.files.join(", ")}` : "";
+        document.getElementById("drawer-meta").textContent = `${comp.status} | mode: ${comp.mode || "light"} | ${comp.elapsed_sec || 0}s${filesLine}`;
+      } else {
+        document.getElementById("drawer-meta").textContent = `idle | branch: worker/${name} (${w?.changed_files || 0} changed)`;
+      }
+      document.getElementById("drawer-task").textContent = (sess && sess.task) || (comp && comp.task) || (w && w.subject) || "No task description recorded.";
+
+      const evBox = document.getElementById("drawer-events");
+      evBox.innerHTML = "";
+      const events = (sess && sess.events && sess.events.length) ? sess.events : ((comp && comp.events) || []);
+      if (!events.length) {
+        const empty = document.createElement("div");
+        empty.className = "drawer-event";
+        empty.textContent = (sess && sess.last_event) || (comp && comp.summary) || "Waiting for first activity update...";
+        evBox.appendChild(empty);
+      } else {
+        for (const ev of events) {
+          const item = document.createElement("div");
+          item.className = "drawer-event";
+          item.textContent = ev;
+          evBox.appendChild(item);
+        }
+      }
+
+      const outText = (sess && sess.final_output) || (comp && comp.summary) || "";
+      const outSec = document.getElementById("drawer-output-sec");
+      if (outText) {
+        outSec.classList.remove("hidden");
+        renderMarkdownInto(document.getElementById("drawer-output"), outText);
+      } else {
+        outSec.classList.add("hidden");
+      }
+
+      const rText = (sess && sess.reasoning) || (comp && comp.reasoning) || "";
+      const rBox = document.getElementById("drawer-reason-box");
+      if (rText) {
+        rBox.classList.remove("hidden");
+        document.getElementById("drawer-reason-body").textContent = rText;
+      } else {
+        rBox.classList.add("hidden");
+      }
 
       const foot = document.getElementById("drawer-actions");
       foot.innerHTML = "";
@@ -1693,23 +1817,25 @@
         };
         foot.appendChild(stopBtn);
       }
-      const mergeBtn = document.createElement("button");
-      mergeBtn.type = "button";
-      mergeBtn.className = "btn primary sm";
-      mergeBtn.textContent = "Merge into main";
-      mergeBtn.onclick = async () => {
-        try { const d = await apiPost("/api/merge", { worker: name }); notify(d.message); fetchState(); }
-        catch (e) { notify(e.message); }
-      };
-      const cleanBtn = document.createElement("button");
-      cleanBtn.type = "button";
-      cleanBtn.className = "btn sm";
-      cleanBtn.textContent = "Clean up";
-      cleanBtn.onclick = async () => {
-        try { const d = await apiPost("/api/cleanup", { worker: name, force: false }); notify(d.message); closeAgentDrawer(); fetchState(); }
-        catch (e) { notify(e.message); }
-      };
-      foot.append(mergeBtn, cleanBtn);
+      if (w) {
+        const mergeBtn = document.createElement("button");
+        mergeBtn.type = "button";
+        mergeBtn.className = "btn primary sm";
+        mergeBtn.textContent = "Merge into main";
+        mergeBtn.onclick = async () => {
+          try { const d = await apiPost("/api/merge", { worker: name, session_id: currentSessionId }); notify(d.message); fetchState(); }
+          catch (e) { notify(e.message); }
+        };
+        const cleanBtn = document.createElement("button");
+        cleanBtn.type = "button";
+        cleanBtn.className = "btn sm";
+        cleanBtn.textContent = "Clean up";
+        cleanBtn.onclick = async () => {
+          try { const d = await apiPost("/api/cleanup", { worker: name, force: false }); notify(d.message); closeAgentDrawer(); fetchState(); }
+          catch (e) { notify(e.message); }
+        };
+        foot.append(mergeBtn, cleanBtn);
+      }
     }
 
     function attachDrawerTerminal(worker) {
@@ -1809,14 +1935,29 @@
     });
 
     document.getElementById("new-session-btn").onclick = () => {
-      if (chatStreaming) { notify("Stop the active Coordinator before starting a new session"); return; }
-      const s = makeSession("New coordinator", []);
+      if (chatStreaming) { notify("Stop the active Orchestrator before starting a new session"); return; }
+      const s = makeSession("New orchestrator", []);
       sessions.unshift(s);
       currentSessionId = s.id;
       chatHistory = [];
       persistChat();
       renderChatMessages();
+      renderAgentCards();
+      renderFilesList();
+      updateRunBanner();
+      if (activeInsp === "board") loadBoard();
       document.getElementById("chat-input").focus();
+    };
+
+    document.getElementById("stop-all-btn").onclick = async () => {
+      if (chatStreaming && chatAbort) chatAbort.abort();
+      try {
+        const d = await apiPost("/api/sessions/stop_all", { session_id: currentSessionId });
+        notify(d.message || "Stopped all");
+        fetchState();
+      } catch (err) {
+        notify(err.message);
+      }
     };
 
     document.getElementById("sync-btn").onclick = async () => {
@@ -1861,7 +2002,7 @@
       const msg = inp.value.trim();
       if (!msg) return;
       inp.value = "";
-      try { await apiPost("/api/board", { sender: "kayne", message: msg }); loadBoard(); }
+      try { await apiPost("/api/board", { sender: "kayne", message: msg, session_id: currentSessionId }); loadBoard(); }
       catch (err) { notify(err.message); }
     };
     document.getElementById("board-input").addEventListener("keydown", (e) => {
@@ -1869,7 +2010,7 @@
     });
     document.getElementById("board-compact-btn").onclick = async () => {
       notify("Compacting board...");
-      try { const d = await apiPost("/api/board/compact", { model: document.getElementById("model-select").value }); loadBoard(); notify(d.message); }
+      try { const d = await apiPost("/api/board/compact", { model: document.getElementById("model-select").value, session_id: currentSessionId }); loadBoard(); notify(d.message); }
       catch (err) { notify(err.message); }
     };
 

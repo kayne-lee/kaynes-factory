@@ -139,16 +139,23 @@ WORKER_TMP_REAL="$(realpath_sbpl "$WORKER_TMP")"
 
 mkdir -p "$COMMON_DIR/refs/heads/worker" "$COMMON_DIR/logs/refs/heads/worker"
 
+BOARD_FILE="$MAIN_REAL/BOARD.md"
+if [[ -n "${FACTORY_SESSION_ID:-}" ]] && LC_ALL=C bash -c '[[ "$1" =~ ^[a-zA-Z0-9_-]{1,64}$ ]]' _ "$FACTORY_SESSION_ID"; then
+  mkdir -p "$MAIN_REAL/sessions"
+  BOARD_FILE="$MAIN_REAL/sessions/$FACTORY_SESSION_ID.board.md"
+fi
+touch "$BOARD_FILE"
+
 PROFILE="$WORKER_TMP/seatbelt.sb"
 cat > "$PROFILE" <<EOF
 (version 1)
 (allow default)
 
-; Allow writes strictly inside this worker's worktree, shared BOARD.md, worker tmp, and scoped git dirs
+; Allow writes strictly inside this worker's worktree, session board, worker tmp, and scoped git dirs
 (deny file-write*)
 (allow file-write*
   (subpath "$WORKTREE_REAL")
-  (literal "$MAIN_REAL/BOARD.md")
+  (literal "$BOARD_FILE")
   (subpath "$WORKER_TMP_REAL")
   (subpath "$COMMON_REAL/worktrees/$WORKER")
   (subpath "$COMMON_REAL/objects")
@@ -175,7 +182,7 @@ cat > "$PROFILE" <<EOF
 (allow file-read-data
   (subpath "$WORKTREE_REAL")
   (subpath "$COMMON_REAL")
-  (literal "$MAIN_REAL/BOARD.md")
+  (literal "$BOARD_FILE")
   (literal "$MAIN_REAL/swarm/pre-commit")
   (literal "$FRAMEWORK_REAL/swarm/pre-commit")
   (literal "$FRAMEWORK_REAL/swarm/worker.py")
@@ -221,7 +228,7 @@ CLEAN_ENV=(
   "FACTORY_MODE=$MODE"
   "FACTORY_MODEL=$MODEL"
   "FACTORY_WORKER=$WORKER"
-  "FACTORY_BOARD=$MAIN_REAL/BOARD.md"
+  "FACTORY_BOARD=$BOARD_FILE"
 )
 
 RUN_CMD=(env -i "${CLEAN_ENV[@]}")

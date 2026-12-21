@@ -161,6 +161,7 @@ def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
         target = os.path.join(sdir, f"{sid}.json")
         existing_workers: list[str] = []
         existing_artifacts: list[str] = []
+        existing_completed: list[dict[str, Any]] = []
         if os.path.isfile(target) and not os.path.islink(target):
             try:
                 with open(target, encoding="utf-8") as f:
@@ -168,6 +169,7 @@ def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(prev, dict):
                     existing_workers = [str(w) for w in (prev.get("workers") or []) if isinstance(w, str)]
                     existing_artifacts = [str(a) for a in (prev.get("artifacts") or []) if isinstance(a, str)]
+                    existing_completed = [c for c in (prev.get("completed_workers") or []) if isinstance(c, dict)]
             except Exception:
                 pass
         for w in (session.get("workers") or []):
@@ -183,10 +185,45 @@ def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
             "messages": clean_msgs,
             "workers": existing_workers,
             "artifacts": existing_artifacts,
+            "completed_workers": existing_completed[-40:],
         }
         with open(target, "w", encoding="utf-8") as f:
             json.dump(record, f, indent=2)
     return record
+
+
+def record_completed_worker(sid: str, summary: dict[str, Any]) -> None:
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        return
+    w_name = str(summary.get("name", ""))
+    if not WORKER_RE.match(w_name):
+        return
+    with SESSION_FILE_LOCK:
+        sdir = sessions_dir()
+        os.makedirs(sdir, exist_ok=True)
+        target = os.path.join(sdir, f"{sid}.json")
+        data: dict[str, Any] = {
+            "id": sid, "title": "Orchestrator", "updated_at": time.time(),
+            "messages": [], "workers": [], "artifacts": [], "completed_workers": [],
+        }
+        if os.path.isfile(target) and not os.path.islink(target):
+            try:
+                with open(target, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data.update(loaded)
+            except Exception:
+                pass
+        w_list = [str(w) for w in (data.get("workers") or []) if isinstance(w, str)]
+        if w_name not in w_list:
+            w_list.append(w_name)
+        completed = [c for c in (data.get("completed_workers") or []) if isinstance(c, dict) and c.get("name") != w_name]
+        completed.append(summary)
+        data["workers"] = w_list
+        data["completed_workers"] = completed[-40:]
+        data["updated_at"] = time.time()
+        with open(target, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
 
 
 def delete_disk_session(sid: str) -> dict[str, Any]:
@@ -212,6 +249,12 @@ def delete_disk_session(sid: str) -> dict[str, Any]:
             except Exception:
                 pass
             os.remove(target)
+        sboard = os.path.join(sessions_dir(), f"{sid}.board.md")
+        if os.path.isfile(sboard) and not os.path.islink(sboard):
+            try:
+                os.remove(sboard)
+            except OSError:
+                pass
 
         # Check which artifacts are still referenced by any remaining session
         other_artifacts: set[str] = set()
@@ -223,8 +266,11 @@ def delete_disk_session(sid: str) -> dict[str, Any]:
     for w in workers:
         with SESSIONS_LOCK:
             sess = SESSIONS.get(w)
-        if sess is not None and sess.status == "running":
-            sess.stop(wait_timeout=1.5)
+        if sess is not None:
+            with sess._lock:
+                sess.session_id = ""
+            if sess.status == "running":
+                sess.stop(wait_timeout=1.5)
         wt_path = os.path.join(REPO_ROOT, ".worktrees", w)
         if os.path.isdir(wt_path):
             clean_env = os.environ.copy()
@@ -278,12 +324,16 @@ def sync_private_vault(reason: str = "update sessions") -> dict[str, Any]:
         return {"message": "Synced to private GitHub", "pushed": True}
 
 
-def board_path() -> str:
+def board_path(session_id: str = "") -> str:
+    if isinstance(session_id, str) and SESSION_ID_RE.match(session_id):
+        sdir = sessions_dir()
+        os.makedirs(sdir, exist_ok=True)
+        return os.path.join(sdir, f"{session_id}.board.md")
     return os.path.join(REPO_ROOT, "BOARD.md")
 
 
-def read_board_text() -> str:
-    p = board_path()
+def read_board_text(session_id: str = "") -> str:
+    p = board_path(session_id)
     try:
         with open(p, "rb") as f:
             return f.read(MAX_FILE_BYTES).decode("utf-8", errors="replace")
@@ -291,29 +341,29 @@ def read_board_text() -> str:
         return ""
 
 
-def append_board_entry(sender: str, message: str) -> str:
+def append_board_entry(sender: str, message: str, session_id: str = "") -> str:
     clean = " ".join(message.strip().splitlines())[:600]
     if not clean:
         raise HTTPException(status_code=400, detail="Message cannot be empty")
     ts = datetime.datetime.now().strftime("%H:%M")
     line = f"- [{ts}] **{sender}**: {clean}\n"
     with BOARD_LOCK:
-        p = board_path()
+        p = board_path(session_id)
         if not os.path.isfile(p):
             with open(p, "w", encoding="utf-8") as f:
                 f.write("# Swarm Message Board\n\n")
         with open(p, "a", encoding="utf-8") as f:
             f.write(line)
-        text = read_board_text()
+        text = read_board_text(session_id)
     lines = text.splitlines()
     if len(lines) > BOARD_MAX_LINES:
-        compact_board_sync()
+        compact_board_sync(session_id=session_id)
     return line.strip()
 
 
-def compact_board_sync(model_name: str = "huihui_ai/qwen3.5-abliterated:9b") -> str:
+def compact_board_sync(model_name: str = "huihui_ai/qwen3.5-abliterated:9b", session_id: str = "") -> str:
     with BOARD_LOCK:
-        text = read_board_text()
+        text = read_board_text(session_id)
         lines = [ln for ln in text.splitlines() if ln.strip()]
         if len(lines) <= 24:
             return text
@@ -341,7 +391,7 @@ def compact_board_sync(model_name: str = "huihui_ai/qwen3.5-abliterated:9b") -> 
         if not summary:
             summary = f"- Compacted {len(lines) - 20} earlier board entries."
         compacted = f"# Swarm Message Board\n\n## Compacted Summary\n{summary}\n\n## Recent Messages\n{recent}\n"
-        with open(board_path(), "w", encoding="utf-8") as f:
+        with open(board_path(session_id), "w", encoding="utf-8") as f:
             f.write(compacted)
         return compacted
 
@@ -570,26 +620,122 @@ def safe_room_path(room: str, rel: str, must_exist: bool = True) -> str:
     return target_real
 
 
+def _format_worker_tool_line(raw_line: str) -> str:
+    m = re.match(r"^\[Tool\]\s+([a-z_]+)\((.*?)\)?$", raw_line)
+    if not m:
+        return raw_line[:160]
+    t_name, raw_args = m.group(1), m.group(2)
+    args: dict[str, Any] = {}
+    try:
+        parsed = json.loads(raw_args)
+        if isinstance(parsed, dict):
+            args = parsed
+    except Exception:
+        for key in ("path", "command", "query", "url"):
+            km = re.search(rf'"{key}"\s*:\s*"([^"]+)', raw_args)
+            if km:
+                args[key] = km.group(1)
+    if t_name == "web_search":
+        q = str(args.get("query", "")).strip()
+        return f'Searching web: "{q[:80]}"' if q else "Searching the web"
+    if t_name == "fetch_url":
+        u = str(args.get("url", "")).strip()
+        return f"Reading page: {u[:80]}" if u else "Reading webpage"
+    if t_name == "write_file":
+        return f"Writing {args.get('path', 'file')}"
+    if t_name == "read_file":
+        return f"Reading {args.get('path', 'file')}"
+    if t_name == "list_files":
+        return f"Listing files in {args.get('path', '.')}"
+    if t_name == "run_shell":
+        cmd = str(args.get("command", "")).strip()
+        return f"Running command: {cmd[:72]}" if cmd else "Running shell command"
+    if t_name == "post_board":
+        return "Posted update to Board"
+    if t_name == "read_board":
+        return "Checked session Board"
+    return f"Ran {t_name}"
+
+
 class WorkerSession:
     """Manages one sandboxed PTY worker process and its live terminal buffer."""
 
-    def __init__(self, name: str, mode: str, model: str, proc: subprocess.Popen[bytes], fd: int, task: str = ""):
+    def __init__(self, name: str, mode: str, model: str, proc: subprocess.Popen[bytes], fd: int, task: str = "", session_id: str = ""):
         self.name = name
         self.mode = mode
         self.model = model
         self.task = task
+        self.session_id = session_id
         self.proc = proc
         self.fd = fd
         self.started_at = time.time()
+        self.finished_at: float | None = None
         self.status = "running"
         self.exit_code: int | None = None
         self.last_line = "Starting sandboxed worker..."
+        self.last_event = "Starting sandboxed worker..."
+        self.events: deque[str] = deque(maxlen=60)
+        self.reasoning_lines: list[str] = []
+        self.output_lines: list[str] = []
         self.recent_lines: deque[str] = deque(maxlen=400)
         self.buffer: deque[bytes] = deque(maxlen=1024)
+        self._partial = ""
+        self._section = "log"
         self.subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[bytes | None]]] = set()
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
+
+    def _ingest_line(self, raw_ln: str) -> None:
+        ln = raw_ln.strip()
+        if not ln:
+            return
+        self.recent_lines.append(ln[:240])
+        if ln == "[Reasoning]":
+            self._section = "reasoning"
+            return
+        if ln == "[Output]":
+            self._section = "output"
+            return
+        if ln.startswith("[Tool] "):
+            self._section = "log"
+            ev = _format_worker_tool_line(ln)
+            self.events.append(ev)
+            self.last_event = ev
+            self.last_line = ev
+            return
+        if ln.startswith("[Result] "):
+            self._section = "log"
+            if '"error"' in ln:
+                ev = f"Tool error: {ln[9:120]}"
+                self.events.append(ev)
+                self.last_event = ev
+                self.last_line = ev
+            return
+        if ln.startswith("[Checkpointed") or ln.startswith("[Ollama error") or ln.startswith("[Worker "):
+            self._section = "log"
+            clean = ln.strip("[]")
+            self.events.append(clean[:160])
+            self.last_event = clean[:140]
+            self.last_line = clean[:140]
+            return
+        if ln.startswith("Launching worker "):
+            self.events.append("Launched inside macOS Seatbelt sandbox")
+            self.last_event = "Launched inside macOS Seatbelt sandbox"
+            self.last_line = self.last_event
+            return
+        if self._section == "reasoning":
+            self.reasoning_lines.append(ln)
+            if len(self.reasoning_lines) > 300:
+                self.reasoning_lines = self.reasoning_lines[-300:]
+            return
+        if self._section == "output":
+            self.output_lines.append(ln)
+            if len(self.output_lines) > 200:
+                self.output_lines = self.output_lines[-200:]
+            self.last_line = ln[:140]
+            return
+        self.last_line = ln[:140]
 
     def _notify_subs(self, payload: bytes | None) -> None:
         with self._lock:
@@ -616,28 +762,52 @@ class WorkerSession:
                 data = os.read(fd, 4096)
                 if not data:
                     break
-                text = ANSI_RE.sub("", data.decode("utf-8", errors="replace"))
-                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                text = ANSI_RE.sub("", data.decode("utf-8", errors="replace")).replace("\r\n", "\n").replace("\r", "\n")
                 with self._lock:
                     self.buffer.append(data)
-                    if lines:
-                        self.last_line = lines[-1][:140]
-                        for ln in lines:
-                            self.recent_lines.append(ln[:240])
+                    combined = self._partial + text
+                    parts = combined.split("\n")
+                    self._partial = parts.pop()
+                    for ln in parts:
+                        self._ingest_line(ln)
                 self._notify_subs(data)
         except OSError:
             pass
         finally:
             code = self.proc.wait()
+            completed_rec: dict[str, Any] | None = None
             with self._lock:
+                if self._partial:
+                    self._ingest_line(self._partial)
+                    self._partial = ""
                 self.exit_code = code
                 self.status = "exited"
+                self.finished_at = time.time()
                 fd = self.fd
                 self.fd = -1
+                if self.session_id:
+                    completed_rec = {
+                        "name": self.name,
+                        "mode": self.mode,
+                        "status": "finished" if code == 0 else "failed",
+                        "exit_code": code,
+                        "elapsed_sec": int(self.finished_at - self.started_at),
+                        "task": self.task[:400],
+                        "summary": "\n".join(self.output_lines)[-1200:] or self.last_event,
+                        "events": list(self.events)[-30:],
+                        "reasoning": "\n".join(self.reasoning_lines)[-4000:],
+                        "files": [],
+                        "finished_at": self.finished_at,
+                    }
             if fd >= 0:
                 try:
                     os.close(fd)
                 except OSError:
+                    pass
+            if completed_rec is not None:
+                try:
+                    record_completed_worker(self.session_id, completed_rec)
+                except Exception:
                     pass
             self._notify_subs(None)
 
@@ -702,15 +872,21 @@ class WorkerSession:
 
     def to_dict(self) -> dict[str, Any]:
         with self._lock:
+            end_t = self.finished_at or time.time()
             return {
                 "name": self.name,
+                "session_id": self.session_id,
                 "mode": self.mode,
                 "model": self.model,
                 "task": self.task,
                 "status": self.status,
                 "exit_code": self.exit_code,
-                "elapsed_sec": int(time.time() - self.started_at),
-                "last_line": self.last_line,
+                "elapsed_sec": int(end_t - self.started_at),
+                "last_line": self.last_event or self.last_line,
+                "last_event": self.last_event,
+                "events": list(self.events),
+                "final_output": "\n".join(self.output_lines)[-12000:],
+                "reasoning": "\n".join(self.reasoning_lines)[-12000:],
                 "recent_output": "\n".join(self.recent_lines),
             }
 
@@ -719,6 +895,7 @@ SESSIONS: dict[str, WorkerSession | None] = {}
 SESSIONS_LOCK = threading.Lock()
 COORDINATOR_LOCK = threading.Lock()
 ACTIVE_COORDINATOR: str | None = None
+STOP_EVENTS: dict[str, threading.Event] = {}
 
 
 def list_workers() -> list[dict[str, Any]]:
@@ -959,6 +1136,44 @@ async def delete_session_api(request: Request):
     return res
 
 
+@app.post("/api/sessions/stop_all")
+async def stop_all_session_api(request: Request):
+    body = await read_json_object(request)
+    sid = body.get("session_id")
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        raise HTTPException(status_code=400, detail="Invalid session_id")
+
+    with COORDINATOR_LOCK:
+        ev = STOP_EVENTS.get(sid)
+        if ev is not None:
+            ev.set()
+
+    owned_names: set[str] = set()
+    target = os.path.join(sessions_dir(), f"{sid}.json")
+    if os.path.isfile(target) and not os.path.islink(target):
+        try:
+            with open(target, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                owned_names.update(str(w) for w in (data.get("workers") or []) if isinstance(w, str))
+        except Exception:
+            pass
+
+    to_stop: list[WorkerSession] = []
+    with SESSIONS_LOCK:
+        for w_name, sess in SESSIONS.items():
+            if sess is not None and sess.status == "running" and (sess.session_id == sid or w_name in owned_names):
+                to_stop.append(sess)
+
+    stopped: list[str] = []
+    for sess in to_stop:
+        await asyncio.to_thread(sess.stop, 1.5)
+        stopped.append(sess.name)
+
+    msg = f"Stopped Orchestrator and {len(stopped)} subagent(s)" if stopped else "Stopped Orchestrator"
+    return {"session_id": sid, "stopped_workers": stopped, "message": msg}
+
+
 @app.post("/api/sessions/sync")
 async def sync_sessions_api(request: Request):
     body = await read_json_object(request)
@@ -968,8 +1183,8 @@ async def sync_sessions_api(request: Request):
 
 
 @app.get("/api/board")
-def get_board():
-    text = read_board_text()
+def get_board(session_id: str = ""):
+    text = read_board_text(session_id)
     return {"content": text, "lines": len(text.splitlines())}
 
 
@@ -978,19 +1193,21 @@ async def post_board_api(request: Request):
     body = await read_json_object(request)
     msg = body.get("message")
     sender = body.get("sender", "kayne")
+    sid = str(body.get("session_id", ""))
     if not isinstance(msg, str) or not isinstance(sender, str):
         raise HTTPException(status_code=400, detail="message and sender must be strings")
-    entry = await asyncio.to_thread(append_board_entry, sender[:32] or "kayne", msg)
-    return {"message": "Posted to board", "entry": entry, "content": read_board_text()}
+    entry = await asyncio.to_thread(append_board_entry, sender[:32] or "kayne", msg, sid)
+    return {"message": "Posted to board", "entry": entry, "content": read_board_text(sid)}
 
 
 @app.post("/api/board/compact")
 async def compact_board_api(request: Request):
     body = await read_json_object(request)
     model_id = body.get("model", "ollama/huihui_ai/qwen3.5-abliterated:9b")
+    sid = str(body.get("session_id", ""))
     models = {m["id"]: m["ollama_name"] for m in load_models()}
     ollama_model = models.get(model_id, "huihui_ai/qwen3.5-abliterated:9b")
-    compacted = await asyncio.to_thread(compact_board_sync, ollama_model)
+    compacted = await asyncio.to_thread(compact_board_sync, ollama_model, sid)
     return {"message": "Board compacted", "content": compacted, "lines": len(compacted.splitlines())}
 
 
@@ -1052,7 +1269,7 @@ def get_diff(worker: str = ""):
     return {"worker": worker, "branch": branch, "log": log, "diff": diff}
 
 
-def start_worker_session(worker: str, mode: str = "light", model: str = "", task: str = "") -> dict[str, Any]:
+def start_worker_session(worker: str, mode: str = "light", model: str = "", task: str = "", session_id: str = "") -> dict[str, Any]:
     if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
     if not isinstance(mode, str) or mode not in ("light", "overnight"):
@@ -1091,6 +1308,8 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
 
     spawn_env = os.environ.copy()
     spawn_env["FACTORY_WORKSPACE"] = REPO_ROOT
+    if session_id and SESSION_ID_RE.match(session_id):
+        spawn_env["FACTORY_SESSION_ID"] = session_id
 
     master_fd = -1
     slave_fd = -1
@@ -1108,7 +1327,7 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
         )
         os.close(slave_fd)
         slave_fd = -1
-        session = WorkerSession(worker, mode, model, proc, master_fd, task=task)
+        session = WorkerSession(worker, mode, model, proc, master_fd, task=task, session_id=session_id)
         master_fd = -1
         with SESSIONS_LOCK:
             SESSIONS[worker] = session
@@ -1197,6 +1416,7 @@ async def cleanup_worker(request: Request):
 async def merge_worker(request: Request):
     body = await read_json_object(request)
     worker = body.get("worker")
+    sid = str(body.get("session_id", ""))
     if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
     branch = f"worker/{worker}"
@@ -1209,6 +1429,12 @@ async def merge_worker(request: Request):
             return 409, f"Checkout main first (currently on {cur})"
         if run_git("status", "--porcelain").stdout.strip():
             return 409, "Main working tree has uncommitted changes"
+        touched_out = run_git("diff", "--name-only", f"HEAD..{branch}").stdout.splitlines()
+        touched_arts = [
+            ln.strip()
+            for ln in touched_out
+            if "/" in ln.strip() and ln.strip().split("/", 1)[0] in ALLOWED_ROOMS
+        ]
         res = run_git("merge", "--no-edit", branch)
         if res.returncode != 0:
             if run_git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
@@ -1221,7 +1447,23 @@ async def merge_worker(request: Request):
             subprocess.run([os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), worker, "--force"], cwd=REPO_ROOT, env=clean_env, capture_output=True, text=True, check=False, timeout=20)
         run_git("branch", "-d", branch)
         with SESSIONS_LOCK:
-            SESSIONS.pop(worker, None)
+            prev_sess = SESSIONS.pop(worker, None)
+        owner_sid = sid or (prev_sess.session_id if prev_sess else "")
+        if owner_sid and SESSION_ID_RE.match(owner_sid):
+            record_session_ownership(owner_sid, worker=worker, artifacts=touched_arts)
+            record_completed_worker(owner_sid, {
+                "name": worker,
+                "mode": prev_sess.mode if prev_sess else "light",
+                "status": "merged",
+                "exit_code": prev_sess.exit_code if prev_sess else 0,
+                "elapsed_sec": int((prev_sess.finished_at or time.time()) - prev_sess.started_at) if prev_sess else 0,
+                "task": (prev_sess.task if prev_sess else "")[:400],
+                "summary": ("\n".join(prev_sess.output_lines)[-1200:] if prev_sess else "") or f"Merged into main ({len(touched_arts)} file(s))",
+                "events": list(prev_sess.events)[-30:] if prev_sess else [],
+                "reasoning": ("\n".join(prev_sess.reasoning_lines)[-4000:] if prev_sess else ""),
+                "files": touched_arts,
+                "finished_at": time.time(),
+            })
         return 200, f"Merged {branch} into main and cleaned up"
 
     code, msg = await asyncio.to_thread(_merge)
@@ -1270,13 +1512,14 @@ async def chat_stream(request: Request):
         clean_messages.append({"role": role, "content": content})
 
     system_parts = [
-        f"You are the Coordinator inside Kayne's Factory (active mode: {chat_mode}), a local-first research and ideation workspace with rooms: ideas/, research/, experiments/, and projects/. "
-        "You have real tools: spawn_worker (launches sandboxed workers in isolated git worktrees, max 4 concurrent on this 24GB Mac), "
-        "wait_for_workers (waits until a running worker finishes), merge_worker (merges a finished worker branch into main and cleans its worktree), "
+        f"You are the Orchestrator inside Kayne's Factory (active mode: {chat_mode}), a local-first research and ideation workspace with rooms: ideas/, research/, experiments/, and projects/. "
+        "You have real tools: spawn_worker (launches sandboxed subagents in isolated git worktrees, max 4 concurrent on this 24GB Mac), "
+        "wait_for_workers (waits until a running subagent finishes), merge_worker (merges a finished subagent branch into main and cleans its worktree and branch), "
         "list_workers, read_room_file, write_room_file, read_board, post_board, and web_search. "
-        "IMPORTANT: Every single time you hear back from workers (via wait_for_workers or list_workers), ALWAYS write a brief, clear progress message to the user summarizing what just finished and what you are doing next BEFORE calling your next tools. "
-        "ERROR RECOVERY: If any tool returns an error or any worker exits with a non-zero exit_code, do NOT stop. Inspect the error, merge any partial checkpointed work if useful, respawn or adjust the task, and keep looping until the entire user goal is complete. "
-        "Post major milestones to the shared message board with post_board so subagents stay aligned."
+        "INCREMENTAL UPDATES: After every wave or milestone, ALWAYS send a concise, plain-English progress update message to the user summarizing what just finished, key findings, and what you are launching next. "
+        "KEEP GOING UNTIL DONE: After spawning subagents, wait for them, merge their work, review their outputs, and automatically proceed to the next wave until the entire goal is finished. "
+        "ERROR RECOVERY: If any tool returns an error or any subagent exits with a non-zero exit_code, do NOT stop. Inspect the error, merge any partial checkpointed work if useful, respawn or adjust the task, and keep going. "
+        "Post major milestones to this session's message board with post_board so subagents stay aligned."
     ]
     ctx = body.get("context")
     if ctx is not None:
@@ -1299,7 +1542,7 @@ async def chat_stream(request: Request):
                     w_mode = chat_mode
                 if not w_task:
                     return {"error": "task is required"}
-                res = start_worker_session(w_name, w_mode, "", w_task)
+                res = start_worker_session(w_name, w_mode, "", w_task, session_id=session_id)
                 record_session_ownership(session_id, worker=w_name)
                 return res
             if name == "list_workers":
@@ -1373,14 +1616,28 @@ async def chat_stream(request: Request):
                     clean_env["FACTORY_WORKSPACE"] = REPO_ROOT
                     subprocess.run([os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), w_name, "--force"], cwd=REPO_ROOT, env=clean_env, capture_output=True, text=True, check=False, timeout=20)
                 run_git("branch", "-d", branch)
+                prev_sess: WorkerSession | None = None
                 with SESSIONS_LOCK:
-                    SESSIONS.pop(w_name, None)
+                    prev_sess = SESSIONS.pop(w_name, None)
                 record_session_ownership(session_id, worker=w_name, artifacts=touched_arts)
-                return {"message": f"Merged {branch} into main and cleaned up worktree and branch"}
+                record_completed_worker(session_id, {
+                    "name": w_name,
+                    "mode": prev_sess.mode if prev_sess else chat_mode,
+                    "status": "merged",
+                    "exit_code": prev_sess.exit_code if prev_sess else 0,
+                    "elapsed_sec": int((prev_sess.finished_at or time.time()) - prev_sess.started_at) if prev_sess else 0,
+                    "task": (prev_sess.task if prev_sess else "")[:400],
+                    "summary": ("\n".join(prev_sess.output_lines)[-1200:] if prev_sess else "") or f"Merged into main ({len(touched_arts)} file(s))",
+                    "events": list(prev_sess.events)[-30:] if prev_sess else [],
+                    "reasoning": ("\n".join(prev_sess.reasoning_lines)[-4000:] if prev_sess else ""),
+                    "files": touched_arts,
+                    "finished_at": time.time(),
+                })
+                return {"message": f"Merged {branch} into main and cleaned up worktree and branch", "files": touched_arts}
             if name == "read_board":
-                return {"board": read_board_text() or "(empty)"}
+                return {"board": read_board_text(session_id) or "(empty)"}
             if name == "post_board":
-                entry = append_board_entry("coordinator", str(args.get("message", "")))
+                entry = append_board_entry("orchestrator", str(args.get("message", "")), session_id)
                 return {"ok": True, "entry": entry}
             return {"error": f"Unknown tool: {name}"}
         except HTTPException as exc:
@@ -1390,13 +1647,15 @@ async def chat_stream(request: Request):
 
     convo: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}, *clean_messages]
 
+    stop_ev = threading.Event()
     with COORDINATOR_LOCK:
         if ACTIVE_COORDINATOR is not None:
             raise HTTPException(
                 status_code=409,
-                detail=f"Coordinator '{ACTIVE_COORDINATOR}' is already running. Stop it before starting another session.",
+                detail=f"Orchestrator '{ACTIVE_COORDINATOR}' is already running. Stop it before starting another session.",
             )
         ACTIVE_COORDINATOR = session_id
+        STOP_EVENTS[session_id] = stop_ev
 
     async def gen():
         global ACTIVE_COORDINATOR
@@ -1404,7 +1663,7 @@ async def chat_stream(request: Request):
             timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
             async with httpx.AsyncClient(timeout=timeout) as client:
                 while True:
-                    if await request.is_disconnected():
+                    if stop_ev.is_set() or await request.is_disconnected():
                         return
                     # Compact long overnight loops: keep system + initial goal + latest 24 turns
                     if len(convo) > 30:
@@ -1418,13 +1677,15 @@ async def chat_stream(request: Request):
                     }
                     round_content = ""
                     round_tool_calls: list[dict[str, Any]] = []
+                    last_done_line = ""
                     round_ok = False
                     last_ollama_err = ""
                     for attempt in range(4):
-                        if await request.is_disconnected():
+                        if stop_ev.is_set() or await request.is_disconnected():
                             return
                         round_content = ""
                         round_tool_calls = []
+                        last_done_line = ""
                         try:
                             async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as resp:
                                 if resp.status_code != 200:
@@ -1432,6 +1693,8 @@ async def chat_stream(request: Request):
                                     last_ollama_err = f"Ollama error ({resp.status_code}): {err.decode('utf-8', 'replace')[:200]}"
                                     raise httpx.HTTPError(last_ollama_err)
                                 async for line in resp.aiter_lines():
+                                    if stop_ev.is_set():
+                                        return
                                     if not line:
                                         continue
                                     try:
@@ -1443,7 +1706,8 @@ async def chat_stream(request: Request):
                                         round_content += msg["content"]
                                     if msg.get("tool_calls"):
                                         round_tool_calls.extend(msg["tool_calls"])
-                                    if chunk.get("done") and round_tool_calls:
+                                    if chunk.get("done"):
+                                        last_done_line = line
                                         continue
                                     yield line + "\n"
                             round_ok = True
@@ -1459,7 +1723,46 @@ async def chat_stream(request: Request):
                         return
 
                     if not round_tool_calls:
-                        return
+                        # Auto-continue if this session still has active running subagents
+                        with SESSIONS_LOCK:
+                            active_now = {
+                                k: s for k, s in SESSIONS.items()
+                                if s is not None and s.session_id == session_id and s.status == "running"
+                            }
+                        if not active_now:
+                            yield (last_done_line or json.dumps({"done": True})) + "\n"
+                            return
+                        if round_content:
+                            convo.append({"role": "assistant", "content": round_content})
+                            yield json.dumps({"message": {"content": "\n\n"}}) + "\n"
+                        yield json.dumps({"status_update": f"Waiting for {len(active_now)} running subagent(s) to finish ({', '.join(sorted(active_now))})..."}) + "\n"
+                        tracked = set(active_now.keys())
+                        finished_notes: list[str] = []
+                        while tracked:
+                            if stop_ev.is_set() or await request.is_disconnected():
+                                return
+                            await asyncio.sleep(2)
+                            done_now: list[str] = []
+                            with SESSIONS_LOCK:
+                                for w_name in list(tracked):
+                                    sess = SESSIONS.get(w_name)
+                                    if sess is None or sess.status != "running":
+                                        code = sess.exit_code if sess is not None else 0
+                                        done_now.append(w_name)
+                                        status_lbl = "finished" if code == 0 else f"exited with error ({code})"
+                                        finished_notes.append(f"{w_name} ({status_lbl})")
+                            for w_name in done_now:
+                                tracked.discard(w_name)
+                                yield json.dumps({"status_update": f"Subagent `{w_name}` finished."}) + "\n"
+                        convo.append({
+                            "role": "user",
+                            "content": (
+                                f"[System] All active subagents in this wave finished: {', '.join(finished_notes)}. "
+                                "Merge their branches with merge_worker, write a brief incremental progress update for the user summarizing what they found, "
+                                "and automatically continue to the next wave until the overall goal is complete."
+                            ),
+                        })
+                        continue
 
                     def _status_line(tool: str, t_args: dict[str, Any], res: dict[str, Any]) -> str | None:
                         if res.get("error"):
@@ -1486,6 +1789,8 @@ async def chat_stream(request: Request):
 
                     convo.append({"role": "assistant", "content": round_content, "tool_calls": round_tool_calls})
                     for tc in round_tool_calls:
+                        if stop_ev.is_set() or await request.is_disconnected():
+                            return
                         fn = tc.get("function") or {}
                         t_name = str(fn.get("name", ""))
                         t_args = fn.get("arguments") or {}
@@ -1507,6 +1812,7 @@ async def chat_stream(request: Request):
             with COORDINATOR_LOCK:
                 if ACTIVE_COORDINATOR == session_id:
                     ACTIVE_COORDINATOR = None
+                STOP_EVENTS.pop(session_id, None)
 
     return StreamingResponse(gen(), media_type="application/x-ndjson")
 
