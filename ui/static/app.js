@@ -755,11 +755,14 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
 
 // State polling & Right Inspector
 async function fetchState() {
+  const sid = currentSessionId;
+  const q = `?session_id=${encodeURIComponent(sid)}`;
   try {
-    const q = currentSessionId ? `?session_id=${encodeURIComponent(currentSessionId)}` : "";
     const res = await fetch(`/api/state${q}`);
     if (!res.ok) return;
-    state = await res.json();
+    const next = await res.json();
+    if (sid !== currentSessionId) return;
+    state = next;
   } catch { return; }
 
   const sel = document.getElementById("model-select");
@@ -774,19 +777,15 @@ async function fetchState() {
   }
 
   try {
-    const sRes = await fetch("/api/sessions");
+    const sRes = await fetch(`/api/sessions${q}`);
     if (sRes.ok) {
       const sData = await sRes.json();
-      if (Array.isArray(sData.sessions)) {
-        const byId = new Map(sData.sessions.map(x => [x.id, x]));
-        for (const s of sessions) {
-          const disk = byId.get(s.id);
-          if (disk) {
-            s.workers = disk.workers || [];
-            s.completed_workers = disk.completed_workers || [];
-            s.intake_done = Boolean(disk.intake_done);
-          }
-        }
+      const disk = sData.sessions?.[0];
+      const s = sessions.find(x => x.id === sid);
+      if (disk && s) {
+        s.workers = disk.workers || [];
+        s.completed_workers = disk.completed_workers || [];
+        s.intake_done = Boolean(disk.intake_done);
       }
     }
   } catch {}
@@ -1334,6 +1333,15 @@ document.addEventListener("click", () => {
   if (openMenuSessionId) { openMenuSessionId = null; renderSessions(); }
 });
 
-restoreChat();
-fetchState();
-setInterval(fetchState, 4000);
+// Refresh every 4s while something runs, every 16s when idle, and not at all while the tab is hidden.
+let idleTicks = 0;
+function pollTick() {
+  if (document.hidden) return;
+  const busy = chatStreaming || state.active_coordinator || state.live_sessions.some(s => s.status === "running");
+  idleTicks = busy ? 0 : idleTicks + 1;
+  if (idleTicks % 4 === 0) fetchState();
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) fetchState(); });
+
+restoreChat().then(fetchState);
+setInterval(pollTick, 4000);

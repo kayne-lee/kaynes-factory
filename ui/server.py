@@ -173,8 +173,12 @@ async def save_file(request: Request):
 
 
 @app.get("/api/sessions")
-def get_sessions_api():
-    return {"sessions": list_disk_sessions(), "can_sync": is_private_vault()}
+def get_sessions_api(session_id: str = ""):
+    sessions = list_disk_sessions()
+    if session_id:
+        # The UI polls this for one session's workers, so leave the chat history out.
+        sessions = [{k: v for k, v in s.items() if k != "messages"} for s in sessions if s["id"] == session_id]
+    return {"sessions": sessions, "can_sync": is_private_vault()}
 
 
 @app.post("/api/sessions")

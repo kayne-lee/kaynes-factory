@@ -412,6 +412,15 @@ class UiServer(Base):
         with mock.patch.object(server.app.state, "allowed_hosts", {"127.0.0.1:1"}):
             return asyncio.run(call())
 
+    def test_polling_one_session_leaves_out_messages(self):
+        for sid in ("s-1", "s-2"):
+            sessions.save_disk_session({"id": sid, "workers": ["w1"], "messages": [{"role": "user", "content": "hello"}]})
+        polled = self.get("/api/sessions?session_id=s-1").json()["sessions"]
+        self.assertEqual([(s["id"], s["workers"]) for s in polled], [("s-1", ["w1"])])
+        self.assertNotIn("messages", polled[0])
+        full = self.get("/api/sessions").json()["sessions"]
+        self.assertEqual([len(s["messages"]) for s in full], [1, 1])
+
     def test_page_loads_nothing_from_other_hosts(self):
         page = self.get("/")
         csp = page.headers["content-security-policy"]
