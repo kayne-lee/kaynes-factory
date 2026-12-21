@@ -21,10 +21,13 @@ jobs:
         uses: astral-sh/setup-uv@v4
 
       - name: Compile Python modules
-        run: python3 -m py_compile ui/config.py ui/sessions.py ui/workers.py ui/orchestrator.py ui/server.py swarm/worker.py
+        run: python3 -m py_compile ui/config.py ui/sessions.py ui/workers.py ui/orchestrator.py ui/server.py swarm/worker.py evals/run.py evals/tasks.py
 
       - name: Run pre-commit secret guard tests
         run: bash tests/test_pre_commit.sh
 
       - name: Run Command Center UI, API, and security tests
         run: bash tests/test_ui.sh
+
+      - name: Run eval harness self-check
+        run: bash tests/test_evals.sh

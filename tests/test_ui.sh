@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset FACTORY_WORKSPACE  # never run the tests against a real private vault
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SERVER="$REPO_ROOT/ui/server.py"
