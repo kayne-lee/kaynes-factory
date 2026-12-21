@@ -912,6 +912,9 @@ async def chat_stream(request: Request):
     session_id = session_id.strip()[:64]
 
     model_id = body.get("model", "ollama/huihui_ai/qwen3.5-abliterated:9b")
+    chat_mode = body.get("mode", "light")
+    if not isinstance(chat_mode, str) or chat_mode not in ("light", "overnight"):
+        chat_mode = "light"
     if not isinstance(model_id, str):
         raise HTTPException(status_code=400, detail="Invalid model")
 
@@ -939,11 +942,12 @@ async def chat_stream(request: Request):
         clean_messages.append({"role": role, "content": content})
 
     system_parts = [
-        "You are the Coordinator inside Kayne's Factory, a local-first multi-agent workspace with rooms: ideas/, research/, experiments/, and projects/. "
+        f"You are the Coordinator inside Kayne's Factory (active mode: {chat_mode}), a local-first research and ideation workspace with rooms: ideas/, research/, experiments/, and projects/. "
         "You have real tools: spawn_worker (launches sandboxed workers in isolated git worktrees, max 4 concurrent on this 24GB Mac), "
-        "wait_for_workers (waits until a running worker finishes — use this instead of polling list_workers), merge_worker (merges a finished worker branch into main and cleans its worktree), "
-        "list_workers, read_room_file, write_room_file, and web_search. "
-        "When the user asks you to run a swarm continuously, spawn up to 4 workers, call wait_for_workers until they finish, merge_worker on finished ones, then spawn the next batch. Be concise and direct."
+        "wait_for_workers (waits until a running worker finishes), merge_worker (merges a finished worker branch into main and cleans its worktree), "
+        "list_workers, read_room_file, write_room_file, read_board, post_board, and web_search. "
+        "IMPORTANT: Every single time you hear back from workers (via wait_for_workers or list_workers), ALWAYS write a brief, clear progress message to the user summarizing what just finished and what you are doing next BEFORE calling your next tools. "
+        "Post major milestones to the shared message board with post_board so subagents stay aligned, and keep looping until the entire user goal is complete."
     ]
     ctx = body.get("context")
     if ctx is not None:
@@ -961,9 +965,9 @@ async def chat_stream(request: Request):
             if name == "spawn_worker":
                 w_name = str(args.get("name", "")).strip().lower()
                 w_task = str(args.get("task", "")).strip()
-                w_mode = str(args.get("mode", "light")).strip().lower()
+                w_mode = str(args.get("mode") or chat_mode).strip().lower()
                 if w_mode not in ("light", "overnight"):
-                    w_mode = "light"
+                    w_mode = chat_mode
                 if not w_task:
                     return {"error": "task is required"}
                 return start_worker_session(w_name, w_mode, "", w_task)
