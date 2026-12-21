@@ -213,7 +213,7 @@ def main() -> int:
         {"role": "user", "content": task},
     ]
 
-    for turn in range(1, 9):
+    for turn in range(1, 25):
         payload = json.dumps({
             "model": model,
             "messages": messages,

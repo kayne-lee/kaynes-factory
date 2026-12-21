@@ -127,6 +127,31 @@ COORDINATOR_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "wait_for_workers",
+            "description": "Wait until at least one running worker finishes (or timeout seconds elapse, max 120s), then return updated worker statuses. Use this between waves instead of polling list_workers repeatedly.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "timeout_sec": {"type": "integer", "description": "Max seconds to wait (default 90, max 120)."}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "merge_worker",
+            "description": "Merge a finished worker branch (worker/<name>) into main and remove its worktree so the next wave can read its committed files.",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+        },
+    },
 ]
 
 
@@ -206,6 +231,11 @@ def read_tasks() -> str:
 
 def safe_room_path(room: str, rel: str, must_exist: bool = True) -> str:
     if room not in ALLOWED_ROOMS or not rel or "\x00" in rel:
+        raise HTTPException(status_code=400, detail="Invalid room or path")
+    rel = rel.lstrip("/")
+    if rel.startswith(f"{room}/"):
+        rel = rel[len(room) + 1 :]
+    if not rel:
         raise HTTPException(status_code=400, detail="Invalid room or path")
     room_real = os.path.realpath(os.path.join(REPO_ROOT, room))
     joined = os.path.join(room_real, rel)
@@ -735,9 +765,10 @@ async def chat_stream(request: Request):
 
     system_parts = [
         "You are the Coordinator inside Kayne's Factory, a local-first multi-agent workspace with rooms: ideas/, research/, experiments/, and projects/. "
-        "You have real tools: spawn_worker (launches sandboxed OpenCode workers in isolated git worktrees, max 4 concurrent on this 24GB Mac), "
-        "list_workers, read_room_file, and write_room_file. "
-        "When the user asks you to run a swarm, research in parallel, or build something, use spawn_worker directly instead of telling them to run commands manually. Be concise and direct."
+        "You have real tools: spawn_worker (launches sandboxed workers in isolated git worktrees, max 4 concurrent on this 24GB Mac), "
+        "wait_for_workers (waits until a running worker finishes — use this instead of polling list_workers), merge_worker (merges a finished worker branch into main and cleans its worktree), "
+        "list_workers, read_room_file, write_room_file, and web_search. "
+        "When the user asks you to run a swarm continuously, spawn up to 4 workers, call wait_for_workers until they finish, merge_worker on finished ones, then spawn the next batch. Be concise and direct."
     ]
     ctx = body.get("context")
     if ctx is not None:
@@ -784,6 +815,49 @@ async def chat_stream(request: Request):
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
                 return mod.web_search(str(args.get("query", "")))
+            if name == "wait_for_workers":
+                timeout_s = max(5, min(int(args.get("timeout_sec", 90) or 90), 120))
+                deadline = time.time() + timeout_s
+                with SESSIONS_LOCK:
+                    initial_running = {k for k, s in SESSIONS.items() if s is not None and s.status == "running"}
+                if not initial_running:
+                    return {"status": "no_running_workers", "workers": list_workers()}
+                while time.time() < deadline:
+                    time.sleep(2)
+                    with SESSIONS_LOCK:
+                        now_running = {k for k, s in SESSIONS.items() if s is not None and s.status == "running"}
+                    if len(now_running) < len(initial_running):
+                        break
+                return {"status": "updated", "workers": list_workers()}
+            if name == "merge_worker":
+                w_name = str(args.get("name", "")).strip().lower()
+                if not WORKER_RE.match(w_name):
+                    return {"error": "Invalid worker name"}
+                branch = f"worker/{w_name}"
+                if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+                    return {"error": f"Branch {branch} not found"}
+                wt_path = os.path.join(REPO_ROOT, ".worktrees", w_name)
+                if os.path.isdir(wt_path):
+                    # Auto-commit any uncommitted work left by a worker before merging
+                    st = subprocess.run(["git", "-C", wt_path, "status", "--porcelain"], capture_output=True, text=True, check=False, timeout=10)
+                    if st.stdout.strip():
+                        subprocess.run(["git", "-C", wt_path, "add", "-A"], capture_output=True, text=True, check=False, timeout=15)
+                        subprocess.run(
+                            ["git", "-C", wt_path, "-c", "commit.gpgsign=false", "commit", "-m", f"chore: save work from {w_name}"],
+                            capture_output=True, text=True, check=False, timeout=15,
+                        )
+                res = run_git("merge", "--no-edit", branch)
+                if res.returncode != 0:
+                    if run_git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+                        run_git("merge", "--abort")
+                    return {"error": res.stderr.strip() or res.stdout.strip()}
+                if os.path.isdir(wt_path):
+                    clean_env = os.environ.copy()
+                    clean_env["FACTORY_WORKSPACE"] = REPO_ROOT
+                    subprocess.run([os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), w_name, "--force"], cwd=REPO_ROOT, env=clean_env, capture_output=True, text=True, check=False, timeout=20)
+                with SESSIONS_LOCK:
+                    SESSIONS.pop(w_name, None)
+                return {"message": f"Merged {branch} into main and cleaned worktree"}
             return {"error": f"Unknown tool: {name}"}
         except HTTPException as exc:
             return {"error": str(exc.detail)}
@@ -796,7 +870,7 @@ async def chat_stream(request: Request):
         try:
             timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
             async with httpx.AsyncClient(timeout=timeout) as client:
-                for _round in range(6):
+                for _round in range(30):
                     payload = {
                         "model": ollama_model,
                         "messages": convo,
