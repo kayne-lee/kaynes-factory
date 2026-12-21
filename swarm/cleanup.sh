@@ -19,7 +19,9 @@ if ! LC_ALL=C bash -c '[[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]' _ "$WORKER"; th
   exit 1
 fi
 
-COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
+FRAMEWORK_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET_DIR="${FACTORY_WORKSPACE:-$FRAMEWORK_ROOT}"
+COMMON_DIR="$(git -C "$TARGET_DIR" rev-parse --path-format=absolute --git-common-dir)"
 MAIN_ROOT="$(dirname "$COMMON_DIR")"
 WORKTREE_DIR="$MAIN_ROOT/.worktrees/$WORKER"
 BRANCH="worker/$WORKER"

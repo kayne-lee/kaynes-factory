@@ -33,8 +33,9 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
-REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
-UI_DIR = os.path.join(REPO_ROOT, "ui")
+FRAMEWORK_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
+REPO_ROOT = os.path.realpath(os.environ.get("FACTORY_WORKSPACE") or FRAMEWORK_ROOT)
+UI_DIR = os.path.join(FRAMEWORK_ROOT, "ui")
 ALLOWED_ROOMS = ("ideas", "research", "experiments", "projects")
 WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
@@ -175,26 +176,32 @@ def list_room_files(room: str) -> list[str]:
 
 
 def load_models() -> list[dict[str, str]]:
-    cfg_path = os.path.join(REPO_ROOT, "opencode.json")
-    try:
-        with open(cfg_path, encoding="utf-8") as f:
-            cfg = json.load(f)
-        ollama_models = cfg.get("provider", {}).get("ollama", {}).get("models", {})
-        return [
-            {"id": f"ollama/{mid}", "ollama_name": mid, "name": meta.get("name", mid)}
-            for mid, meta in ollama_models.items()
-        ]
-    except Exception:
-        return []
+    for base in (REPO_ROOT, FRAMEWORK_ROOT):
+        cfg_path = os.path.join(base, "opencode.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, encoding="utf-8") as f:
+                    cfg = json.load(f)
+                ollama_models = cfg.get("provider", {}).get("ollama", {}).get("models", {})
+                return [
+                    {"id": f"ollama/{mid}", "ollama_name": mid, "name": meta.get("name", mid)}
+                    for mid, meta in ollama_models.items()
+                ]
+            except Exception:
+                continue
+    return []
 
 
 def read_tasks() -> str:
-    tasks_path = os.path.join(REPO_ROOT, "swarm", "TASKS.md")
-    try:
-        with open(tasks_path, "rb") as f:
-            return f.read(MAX_FILE_BYTES).decode("utf-8", errors="replace")
-    except OSError:
-        return ""
+    for rel in ("TASKS.md", os.path.join("swarm", "TASKS.md")):
+        tasks_path = os.path.join(REPO_ROOT, rel)
+        if os.path.isfile(tasks_path):
+            try:
+                with open(tasks_path, "rb") as f:
+                    return f.read(MAX_FILE_BYTES).decode("utf-8", errors="replace")
+            except OSError:
+                return ""
+    return ""
 
 
 def safe_room_path(room: str, rel: str, must_exist: bool = True) -> str:
@@ -559,10 +566,13 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
             )
         SESSIONS[worker] = None  # Reserve slot to prevent concurrent spawn TOCTOU
 
-    spawn_script = os.path.join(REPO_ROOT, "swarm", "spawn.sh")
+    spawn_script = os.path.join(FRAMEWORK_ROOT, "swarm", "spawn.sh")
     argv = [spawn_script, worker, "--native", "--mode", mode, "--model", model]
     if task:
         argv.extend(["--task", task])
+
+    spawn_env = os.environ.copy()
+    spawn_env["FACTORY_WORKSPACE"] = REPO_ROOT
 
     master_fd = -1
     slave_fd = -1
@@ -571,6 +581,7 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
         proc = subprocess.Popen(
             argv,
             cwd=REPO_ROOT,
+            env=spawn_env,
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
@@ -648,11 +659,13 @@ async def cleanup_worker(request: Request):
     if session is not None and session.status == "running":
         await asyncio.to_thread(session.stop)
 
-    cmd = [os.path.join(REPO_ROOT, "swarm", "cleanup.sh"), worker]
+    cmd = [os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), worker]
     if force:
         cmd.append("--force")
+    clean_env = os.environ.copy()
+    clean_env["FACTORY_WORKSPACE"] = REPO_ROOT
     res = await asyncio.to_thread(
-        subprocess.run, cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False, timeout=30
+        subprocess.run, cmd, cwd=REPO_ROOT, env=clean_env, capture_output=True, text=True, check=False, timeout=30
     )
     if res.returncode != 0:
         raise HTTPException(status_code=409, detail=res.stderr.strip() or res.stdout.strip())
@@ -767,7 +780,7 @@ async def chat_stream(request: Request):
                 return {"message": f"Wrote {r}/{p}"}
             if name == "web_search":
                 import importlib.util
-                spec = importlib.util.spec_from_file_location("factory_worker", os.path.join(REPO_ROOT, "swarm", "worker.py"))
+                spec = importlib.util.spec_from_file_location("factory_worker", os.path.join(FRAMEWORK_ROOT, "swarm", "worker.py"))
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
                 return mod.web_search(str(args.get("query", "")))
