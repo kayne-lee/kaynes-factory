@@ -11,6 +11,7 @@
 
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import fcntl
 import hmac
 import json
@@ -42,16 +43,33 @@ FORBIDDEN_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 MAX_FILE_BYTES = 512 * 1024
+MAX_CHAT_MESSAGES = 100
+MAX_CHAT_BYTES = 128 * 1024
 OLLAMA_URL = "http://127.0.0.1:11434"
 
 
-def run_git(*args: str) -> subprocess.CompletedProcess[str]:
+def run_git(*args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", REPO_ROOT, *args],
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout,
     )
+
+
+def tokens_match(provided: str, expected: str) -> bool:
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+async def read_json_object(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+    return body
 
 
 def list_room_files(room: str) -> list[str]:
@@ -101,12 +119,18 @@ def read_tasks() -> str:
 def safe_room_path(room: str, rel: str, must_exist: bool = True) -> str:
     if room not in ALLOWED_ROOMS or not rel or "\x00" in rel:
         raise HTTPException(status_code=400, detail="Invalid room or path")
-    if FORBIDDEN_FILE_RE.search(rel):
-        raise HTTPException(status_code=403, detail="Forbidden filename in public repo")
     room_real = os.path.realpath(os.path.join(REPO_ROOT, room))
-    target_real = os.path.realpath(os.path.join(room_real, rel))
+    joined = os.path.join(room_real, rel)
+    if os.path.islink(joined):
+        raise HTTPException(status_code=403, detail="Symlinks are not allowed")
+    target_real = os.path.realpath(joined)
     if not target_real.startswith(room_real + os.sep):
         raise HTTPException(status_code=403, detail="Path escapes room")
+    rel_canonical = os.path.relpath(target_real, room_real).replace(os.sep, "/")
+    if FORBIDDEN_FILE_RE.search(rel) or FORBIDDEN_FILE_RE.search(rel_canonical):
+        raise HTTPException(status_code=403, detail="Forbidden filename in public repo")
+    if os.path.isdir(target_real):
+        raise HTTPException(status_code=400, detail="Path is a directory")
     if must_exist and not os.path.isfile(target_real):
         raise HTTPException(status_code=404, detail="File not found")
     return target_real
@@ -115,11 +139,11 @@ def safe_room_path(room: str, rel: str, must_exist: bool = True) -> str:
 class WorkerSession:
     """Manages one sandboxed PTY worker process and its live terminal buffer."""
 
-    def __init__(self, name: str, mode: str, model: str, pid: int, fd: int):
+    def __init__(self, name: str, mode: str, model: str, proc: subprocess.Popen[bytes], fd: int):
         self.name = name
         self.mode = mode
         self.model = model
-        self.pid = pid
+        self.proc = proc
         self.fd = fd
         self.started_at = time.time()
         self.status = "running"
@@ -131,10 +155,29 @@ class WorkerSession:
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
 
+    def _notify_subs(self, payload: bytes | None) -> None:
+        with self._lock:
+            subs = list(self.subscribers)
+        dead: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[bytes | None]]] = []
+        for item in subs:
+            loop, q = item
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, payload)
+            except RuntimeError:
+                dead.append(item)
+        if dead:
+            with self._lock:
+                for item in dead:
+                    self.subscribers.discard(item)
+
     def _read_loop(self) -> None:
         try:
             while True:
-                data = os.read(self.fd, 4096)
+                with self._lock:
+                    fd = self.fd
+                if fd < 0:
+                    break
+                data = os.read(fd, 4096)
                 if not data:
                     break
                 text = ANSI_RE.sub("", data.decode("utf-8", errors="replace"))
@@ -143,55 +186,67 @@ class WorkerSession:
                     self.buffer.append(data)
                     if lines:
                         self.last_line = lines[-1][:140]
-                    subs = list(self.subscribers)
-                for loop, q in subs:
-                    loop.call_soon_threadsafe(q.put_nowait, data)
+                self._notify_subs(data)
         except OSError:
             pass
         finally:
-            try:
-                _, st = os.waitpid(self.pid, 0)
-                self.exit_code = os.waitstatus_to_exitcode(st)
-            except ChildProcessError:
-                pass
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
+            code = self.proc.wait()
             with self._lock:
+                self.exit_code = code
                 self.status = "exited"
-                subs = list(self.subscribers)
-            for loop, q in subs:
-                loop.call_soon_threadsafe(q.put_nowait, None)
+                fd = self.fd
+                self.fd = -1
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._notify_subs(None)
 
     def write(self, data: str) -> None:
-        if self.status != "running":
-            return
+        with self._lock:
+            if self.status != "running" or self.fd < 0:
+                return
+            fd = self.fd
         try:
-            os.write(self.fd, data.encode("utf-8"))
+            os.write(fd, data.encode("utf-8"))
         except OSError:
             pass
 
     def resize(self, cols: int, rows: int) -> None:
-        if self.status != "running":
-            return
         cols = max(20, min(cols, 400))
         rows = max(5, min(rows, 200))
+        with self._lock:
+            if self.status != "running" or self.fd < 0:
+                return
+            fd = self.fd
         try:
-            fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         except OSError:
             pass
 
-    def stop(self) -> None:
-        if self.status != "running":
-            return
+    def stop(self, wait_timeout: float = 2.0) -> None:
+        with self._lock:
+            if self.status != "running":
+                return
+            pid = self.proc.pid
         try:
-            os.killpg(self.pid, signal.SIGTERM)
+            os.killpg(pid, signal.SIGTERM)
         except OSError:
             try:
-                os.kill(self.pid, signal.SIGTERM)
+                self.proc.terminate()
             except OSError:
                 pass
+        try:
+            self.proc.wait(timeout=wait_timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
 
     def subscribe(self, loop: asyncio.AbstractEventLoop) -> tuple[bytes, asyncio.Queue[bytes | None]]:
         q: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -220,7 +275,7 @@ class WorkerSession:
             }
 
 
-SESSIONS: dict[str, WorkerSession] = {}
+SESSIONS: dict[str, WorkerSession | None] = {}
 SESSIONS_LOCK = threading.Lock()
 
 
@@ -228,7 +283,7 @@ def list_workers() -> list[dict[str, Any]]:
     res = run_git("for-each-ref", "--format=%(refname:short)|%(objectname:short)|%(subject)", "refs/heads/worker")
     workers: list[dict[str, Any]] = []
     with SESSIONS_LOCK:
-        live = {k: v.to_dict() for k, v in SESSIONS.items()}
+        live = {k: v.to_dict() for k, v in SESSIONS.items() if v is not None}
 
     for line in res.stdout.splitlines():
         if not line.strip():
@@ -245,7 +300,7 @@ def list_workers() -> list[dict[str, Any]]:
         dirty = False
         changed_files = 0
         if active:
-            st = subprocess.run(["git", "-C", wt_path, "status", "--porcelain"], capture_output=True, text=True, check=False)
+            st = subprocess.run(["git", "-C", wt_path, "status", "--porcelain"], capture_output=True, text=True, check=False, timeout=10)
             if st.returncode == 0:
                 lines = [l for l in st.stdout.splitlines() if l.strip()]
                 dirty = bool(lines)
@@ -263,7 +318,19 @@ def list_workers() -> list[dict[str, Any]]:
     return workers
 
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        with SESSIONS_LOCK:
+            active = [s for s in SESSIONS.values() if s is not None]
+            SESSIONS.clear()
+        for sess in active:
+            sess.stop(wait_timeout=1.5)
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.state.allowed_hosts = set()
 app.state.allowed_origins = set()
 app.state.csrf_token = secrets.token_urlsafe(32)
@@ -286,13 +353,21 @@ async def security_middleware(request: Request, call_next):
         if ctype != "application/json":
             return JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
         token = request.headers.get("x-factory-token") or ""
-        if not hmac.compare_digest(token, app.state.csrf_token):
+        if not tokens_match(token, app.state.csrf_token):
             return JSONResponse({"error": "Missing or invalid studio token"}, status_code=403)
 
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+        "frame-ancestors 'none'"
+    )
     return response
 
 
@@ -307,7 +382,7 @@ def get_index():
 @app.get("/api/state")
 def get_state():
     with SESSIONS_LOCK:
-        live = [s.to_dict() for s in SESSIONS.values()]
+        live = [s.to_dict() for s in SESSIONS.values() if s is not None]
     return {
         "repo": os.path.basename(REPO_ROOT),
         "rooms": {r: list_room_files(r) for r in ALLOWED_ROOMS},
@@ -323,26 +398,33 @@ def get_file(room: str = "", path: str = ""):
     target = safe_room_path(room, path, must_exist=True)
     try:
         with open(target, "rb") as f:
-            content = f.read(MAX_FILE_BYTES).decode("utf-8", errors="replace")
+            raw = f.read(MAX_FILE_BYTES + 1)
     except OSError:
         raise HTTPException(status_code=500, detail="Unable to read file")
-    return {"room": room, "path": path, "content": content}
+    truncated = len(raw) > MAX_FILE_BYTES
+    content = raw[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
+    return {"room": room, "path": path, "content": content, "truncated": truncated}
 
 
 @app.post("/api/file")
 async def save_file(request: Request):
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="JSON body must be an object")
-    room = str(body.get("room", ""))
-    rel = str(body.get("path", "")).lstrip("/")
-    content = str(body.get("content", ""))
+    body = await read_json_object(request)
+    room = body.get("room")
+    rel = body.get("path")
+    content = body.get("content")
+    if not isinstance(room, str) or not isinstance(rel, str) or not isinstance(content, str):
+        raise HTTPException(status_code=400, detail="room, path, and content must be strings")
+    rel = rel.lstrip("/")
     if len(content.encode("utf-8")) > MAX_FILE_BYTES:
         raise HTTPException(status_code=413, detail="File too large")
     target = safe_room_path(room, rel, must_exist=False)
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    with open(target, "w", encoding="utf-8") as f:
-        f.write(content)
+
+    def _write():
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    await asyncio.to_thread(_write)
     return {"message": f"Saved {room}/{rel}", "room": room, "path": rel}
 
 
@@ -360,16 +442,16 @@ def get_diff(worker: str = ""):
 
 @app.post("/api/workers/spawn")
 async def spawn_worker(request: Request):
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="JSON body must be an object")
-    worker = str(body.get("worker", ""))
-    mode = str(body.get("mode", "light"))
-    model = str(body.get("model", ""))
-    if not WORKER_RE.match(worker):
+    body = await read_json_object(request)
+    worker = body.get("worker")
+    mode = body.get("mode", "light")
+    model = body.get("model", "")
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
-    if mode not in ("light", "overnight"):
+    if not isinstance(mode, str) or mode not in ("light", "overnight"):
         raise HTTPException(status_code=400, detail="Mode must be light or overnight")
+    if not isinstance(model, str):
+        raise HTTPException(status_code=400, detail="Invalid model")
 
     valid_models = {m["id"] for m in load_models()}
     if not model:
@@ -383,120 +465,183 @@ async def spawn_worker(request: Request):
 
     with SESSIONS_LOCK:
         existing = SESSIONS.get(worker)
-        if existing and existing.status == "running":
+        if existing is not None and existing.status == "running":
             return {"message": f"Worker '{worker}' is already running", "session": existing.to_dict()}
+        if worker in SESSIONS and existing is None:
+            raise HTTPException(status_code=409, detail=f"Worker '{worker}' is already starting")
+        SESSIONS[worker] = None  # Reserve slot to prevent concurrent spawn TOCTOU
 
     spawn_script = os.path.join(REPO_ROOT, "swarm", "spawn.sh")
     argv = [spawn_script, worker, "--native", "--mode", mode, "--model", model]
 
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(REPO_ROOT)
-        os.execv(spawn_script, argv)
-    else:
-        session = WorkerSession(worker, mode, model, pid, fd)
+    master_fd = -1
+    slave_fd = -1
+    try:
+        master_fd, slave_fd = pty.openpty()
+        proc = subprocess.Popen(
+            argv,
+            cwd=REPO_ROOT,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            start_new_session=True,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+        session = WorkerSession(worker, mode, model, proc, master_fd)
+        master_fd = -1
         with SESSIONS_LOCK:
             SESSIONS[worker] = session
         return {"message": f"Spawned sandboxed worker '{worker}'", "session": session.to_dict()}
+    except OSError as exc:
+        with SESSIONS_LOCK:
+            SESSIONS.pop(worker, None)
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        if master_fd >= 0:
+            os.close(master_fd)
+        raise HTTPException(status_code=500, detail=f"Failed to spawn worker: {exc}")
 
 
 @app.post("/api/workers/stop")
 async def stop_worker(request: Request):
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="JSON body must be an object")
-    worker = str(body.get("worker", ""))
-    if not WORKER_RE.match(worker):
+    body = await read_json_object(request)
+    worker = body.get("worker")
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
     with SESSIONS_LOCK:
         session = SESSIONS.get(worker)
-    if not session:
+    if session is None:
         raise HTTPException(status_code=404, detail=f"No live session for '{worker}'")
-    session.stop()
+    await asyncio.to_thread(session.stop)
     return {"message": f"Stopped worker '{worker}'"}
 
 
 @app.post("/api/cleanup")
 async def cleanup_worker(request: Request):
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="JSON body must be an object")
-    worker = str(body.get("worker", ""))
-    force = bool(body.get("force", False))
-    if not WORKER_RE.match(worker):
+    body = await read_json_object(request)
+    worker = body.get("worker")
+    force = body.get("force", False)
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
+    if not isinstance(force, bool):
+        raise HTTPException(status_code=400, detail="force must be a boolean")
+
+    wt_path = os.path.join(REPO_ROOT, ".worktrees", worker)
+    if not force and os.path.isdir(wt_path):
+        st = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "-C", wt_path, "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if st.stdout.strip():
+            raise HTTPException(status_code=409, detail="Worktree has uncommitted changes (pass force=true to discard)")
+
     with SESSIONS_LOCK:
-        session = SESSIONS.pop(worker, None)
-    if session and session.status == "running":
-        session.stop()
+        session = SESSIONS.get(worker)
+    if session is not None and session.status == "running":
+        await asyncio.to_thread(session.stop)
+
     cmd = [os.path.join(REPO_ROOT, "swarm", "cleanup.sh"), worker]
     if force:
         cmd.append("--force")
-    res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    res = await asyncio.to_thread(
+        subprocess.run, cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False, timeout=30
+    )
     if res.returncode != 0:
         raise HTTPException(status_code=409, detail=res.stderr.strip() or res.stdout.strip())
+    with SESSIONS_LOCK:
+        SESSIONS.pop(worker, None)
     return {"message": res.stdout.strip()}
 
 
 @app.post("/api/merge")
 async def merge_worker(request: Request):
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="JSON body must be an object")
-    worker = str(body.get("worker", ""))
-    if not WORKER_RE.match(worker):
+    body = await read_json_object(request)
+    worker = body.get("worker")
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
     branch = f"worker/{worker}"
-    if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
-        raise HTTPException(status_code=404, detail=f"Branch {branch} not found")
-    cur = run_git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-    if cur != "main":
-        raise HTTPException(status_code=409, detail=f"Checkout main first (currently on {cur})")
-    if run_git("status", "--porcelain").stdout.strip():
-        raise HTTPException(status_code=409, detail="Main working tree has uncommitted changes")
-    res = run_git("merge", "--no-edit", branch)
-    if res.returncode != 0:
-        if run_git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
-            run_git("merge", "--abort")
-        raise HTTPException(status_code=409, detail=res.stderr.strip() or res.stdout.strip())
-    return {"message": f"Merged {branch} into main"}
+
+    def _merge() -> tuple[int, str]:
+        if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+            return 404, f"Branch {branch} not found"
+        cur = run_git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        if cur != "main":
+            return 409, f"Checkout main first (currently on {cur})"
+        if run_git("status", "--porcelain").stdout.strip():
+            return 409, "Main working tree has uncommitted changes"
+        res = run_git("merge", "--no-edit", branch)
+        if res.returncode != 0:
+            if run_git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+                run_git("merge", "--abort")
+            return 409, res.stderr.strip() or res.stdout.strip()
+        return 200, f"Merged {branch} into main"
+
+    code, msg = await asyncio.to_thread(_merge)
+    if code != 200:
+        raise HTTPException(status_code=code, detail=msg)
+    return {"message": msg}
 
 
 @app.post("/api/chat")
 async def chat_stream(request: Request):
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="JSON body must be an object")
+    body = await read_json_object(request)
+    model_id = body.get("model", "ollama/huihui_ai/qwen3.5-abliterated:9b")
+    if not isinstance(model_id, str):
+        raise HTTPException(status_code=400, detail="Invalid model")
 
-    model_id = str(body.get("model", "ollama/huihui_ai/qwen3.5-abliterated:9b"))
     models = {m["id"]: m["ollama_name"] for m in load_models()}
     if model_id not in models:
         raise HTTPException(status_code=400, detail="Unknown local model")
     ollama_model = models[model_id]
 
-    messages = body.get("messages", [])
-    if not isinstance(messages, list) or not messages:
-        raise HTTPException(status_code=400, detail="messages must be a non-empty list")
+    raw_messages = body.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages or len(raw_messages) > MAX_CHAT_MESSAGES:
+        raise HTTPException(status_code=400, detail="messages must be a non-empty list (max 100)")
+
+    clean_messages: list[dict[str, str]] = []
+    total_bytes = 0
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail="Each message must be an object")
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            raise HTTPException(status_code=400, detail="Messages must have role user|assistant and string content")
+        total_bytes += len(content.encode("utf-8"))
+        if total_bytes > MAX_CHAT_BYTES:
+            raise HTTPException(status_code=413, detail="Chat history too large")
+        clean_messages.append({"role": role, "content": content})
 
     system_parts = [
         "You are an assistant inside Kayne's Factory, a local-first workspace with rooms: ideas/, research/, experiments/, and projects/. Be concise, direct, and practical."
     ]
     ctx = body.get("context")
-    if isinstance(ctx, dict) and ctx.get("room") and ctx.get("path"):
-        target = safe_room_path(str(ctx["room"]), str(ctx["path"]), must_exist=True)
+    if ctx is not None:
+        if not isinstance(ctx, dict) or not isinstance(ctx.get("room"), str) or not isinstance(ctx.get("path"), str):
+            raise HTTPException(status_code=400, detail="Invalid context object")
+        c_room = ctx["room"]
+        c_path = ctx["path"].lstrip("/")
+        target = safe_room_path(c_room, c_path, must_exist=True)
         with open(target, "rb") as f:
             file_text = f.read(32 * 1024).decode("utf-8", errors="replace")
-        system_parts.append(f"Active workspace file ({ctx['room']}/{ctx['path']}):\n\n{file_text}")
+        system_parts.append(f"Active workspace file ({c_room}/{c_path}):\n\n{file_text}")
 
     payload = {
         "model": ollama_model,
-        "messages": [{"role": "system", "content": "\n\n".join(system_parts)}, *messages],
+        "messages": [{"role": "system", "content": "\n\n".join(system_parts)}, *clean_messages],
         "stream": True,
     }
 
     async def gen():
         try:
-            async with httpx.AsyncClient(timeout=None) as client:
+            timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as resp:
                     if resp.status_code != 200:
                         err = await resp.aread()
@@ -520,7 +665,7 @@ async def ws_terminal(websocket: WebSocket, worker: str):
     if (
         host not in app.state.allowed_hosts
         or (origin and origin not in app.state.allowed_origins)
-        or not hmac.compare_digest(token, app.state.csrf_token)
+        or not tokens_match(token, app.state.csrf_token)
         or not WORKER_RE.match(worker)
     ):
         await websocket.close(code=1008)
@@ -528,7 +673,7 @@ async def ws_terminal(websocket: WebSocket, worker: str):
 
     with SESSIONS_LOCK:
         session = SESSIONS.get(worker)
-    if not session:
+    if session is None:
         await websocket.close(code=1008)
         return
 
@@ -550,12 +695,22 @@ async def ws_terminal(websocket: WebSocket, worker: str):
     try:
         while True:
             raw = await websocket.receive_text()
-            msg = json.loads(raw)
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict):
+                continue
             mtype = msg.get("type")
-            if mtype == "input":
-                session.write(str(msg.get("data", "")))
+            if mtype == "input" and isinstance(msg.get("data"), str):
+                session.write(msg["data"])
             elif mtype == "resize":
-                session.resize(int(msg.get("cols", 100)), int(msg.get("rows", 30)))
+                try:
+                    cols = int(msg.get("cols", 100))
+                    rows = int(msg.get("rows", 30))
+                except (TypeError, ValueError):
+                    continue
+                session.resize(cols, rows)
     except (WebSocketDisconnect, Exception):
         pass
     finally:

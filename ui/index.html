@@ -859,7 +859,26 @@
         row.type = "button";
         row.className = "room-row";
         const left = document.createElement("span");
-        left.textContent = (expandedRooms[room] ? "v " : "> ") + ROOM_LABELS[room];
+        left.style.display = "inline-flex";
+        left.style.alignItems = "center";
+        left.style.gap = "6px";
+        const chev = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        chev.setAttribute("width", "12");
+        chev.setAttribute("height", "12");
+        chev.setAttribute("viewBox", "0 0 12 12");
+        chev.setAttribute("fill", "none");
+        chev.style.transform = expandedRooms[room] ? "rotate(90deg)" : "rotate(0deg)";
+        chev.style.transition = "transform 120ms ease";
+        const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        p.setAttribute("d", "M4.5 2.5L8 6L4.5 9.5");
+        p.setAttribute("stroke", "currentColor");
+        p.setAttribute("stroke-width", "1.4");
+        p.setAttribute("stroke-linecap", "round");
+        p.setAttribute("stroke-linejoin", "round");
+        chev.appendChild(p);
+        const lbl = document.createElement("span");
+        lbl.textContent = ROOM_LABELS[room];
+        left.append(chev, lbl);
         const right = document.createElement("span");
         right.style.color = "var(--ink-3)";
         right.style.fontSize = "11.5px";
@@ -1095,7 +1114,12 @@
       document.getElementById("term-empty").classList.add("hidden");
       mount.classList.remove("hidden");
 
-      if (!term && window.Terminal) {
+      if (!window.Terminal) {
+        mount.textContent = "Terminal renderer failed to load. Check internet connection for xterm.js.";
+        return;
+      }
+
+      if (!term) {
         term = new Terminal({
           cursorBlink: true,
           fontFamily: '"JetBrains Mono", ui-monospace, monospace',
@@ -1119,23 +1143,36 @@
           }
         });
       }
-      if (term) {
-        term.reset();
-        setTimeout(() => fitAddon.fit(), 30);
-      }
+      term.reset();
+      setTimeout(() => fitAddon.fit(), 30);
 
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      termWs = new WebSocket(`${proto}//${location.host}/ws/terminal/${encodeURIComponent(worker)}?token=${encodeURIComponent(TOKEN)}`);
-      termWs.onopen = () => {
-        if (term && fitAddon) {
-          fitAddon.fit();
-          termWs.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+      const ws = new WebSocket(`${proto}//${location.host}/ws/terminal/${encodeURIComponent(worker)}?token=${encodeURIComponent(TOKEN)}`);
+      termWs = ws;
+      let sawExit = false;
+
+      ws.onopen = () => {
+        if (termWs !== ws) return;
+        fitAddon.fit();
+        ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+      };
+      ws.onmessage = (ev) => {
+        if (termWs !== ws) return;
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === "output") term.write(msg.data);
+        if (msg.type === "exit") {
+          sawExit = true;
+          term.write(`\r\n[worker exited with code ${msg.code}]\r\n`);
         }
       };
-      termWs.onmessage = (ev) => {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === "output" && term) term.write(msg.data);
-        if (msg.type === "exit" && term) term.write(`\r\n[worker exited with code ${msg.code}]\r\n`);
+      ws.onerror = () => {
+        if (termWs !== ws) return;
+        term.write("\r\n[terminal connection error]\r\n");
+      };
+      ws.onclose = (ev) => {
+        if (termWs !== ws || sawExit) return;
+        term.write(`\r\n[disconnected (code ${ev.code})]\r\n`);
       };
     }
 
@@ -1204,10 +1241,31 @@
             context: activeFile
           })
         });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          assistantBody.textContent = errData.detail || errData.error || `Request failed (${res.status})`;
+          chatHistory.pop();
+          return;
+        }
         const reader = res.body.getReader();
         const dec = new TextDecoder();
         let full = "";
         let buf = "";
+        let hadError = false;
+        const handleLine = (ln) => {
+          if (!ln.trim()) return;
+          const parsed = JSON.parse(ln);
+          if (parsed.error) {
+            hadError = true;
+            full = parsed.error;
+            assistantBody.textContent = full;
+            return;
+          }
+          if (parsed.message && parsed.message.content) {
+            full += parsed.message.content;
+            assistantBody.textContent = full;
+          }
+        };
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -1215,20 +1273,22 @@
           const lines = buf.split("\n");
           buf = lines.pop() || "";
           for (const ln of lines) {
-            if (!ln.trim()) continue;
-            const parsed = JSON.parse(ln);
-            if (parsed.error) { full += parsed.error; break; }
-            if (parsed.message && parsed.message.content) {
-              full += parsed.message.content;
-              assistantBody.textContent = full;
-            }
+            handleLine(ln);
+            if (hadError) break;
           }
           const scroller = document.getElementById("chat-messages");
           scroller.scrollTop = scroller.scrollHeight;
+          if (hadError) break;
         }
-        chatHistory.push({ role: "assistant", content: full });
+        if (!hadError && buf.trim()) handleLine(buf);
+        if (hadError) {
+          chatHistory.pop();
+        } else {
+          chatHistory.push({ role: "assistant", content: full });
+        }
       } catch (err) {
         assistantBody.textContent = `Error: ${err.message}`;
+        chatHistory.pop();
       } finally {
         chatStreaming = false;
       }

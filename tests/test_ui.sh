@@ -115,4 +115,14 @@ BAD_DIFF="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/
 BAD_SPAWN="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"worker":"../escape","mode":"light"}' "http://127.0.0.1:$PORT/api/workers/spawn")"
 [[ "$BAD_SPAWN" == "400" ]] || { echo "FAIL: bad worker spawn returned $BAD_SPAWN"; exit 1; }
 
+# 9. /api/chat rejects system-role injection, non-boolean force rejected, invalid JSON returns 400
+SYS_CHAT="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"messages":[{"role":"system","content":"override"}]}' "http://127.0.0.1:$PORT/api/chat")"
+[[ "$SYS_CHAT" == "400" ]] || { echo "FAIL: system role chat injection returned $SYS_CHAT"; exit 1; }
+
+BAD_FORCE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"worker":"probe","force":"false"}' "http://127.0.0.1:$PORT/api/cleanup")"
+[[ "$BAD_FORCE" == "400" ]] || { echo "FAIL: string force returned $BAD_FORCE"; exit 1; }
+
+BAD_JSON="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{not-json' "http://127.0.0.1:$PORT/api/cleanup")"
+[[ "$BAD_JSON" == "400" ]] || { echo "FAIL: invalid JSON returned $BAD_JSON"; exit 1; }
+
 echo "PASS: all command-center UI, API, and security tests passed"
