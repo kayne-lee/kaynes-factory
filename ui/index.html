@@ -1690,6 +1690,7 @@
       document.getElementById("chat-empty").classList.add("hidden");
 
       chatHistory.push({ role: "user", content: text });
+      persistChat();
       appendChatBubble("user", text);
       const slot = appendChatBubble("assistant", "");
       const t0 = performance.now();

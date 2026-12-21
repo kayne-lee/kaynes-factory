@@ -226,7 +226,7 @@ else
   fi
   echo "Launching worker '$WORKER' in macOS Seatbelt ($WORKTREE_DIR, mode: $MODE, model: $MODEL)..."
   if [[ -n "$TASK_PROMPT" ]]; then
-    "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" run --standalone --auto --model "$MODEL" "$TASK_PROMPT"
+    "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" run --standalone --auto --thinking --model "$MODEL" "$TASK_PROMPT"
   else
     "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" --standalone
   fi
