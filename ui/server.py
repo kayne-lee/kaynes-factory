@@ -219,8 +219,8 @@ class WorkerSession:
         self.status = "running"
         self.exit_code: int | None = None
         self.last_line = "Starting sandboxed worker..."
-        self.recent_lines: deque[str] = deque(maxlen=40)
-        self.buffer: deque[bytes] = deque(maxlen=256)
+        self.recent_lines: deque[str] = deque(maxlen=400)
+        self.buffer: deque[bytes] = deque(maxlen=1024)
         self.subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[bytes | None]]] = set()
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
