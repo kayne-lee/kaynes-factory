@@ -12,8 +12,9 @@ fi
 
 cd "$REPO_ROOT"
 
+TEST_WORKERS=(probe probe2 probe3 sbxtest)
 cleanup_test_artifacts() {
-  for w in probe probe2 sbxtest; do
+  for w in "${TEST_WORKERS[@]}"; do
     if [[ -d "$REPO_ROOT/.worktrees/$w" ]]; then
       git worktree remove -f "$REPO_ROOT/.worktrees/$w" 2>/dev/null || rm -rf "$REPO_ROOT/.worktrees/$w"
     fi
@@ -24,16 +25,21 @@ cleanup_test_artifacts() {
 trap cleanup_test_artifacts EXIT
 cleanup_test_artifacts
 
-# 1. Invalid worker names (path traversal, spaces, slashes) must be rejected
-for bad in "../escape" "bad name" "a/b" ".hidden" "UPPER"; do
+# 1. Invalid worker names (path traversal, spaces, slashes, leading dash, >32 chars) rejected
+for bad in "../escape" "bad name" "a/b" ".hidden" "UPPER" "-dash" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; do
   if bash "$SPAWN" "$bad" --native --exec "true" >/dev/null 2>&1; then
     echo "FAIL: invalid worker name '$bad' was accepted"
     exit 1
   fi
 done
 
-# 2. Valid native worker creates isolated worktree and can write inside it
-bash "$SPAWN" "probe" --native --exec "touch ok.txt && test -f ok.txt"
+# 2. Valid native worker creates isolated worktree, writes inside it, and can commit locally
+bash "$SPAWN" "probe" --native --exec '
+  printf "hello\n" > ok.txt
+  test -f ok.txt
+  git add ok.txt
+  git commit -q -m "worker test commit"
+'
 test -f "$REPO_ROOT/.worktrees/probe/ok.txt"
 git show-ref --verify --quiet refs/heads/worker/probe
 
@@ -44,23 +50,40 @@ if bash "$SPAWN" "probe" --native --exec "true" >/dev/null 2>&1; then
 fi
 test -f "$REPO_ROOT/.worktrees/probe/ok.txt"
 
-# 4. Native Seatbelt must block reading sensitive home dirs and writing outside worktree
-if bash "$SPAWN" "probe2" --native --exec "touch \"$HOME/kaynes-factory-escape-test.txt\"" >/dev/null 2>&1; then
-  echo "FAIL: Seatbelt allowed writing to \$HOME"
-  exit 1
-fi
+# 4. Seatbelt blocks host writes, sensitive reads, sibling worktrees, .git/hooks & .git/config tampering, and scrubs env
+COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
+GITHUB_TOKEN="ghp_FAKE_SECRET_SHOULD_NOT_LEAK" SSH_AUTH_SOCK="/tmp/fake.sock" \
+  bash "$SPAWN" "probe2" --native --exec "
+    set -e
+    # Env vars must be scrubbed
+    if [ -n \"\${GITHUB_TOKEN:-}\" ] || [ -n \"\${SSH_AUTH_SOCK:-}\" ]; then
+      echo 'LEAKED_ENV' >&2; exit 1
+    fi
+    # XDG/TMPDIR must be writable
+    touch \"\$TMPDIR/xdg-ok\" \"\$XDG_DATA_HOME/data-ok\"
+    # Cannot write to HOME
+    if touch \"$HOME/kaynes-factory-escape-test.txt\" 2>/dev/null; then
+      echo 'WROTE_HOME' >&2; exit 1
+    fi
+    # Cannot tamper with .git/hooks or .git/config
+    if touch \"$COMMON_DIR/hooks/evil-hook\" 2>/dev/null; then
+      echo 'WROTE_HOOKS' >&2; exit 1
+    fi
+    if touch \"$COMMON_DIR/config.evil\" 2>/dev/null; then
+      echo 'WROTE_GIT_CONFIG' >&2; exit 1
+    fi
+    # Cannot read sibling worktree
+    if cat \"$REPO_ROOT/.worktrees/probe/ok.txt\" 2>/dev/null; then
+      echo 'READ_SIBLING_WORKTREE' >&2; exit 1
+    fi
+    # Cannot read ~/.ssh if present
+    if [ -d \"$HOME/.ssh\" ] && ls \"$HOME/.ssh\" >/dev/null 2>&1; then
+      echo 'READ_SSH' >&2; exit 1
+    fi
+  "
 if [[ -e "$HOME/kaynes-factory-escape-test.txt" ]]; then
   echo "FAIL: escape file was created in \$HOME"
   exit 1
-fi
-
-if [[ -d "$HOME/.ssh" ]]; then
-  if bash "$SPAWN" "probe2-ssh" --native --exec "ls \"$HOME/.ssh\"" >/dev/null 2>&1; then
-    echo "FAIL: Seatbelt allowed reading ~/.ssh"
-    exit 1
-  fi
-  git worktree remove -f "$REPO_ROOT/.worktrees/probe2-ssh" 2>/dev/null || true
-  git branch -D "worker/probe2-ssh" 2>/dev/null || true
 fi
 
 # 5. Missing sbx CLI without --native must fail with actionable --native hint
@@ -70,10 +93,22 @@ if ! echo "$SBX_OUT" | grep -q -- "--native"; then
   exit 1
 fi
 
-# 6. cleanup.sh removes worktree while preserving branch for human review
-bash "$CLEANUP" "probe"
+# 6. sbx mode must reject --exec loudly
+if bash "$SPAWN" "sbxtest" --exec "true" >/dev/null 2>&1; then
+  echo "FAIL: sbx mode accepted --exec"
+  exit 1
+fi
+
+# 7. cleanup.sh refuses dirty worktree by default, removes with --force, preserves branch
+printf "uncommitted\n" > "$REPO_ROOT/.worktrees/probe/dirty.txt"
+if bash "$CLEANUP" "probe" >/dev/null 2>&1; then
+  echo "FAIL: cleanup.sh wiped dirty worktree without --force"
+  exit 1
+fi
+test -f "$REPO_ROOT/.worktrees/probe/dirty.txt"
+bash "$CLEANUP" "probe" --force >/dev/null
 if [[ -d "$REPO_ROOT/.worktrees/probe" ]]; then
-  echo "FAIL: cleanup.sh did not remove .worktrees/probe"
+  echo "FAIL: cleanup.sh --force did not remove .worktrees/probe"
   exit 1
 fi
 git show-ref --verify --quiet refs/heads/worker/probe
