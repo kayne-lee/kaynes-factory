@@ -10,6 +10,7 @@ import re
 import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -146,8 +147,18 @@ def web_search(query: str) -> dict:
             "Content-Type": "application/x-www-form-urlencoded",
         },
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        body = resp.read(256 * 1024).decode("utf-8", errors="replace")
+    last_exc = None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = resp.read(256 * 1024).decode("utf-8", errors="replace")
+            break
+        except (urllib.error.URLError, OSError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(2)
+            else:
+                return {"error": f"web_search failed after retry: {last_exc}"}
     results = []
     blocks = re.findall(r'<a[^>]+href="([^"]+)"[^>]*class=[\'"]result-link[\'"][^>]*>(.*?)</a>|<a[^>]+class=[\'"]result-link[\'"][^>]+href="([^"]+)"[^>]*>(.*?)</a>', body, re.S)
     snippets = re.findall(r'class=[\'"]result-snippet[\'"][^>]*>(.*?)</td>', body, re.S)
@@ -172,8 +183,18 @@ def fetch_url(url: str) -> dict:
         url,
         headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        raw = resp.read(256 * 1024).decode("utf-8", errors="replace")
+    last_exc = None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read(256 * 1024).decode("utf-8", errors="replace")
+            break
+        except (urllib.error.URLError, OSError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(2)
+            else:
+                return {"error": f"fetch_url failed after retry: {last_exc}"}
     cleaned = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw)
     cleaned = html.unescape(re.sub(r"<[^>]+>", " ", cleaned))
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
@@ -232,6 +253,31 @@ def run_tool(name: str, args: dict) -> dict:
         return {"error": str(exc)}
 
 
+def checkpoint_worktree(reason: str) -> None:
+    """Save any uncommitted files in the worktree and notify the board so work is never lost."""
+    try:
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=WORKTREE_ROOT, capture_output=True, text=True, timeout=10)
+        if st.returncode == 0 and st.stdout.strip():
+            subprocess.run(["git", "add", "-A"], cwd=WORKTREE_ROOT, capture_output=True, text=True, timeout=15)
+            subprocess.run(
+                ["git", "-c", "commit.gpgsign=false", "commit", "-m", f"chore: checkpoint {WORKER_NAME} ({reason})"],
+                cwd=WORKTREE_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            print(f"\n[Checkpointed uncommitted work: {reason}]", flush=True)
+    except Exception:
+        pass
+    if BOARD_PATH:
+        try:
+            ts = datetime.datetime.now().strftime("%H:%M")
+            with open(BOARD_PATH, "a", encoding="utf-8") as f:
+                f.write(f"- [{ts}] **{WORKER_NAME}**: checkpointed ({reason})\n")
+        except OSError:
+            pass
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print("Usage: worker.py <model> <task>", file=sys.stderr)
@@ -244,7 +290,8 @@ def main() -> int:
             "role": "system",
             "content": (
                 "You are an autonomous sandboxed worker inside Kayne's Factory. "
-                "Use write_file, read_file, list_files, and run_shell to complete the task in this git worktree. "
+                "Use write_file, read_file, list_files, web_search, fetch_url, read_board, post_board, and run_shell to complete the task in this git worktree. "
+                "If a tool or command fails, adapt and try another approach instead of giving up. "
                 "Never run git push. When finished writing files, commit them with git add and git commit, then summarize what you did."
             ),
         },
@@ -252,6 +299,8 @@ def main() -> int:
     ]
 
     for turn in range(1, 61):
+        if len(messages) > 36:
+            messages[:] = [messages[0], messages[1], *messages[-24:]]
         payload = json.dumps({
             "model": model,
             "messages": messages,
@@ -259,41 +308,60 @@ def main() -> int:
             "stream": True,
             "options": {"num_ctx": 16384},
         }).encode("utf-8")
-        req = urllib.request.Request(OLLAMA_CHAT_URL, data=payload, headers={"Content-Type": "application/json"})
 
         content_buf = ""
         tool_calls = []
         in_thinking = False
-        try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                for raw in resp:
-                    if not raw.strip():
-                        continue
-                    chunk = json.loads(raw.decode("utf-8", errors="replace"))
-                    msg = chunk.get("message") or {}
-                    think = msg.get("thinking") or ""
-                    if think:
-                        if not in_thinking:
-                            print("\n[Reasoning]", flush=True)
-                            in_thinking = True
-                        print(think, end="", flush=True)
-                    text = msg.get("content") or ""
-                    if text:
-                        if in_thinking:
-                            print("\n\n[Output]", flush=True)
-                            in_thinking = False
-                        print(text, end="", flush=True)
-                        content_buf += text
-                    if msg.get("tool_calls"):
-                        tool_calls.extend(msg["tool_calls"])
-        except (urllib.error.URLError, OSError) as exc:
-            print(f"\n[Error contacting Ollama: {exc}]", flush=True)
+        succeeded = False
+        last_err = ""
+        for attempt in range(4):
+            req = urllib.request.Request(OLLAMA_CHAT_URL, data=payload, headers={"Content-Type": "application/json"})
+            content_buf = ""
+            tool_calls = []
+            in_thinking = False
+            try:
+                with urllib.request.urlopen(req, timeout=300) as resp:
+                    for raw in resp:
+                        if not raw.strip():
+                            continue
+                        try:
+                            chunk = json.loads(raw.decode("utf-8", errors="replace"))
+                        except json.JSONDecodeError:
+                            continue
+                        msg = chunk.get("message") or {}
+                        think = msg.get("thinking") or ""
+                        if think:
+                            if not in_thinking:
+                                print("\n[Reasoning]", flush=True)
+                                in_thinking = True
+                            print(think, end="", flush=True)
+                        text = msg.get("content") or ""
+                        if text:
+                            if in_thinking:
+                                print("\n\n[Output]", flush=True)
+                                in_thinking = False
+                            print(text, end="", flush=True)
+                            content_buf += text
+                        if msg.get("tool_calls"):
+                            tool_calls.extend(msg["tool_calls"])
+                succeeded = True
+                break
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                last_err = str(exc)
+                wait_s = 3 * (2 ** attempt)
+                print(f"\n[Ollama error ({attempt + 1}/4): {last_err}. Retrying in {wait_s}s...]", flush=True)
+                time.sleep(wait_s)
+
+        if not succeeded:
+            print(f"\n[Worker aborted after 4 Ollama retries: {last_err}]", flush=True)
+            checkpoint_worktree("ollama error")
             return 1
 
         if in_thinking or content_buf:
             print("", flush=True)
 
         if not tool_calls:
+            checkpoint_worktree("final safety save")
             print("\n[Worker finished]", flush=True)
             return 0
 
@@ -312,6 +380,7 @@ def main() -> int:
             print(f"[Result] {json.dumps(result)[:200]}", flush=True)
             messages.append({"role": "tool", "name": t_name, "content": json.dumps(result)})
 
+    checkpoint_worktree("reached max turns")
     print("\n[Worker reached max turns]", flush=True)
     return 0
 

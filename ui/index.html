@@ -753,6 +753,7 @@
     let chatStreaming = false;
     let chatAbort = null;
     let autoScrollChat = true;
+    let autoResumeCount = 0;
 
     let drawerWorker = null;
     let drawerView = "info";
@@ -1016,17 +1017,21 @@
       return body;
     }
 
-    async function sendChat() {
+    async function sendChat(overrideText = null, isAutoResume = false) {
+      const hasOverride = typeof overrideText === "string";
       const sendBtn = document.getElementById("send-chat-btn");
-      if (chatStreaming && chatAbort) { chatAbort.abort(); return; }
+      if (chatStreaming && chatAbort && !hasOverride) { chatAbort.abort(); return; }
       if (state.active_coordinator && state.active_coordinator !== currentSessionId) {
         notify("Another Coordinator session is already running");
         return;
       }
       const input = document.getElementById("chat-input");
-      const text = input.value.trim();
+      const text = hasOverride ? overrideText : input.value.trim();
       if (!text || chatStreaming) return;
-      input.value = "";
+      if (!isAutoResume) {
+        input.value = "";
+        autoResumeCount = 0;
+      }
       autoScrollChat = true;
       chatStreaming = true;
       chatAbort = new AbortController();
@@ -1039,6 +1044,7 @@
       persistChat();
       appendChatBubble("user", text);
       const slot = appendChatBubble("assistant", "");
+      let shouldAutoResume = false;
       const t0 = performance.now();
       let phase = "Loading model";
       const tick = setInterval(() => {
@@ -1122,6 +1128,12 @@
             row.className = "status-item";
             row.textContent = parsed.status_update;
             slot.statusFeed.appendChild(row);
+            // Checkpoint in-progress updates to disk so restarts never lose state
+            const s = currentSession();
+            if (s) {
+              const snap = [...chatHistory, { role: "assistant", content: full, updates: slot.updates }].slice(-60);
+              apiPost("/api/sessions", { id: s.id, title: s.title, messages: snap }).catch(() => {});
+            }
             maybeScrollChat();
           }
           if (parsed.message && parsed.message.thinking) {
@@ -1185,10 +1197,20 @@
           else chatHistory.pop();
           persistChat();
         } else {
-          slot.statusText.textContent = "Error";
-          slot.body.textContent = `Error: ${err.message}`;
-          chatHistory.pop();
-          persistChat();
+          slot.statusText.textContent = "Reconnecting";
+          const note = `Connection interrupted (${err.message}). Keeping progress and attempting to resume...`;
+          slot.updates.push(note);
+          slot.statusFeed.classList.remove("hidden");
+          const row = document.createElement("div");
+          row.className = "status-item";
+          row.textContent = note;
+          slot.statusFeed.appendChild(row);
+          chatHistory.push({ role: "assistant", content: slot.rawText || "", updates: slot.updates });
+          persistChat(false);
+          if (autoResumeCount < 3) {
+            autoResumeCount += 1;
+            shouldAutoResume = true;
+          }
         }
       } finally {
         clearInterval(tick);
@@ -1198,6 +1220,22 @@
         sendBtn.classList.remove("danger");
         sendBtn.classList.add("primary");
         renderSessions();
+      }
+      if (shouldAutoResume) {
+        for (let i = 0; i < 6; i++) {
+          await new Promise(r => setTimeout(r, 2500));
+          try {
+            const stRes = await fetch("/api/state");
+            if (stRes.ok) {
+              const st = await stRes.json();
+              if (!st.active_coordinator) {
+                sendChat("Connection was briefly interrupted. Check list_workers and BOARD.md first so you do not duplicate work, then pick up right where you left off and continue until finished.", true);
+                return;
+              }
+            }
+          } catch {}
+        }
+        notify("Server did not come back in time. Send 'continue' to resume.");
       }
     }
 
@@ -1548,7 +1586,7 @@
     document.getElementById("mode-overnight").onclick = () => setMode("overnight");
     document.querySelectorAll(".tab[data-insp]").forEach(b => b.onclick = () => switchInsp(b.dataset.insp));
     document.getElementById("refresh-btn").onclick = fetchState;
-    document.getElementById("send-chat-btn").onclick = sendChat;
+    document.getElementById("send-chat-btn").onclick = () => sendChat();
     document.getElementById("chat-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
     });

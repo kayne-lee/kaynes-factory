@@ -1065,7 +1065,8 @@ async def chat_stream(request: Request):
         "wait_for_workers (waits until a running worker finishes), merge_worker (merges a finished worker branch into main and cleans its worktree), "
         "list_workers, read_room_file, write_room_file, read_board, post_board, and web_search. "
         "IMPORTANT: Every single time you hear back from workers (via wait_for_workers or list_workers), ALWAYS write a brief, clear progress message to the user summarizing what just finished and what you are doing next BEFORE calling your next tools. "
-        "Post major milestones to the shared message board with post_board so subagents stay aligned, and keep looping until the entire user goal is complete."
+        "ERROR RECOVERY: If any tool returns an error or any worker exits with a non-zero exit_code, do NOT stop. Inspect the error, merge any partial checkpointed work if useful, respawn or adjust the task, and keep looping until the entire user goal is complete. "
+        "Post major milestones to the shared message board with post_board so subagents stay aligned."
     ]
     ctx = body.get("context")
     if ctx is not None:
@@ -1197,26 +1198,45 @@ async def chat_stream(request: Request):
                     }
                     round_content = ""
                     round_tool_calls: list[dict[str, Any]] = []
-                    async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as resp:
-                        if resp.status_code != 200:
-                            err = await resp.aread()
-                            yield json.dumps({"error": f"Ollama error ({resp.status_code}): {err.decode('utf-8', 'replace')}"}) + "\n"
+                    round_ok = False
+                    last_ollama_err = ""
+                    for attempt in range(4):
+                        if await request.is_disconnected():
                             return
-                        async for line in resp.aiter_lines():
-                            if not line:
-                                continue
-                            try:
-                                chunk = json.loads(line)
-                            except json.JSONDecodeError:
-                                continue
-                            msg = chunk.get("message") or {}
-                            if msg.get("content"):
-                                round_content += msg["content"]
-                            if msg.get("tool_calls"):
-                                round_tool_calls.extend(msg["tool_calls"])
-                            if chunk.get("done") and round_tool_calls:
-                                continue
-                            yield line + "\n"
+                        round_content = ""
+                        round_tool_calls = []
+                        try:
+                            async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as resp:
+                                if resp.status_code != 200:
+                                    err = await resp.aread()
+                                    last_ollama_err = f"Ollama error ({resp.status_code}): {err.decode('utf-8', 'replace')[:200]}"
+                                    raise httpx.HTTPError(last_ollama_err)
+                                async for line in resp.aiter_lines():
+                                    if not line:
+                                        continue
+                                    try:
+                                        chunk = json.loads(line)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    msg = chunk.get("message") or {}
+                                    if msg.get("content"):
+                                        round_content += msg["content"]
+                                    if msg.get("tool_calls"):
+                                        round_tool_calls.extend(msg["tool_calls"])
+                                    if chunk.get("done") and round_tool_calls:
+                                        continue
+                                    yield line + "\n"
+                            round_ok = True
+                            break
+                        except httpx.HTTPError as exc:
+                            last_ollama_err = str(exc)
+                            wait_s = 3 * (2 ** attempt)
+                            yield json.dumps({"status_update": f"Ollama hiccup ({attempt + 1}/4). Retrying in {wait_s}s..."}) + "\n"
+                            await asyncio.sleep(wait_s)
+
+                    if not round_ok:
+                        yield json.dumps({"error": f"Cannot reach local Ollama after 4 retries: {last_ollama_err}"}) + "\n"
+                        return
 
                     if not round_tool_calls:
                         return
