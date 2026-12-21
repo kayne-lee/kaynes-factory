@@ -88,7 +88,9 @@ fi
 
 MODEL="${MODEL:-$DEFAULT_MODEL}"
 
-COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
+FRAMEWORK_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET_DIR="${FACTORY_WORKSPACE:-$FRAMEWORK_ROOT}"
+COMMON_DIR="$(git -C "$TARGET_DIR" rev-parse --path-format=absolute --git-common-dir)"
 MAIN_ROOT="$(dirname "$COMMON_DIR")"
 WORKTREE_DIR="$MAIN_ROOT/.worktrees/$WORKER"
 BRANCH="worker/$WORKER"
@@ -129,6 +131,7 @@ realpath_sbpl() {
 }
 
 HOME_REAL="$(realpath_sbpl "$HOME")"
+FRAMEWORK_REAL="$(realpath_sbpl "$FRAMEWORK_ROOT")"
 MAIN_REAL="$(realpath_sbpl "$MAIN_ROOT")"
 WORKTREE_REAL="$(realpath_sbpl "$WORKTREE_DIR")"
 COMMON_REAL="$(realpath_sbpl "$COMMON_DIR")"
@@ -172,7 +175,8 @@ cat > "$PROFILE" <<EOF
   (subpath "$WORKTREE_REAL")
   (subpath "$COMMON_REAL")
   (literal "$MAIN_REAL/swarm/pre-commit")
-  (literal "$MAIN_REAL/swarm/worker.py")
+  (literal "$FRAMEWORK_REAL/swarm/pre-commit")
+  (literal "$FRAMEWORK_REAL/swarm/worker.py")
   (subpath "$WORKER_TMP_REAL")
   (subpath "$HOME_REAL/.opencode")
   (subpath "$HOME_REAL/.config/opencode")
@@ -228,7 +232,7 @@ if [[ -n "$EXEC_CMD" ]]; then
   "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" /bin/bash -c "$EXEC_CMD"
 elif [[ -n "$TASK_PROMPT" ]]; then
   echo "Launching worker '$WORKER' in macOS Seatbelt ($WORKTREE_DIR, mode: $MODE, model: $MODEL)..."
-  "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" /usr/bin/python3 -u "$MAIN_REAL/swarm/worker.py" "$MODEL" "$TASK_PROMPT"
+  "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" /usr/bin/python3 -u "$FRAMEWORK_REAL/swarm/worker.py" "$MODEL" "$TASK_PROMPT"
 else
   OPENCODE_BIN="$(command -v opencode || echo "$HOME/.opencode/bin/opencode")"
   if [[ ! -x "$OPENCODE_BIN" ]]; then

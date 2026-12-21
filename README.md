@@ -35,6 +35,9 @@ A sandboxed public "agent house" for running local AI agent swarms (OpenCode + O
    ```bash
    ./swarm/ui.sh
    # Opens at http://127.0.0.1:8787 (0 MB RAM when not running)
+
+   # Keep your work in a separate private git repo while keeping this framework public:
+   FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
    ```
 
 4. **Review and merge worker output:**
