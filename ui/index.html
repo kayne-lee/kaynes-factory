@@ -11,6 +11,8 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
   <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
   <style>
     :root {
       --bg: rgba(9, 10, 14, 0.54);
@@ -366,6 +368,88 @@
       word-break: break-word;
       font-size: 13.5px;
       line-height: 1.6;
+    }
+
+    .md-body {
+      white-space: normal;
+      word-break: break-word;
+      font-size: 13.5px;
+      line-height: 1.65;
+      color: var(--ink);
+    }
+
+    .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+      margin: 18px 0 8px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+    }
+    .md-body h1 { font-size: 19px; }
+    .md-body h2 { font-size: 16px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+    .md-body h3 { font-size: 14.5px; }
+    .md-body p { margin: 0 0 10px; }
+    .md-body ul, .md-body ol { margin: 0 0 12px; padding-left: 20px; }
+    .md-body li { margin: 4px 0; }
+    .md-body hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
+    .md-body strong { color: #ffffff; font-weight: 600; }
+    .md-body blockquote {
+      margin: 10px 0;
+      padding: 6px 12px;
+      border-left: 2px solid var(--border-strong);
+      color: var(--ink-2);
+    }
+    .md-body code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1px 5px;
+    }
+    .md-body pre {
+      margin: 10px 0 12px;
+      padding: 12px 14px;
+      background: rgba(9, 10, 14, 0.72);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    .md-body pre code {
+      background: transparent;
+      border: 0;
+      padding: 0;
+      font-size: 12px;
+    }
+    .md-body table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0 14px;
+      font-size: 12.5px;
+      background: rgba(12, 14, 19, 0.45);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .md-body th, .md-body td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    .md-body th {
+      background: rgba(255, 255, 255, 0.04);
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .md-body tr:last-child td { border-bottom: 0; }
+
+    .doc-preview {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 22px;
+      background: var(--elev);
+      border: 1px solid var(--border);
+      border-radius: 8px;
     }
 
     .live-pill {
@@ -737,6 +821,7 @@
               <p>Click any file under Ideas, Research, Experiments, or Projects in the sidebar to read or edit it.</p>
             </div>
             <textarea id="doc-editor" class="doc-editor hidden" spellcheck="false"></textarea>
+            <div id="doc-preview" class="doc-preview md-body hidden"></div>
           </div>
         </div>
       </main>
@@ -816,6 +901,7 @@
     let mode = "light";
     let activePane = "chat";
     let activeInsp = "swarm";
+    let docPreviewMode = true;
     let activeFile = null; // { room, path }
     let activeWorker = null;
     let chatHistory = [];
@@ -873,10 +959,45 @@
       if (insp === "diff" && activeWorker) loadDiff(activeWorker);
     }
 
+    function renderMarkdownInto(el, raw) {
+      if (window.marked && window.DOMPurify) {
+        el.className = "md-body";
+        el.innerHTML = DOMPurify.sanitize(marked.parse(raw || "", { gfm: true, breaks: true }));
+      } else {
+        el.className = "msg-body";
+        el.textContent = raw || "";
+      }
+    }
+
+    function syncDocView() {
+      const ed = document.getElementById("doc-editor");
+      const pv = document.getElementById("doc-preview");
+      if (!activeFile) return;
+      const isMd = activeFile.path.toLowerCase().endsWith(".md");
+      if (isMd && docPreviewMode) {
+        ed.classList.add("hidden");
+        pv.classList.remove("hidden");
+        renderMarkdownInto(pv, ed.value);
+        pv.classList.add("doc-preview");
+      } else {
+        pv.classList.add("hidden");
+        ed.classList.remove("hidden");
+      }
+    }
+
     function renderCenterActions() {
       const box = document.getElementById("center-actions");
       box.innerHTML = "";
       if (activePane === "document" && activeFile) {
+        if (activeFile.path.toLowerCase().endsWith(".md")) {
+          const toggleBtn = document.createElement("button");
+          toggleBtn.type = "button";
+          toggleBtn.className = "btn ghost sm";
+          toggleBtn.textContent = docPreviewMode ? "Edit" : "Preview";
+          toggleBtn.style.marginRight = "6px";
+          toggleBtn.onclick = () => { docPreviewMode = !docPreviewMode; syncDocView(); renderCenterActions(); };
+          box.appendChild(toggleBtn);
+        }
         const saveBtn = document.createElement("button");
         saveBtn.type = "button";
         saveBtn.className = "btn primary sm";
@@ -1149,8 +1270,8 @@
         if (!res.ok) { notify(data.detail || "Unable to read file"); return; }
         document.getElementById("doc-empty").classList.add("hidden");
         const ed = document.getElementById("doc-editor");
-        ed.classList.remove("hidden");
         ed.value = data.content || "";
+        syncDocView();
         renderCenterActions();
       } catch {
         notify("Unable to load file");
@@ -1366,7 +1487,8 @@
             if (!full && thinking) slot.thinkBox.open = false;
             phase = "Streaming";
             full += parsed.message.content;
-            slot.body.textContent = full;
+            slot.rawText = full;
+            renderMarkdownInto(slot.body, full);
             slot.saveBtn.classList.remove("hidden");
           }
           if (parsed.done && parsed.eval_count && parsed.eval_duration) {
@@ -1402,8 +1524,8 @@
         slot.dot.classList.remove("pulsing");
         if (err.name === "AbortError") {
           slot.statusText.textContent = "Stopped";
-          if (slot.body.textContent) {
-            chatHistory.push({ role: "assistant", content: slot.body.textContent });
+          if (slot.rawText) {
+            chatHistory.push({ role: "assistant", content: slot.rawText });
           } else {
             chatHistory.pop();
           }
@@ -1447,12 +1569,6 @@
         saveBtn.type = "button";
         saveBtn.className = "btn ghost sm hidden";
         saveBtn.textContent = "Save to room";
-        saveBtn.onclick = () => {
-          document.getElementById("item-modal").classList.remove("hidden");
-          document.getElementById("item-modal").dataset.prefill = body.textContent;
-        };
-        meta.append(pill, saveBtn);
-
         const thinkBox = document.createElement("details");
         thinkBox.className = "thinking-box hidden";
         thinkBox.open = true;
@@ -1462,11 +1578,18 @@
         thinkBody.className = "thinking-body";
         thinkBox.append(summary, thinkBody);
 
+        const slotObj = { body, dot, statusText, thinkBox, thinkBody, saveBtn, rawText: text };
+        saveBtn.onclick = () => {
+          document.getElementById("item-modal").classList.remove("hidden");
+          document.getElementById("item-modal").dataset.prefill = slotObj.rawText || body.textContent;
+        };
+        meta.append(pill, saveBtn);
+
         wrap.append(meta, thinkBox, body);
         const scroller = document.getElementById("chat-messages");
         scroller.appendChild(wrap);
         scroller.scrollTop = scroller.scrollHeight;
-        return { body, dot, statusText, thinkBox, thinkBody, saveBtn };
+        return slotObj;
       }
 
       wrap.appendChild(body);
