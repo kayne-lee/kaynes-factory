@@ -29,6 +29,10 @@ from config import (
 from sessions import append_board_entry, read_board_text, record_session_worker, summarize
 import workers as wk
 
+_spec = importlib.util.spec_from_file_location("factory_worker", os.path.join(FRAMEWORK_ROOT, "swarm", "worker.py"))
+worker_tools = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(worker_tools)
+
 ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -66,10 +70,10 @@ ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a file from this session's workspace.",
+            "description": "Read a file from this session's workspace. Long files come in parts: pass next_offset as offset to continue.",
             "parameters": {
                 "type": "object",
-                "properties": {"path": {"type": "string", "description": "Relative file path inside this session (e.g. tracker.md)."}},
+                "properties": {"path": {"type": "string", "description": "Relative file path inside this session (e.g. tracker.md)."}, "offset": {"type": "integer"}},
                 "required": ["path"],
             },
         },
@@ -277,8 +281,7 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
                 target = safe_session_file_path(session_id, raw_p, must_exist=True)
             except HTTPException as exc:
                 return {"error": str(exc.detail), "available_files": list_session_files(session_id)}
-            with open(target, "rb") as f:
-                return {"content": f.read(32 * 1024).decode("utf-8", errors="replace")}
+            return worker_tools.read_chunk(target, int(args.get("offset") or 0), 32 * 1024)
         if name in ("write_file", "write_room_file"):
             p = str(args.get("path", "")).lstrip("/")
             if name == "write_room_file" and args.get("room") and not p.startswith(f"{args['room']}/"):
@@ -292,10 +295,7 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
                 f.write(c)
             return {"message": f"Wrote {p}"}
         if name == "web_search":
-            spec = importlib.util.spec_from_file_location("factory_worker", os.path.join(FRAMEWORK_ROOT, "swarm", "worker.py"))
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod.web_search(str(args.get("query", "")))
+            return worker_tools.web_search(str(args.get("query", "")))
         if name == "wait_for_workers":
             timeout_s = max(5, min(int(args.get("timeout_sec", 90) or 90), 120))
             deadline = time.time() + timeout_s

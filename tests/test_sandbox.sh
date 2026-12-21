@@ -13,7 +13,7 @@ fi
 
 cd "$REPO_ROOT"
 
-TEST_WORKERS=(probe probe2 probe3 sbxtest modelight modeover modedef modeovr)
+TEST_WORKERS=(probe probe2 probe3 sbxtest modelight modeover modedef modeovr sweep)
 cleanup_test_artifacts() {
   for w in "${TEST_WORKERS[@]}"; do
     if [[ -d "$REPO_ROOT/.worktrees/$w" ]]; then
@@ -141,6 +141,20 @@ if [[ "$OVR_OUT" != "overnight|ollama/huihui_ai/gemma-4-abliterated:26b" ]]; the
 fi
 if bash "$SPAWN" "sbxtest" --model ollama/huihui_ai/gemma-4-abliterated:26b >/dev/null 2>&1; then
   echo "FAIL: sbx mode accepted --model without --native"
+  exit 1
+fi
+
+# 9. Temp folders of dead spawners are swept; live ones and folders without a pid file are left alone
+FAKE_TMP="$(mktemp -d)"
+mkdir "$FAKE_TMP"/kaynes-factory-{dead,live,unknown}
+sleep 0 & DEAD_PID=$!; wait "$DEAD_PID"
+echo "$DEAD_PID" > "$FAKE_TMP/kaynes-factory-dead/spawn.pid"
+echo "$$" > "$FAKE_TMP/kaynes-factory-live/spawn.pid"
+TMPDIR="$FAKE_TMP" bash "$SPAWN" "sweep" --native --exec "true" >/dev/null
+LEFT="$(cd "$FAKE_TMP" && echo *)"
+rm -rf "$FAKE_TMP"
+if [[ "$LEFT" != "kaynes-factory-live kaynes-factory-unknown" ]]; then
+  echo "FAIL: temp folder sweep left: $LEFT"
   exit 1
 fi
 

@@ -11,6 +11,7 @@
 
 import argparse
 import asyncio
+import codecs
 from contextlib import asynccontextmanager
 import json
 import os
@@ -386,8 +387,9 @@ async def ws_terminal(websocket: WebSocket, worker: str):
     await websocket.accept()
     loop = asyncio.get_running_loop()
     snapshot, queue = session.subscribe(loop)
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
     if snapshot:
-        await websocket.send_text(json.dumps({"type": "output", "data": snapshot.decode("utf-8", errors="replace")}))
+        await websocket.send_text(json.dumps({"type": "output", "data": decoder.decode(snapshot)}))
 
     async def pump_out():
         while True:
@@ -395,7 +397,7 @@ async def ws_terminal(websocket: WebSocket, worker: str):
             if chunk is None:
                 await websocket.send_text(json.dumps({"type": "exit", "code": session.exit_code}))
                 break
-            await websocket.send_text(json.dumps({"type": "output", "data": chunk.decode("utf-8", errors="replace")}))
+            await websocket.send_text(json.dumps({"type": "output", "data": decoder.decode(chunk)}))
 
     out_task = asyncio.create_task(pump_out())
     try:
