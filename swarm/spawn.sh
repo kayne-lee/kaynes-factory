@@ -191,6 +191,7 @@ CLEAN_ENV=(
   "GIT_CONFIG_COUNT=1"
   "GIT_CONFIG_KEY_0=commit.gpgsign"
   "GIT_CONFIG_VALUE_0=false"
+  "OPENCODE_CONFIG_CONTENT={\"model\":\"$MODEL\"}"
   "FACTORY_MODE=$MODE"
   "FACTORY_MODEL=$MODEL"
 )
@@ -212,5 +213,5 @@ else
     exit 1
   fi
   echo "Launching worker '$WORKER' in macOS Seatbelt ($WORKTREE_DIR, mode: $MODE, model: $MODEL)..."
-  "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" -m "$MODEL"
+  "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" --standalone
 fi
