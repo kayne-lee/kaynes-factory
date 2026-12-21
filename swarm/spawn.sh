@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <worker-name> [--model <model>] [--native] [--exec \"<cmd>\"]" >&2
+  echo "Usage: $0 <worker-name> [--mode light|overnight] [--model <model>] [--native] [--exec \"<cmd>\"]" >&2
   exit 1
 }
 
@@ -10,12 +10,18 @@ usage() {
 WORKER="$1"
 shift
 
-MODEL="ollama/huihui_ai/qwen3-coder-abliterated:30b"
+MODE="light"
+MODEL=""
 NATIVE=0
 EXEC_CMD=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --mode)
+      [[ $# -lt 2 ]] && usage
+      MODE="$2"
+      shift 2
+      ;;
     --model)
       [[ $# -lt 2 ]] && usage
       MODEL="$2"
@@ -39,6 +45,20 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+case "$MODE" in
+  light)
+    DEFAULT_MODEL="ollama/huihui_ai/qwen3.5-abliterated:9b"
+    ;;
+  overnight)
+    DEFAULT_MODEL="ollama/huihui_ai/qwen3-coder-abliterated:30b"
+    ;;
+  *)
+    echo "ERROR: --mode must be 'light' or 'overnight' (got '$MODE')" >&2
+    exit 1
+    ;;
+esac
+MODEL="${MODEL:-$DEFAULT_MODEL}"
 
 if ! LC_ALL=C bash -c '[[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]' _ "$WORKER"; then
   echo "ERROR: worker name must match ^[a-z0-9][a-z0-9_-]{0,31}$ (got '$WORKER')" >&2
@@ -161,17 +181,26 @@ CLEAN_ENV=(
   "GIT_CONFIG_COUNT=1"
   "GIT_CONFIG_KEY_0=commit.gpgsign"
   "GIT_CONFIG_VALUE_0=false"
+  "FACTORY_MODE=$MODE"
+  "FACTORY_MODEL=$MODEL"
 )
+
+RUN_CMD=(env -i "${CLEAN_ENV[@]}")
+if [[ "$MODE" == "light" ]]; then
+  RUN_CMD=(nice -n 10 "${RUN_CMD[@]}")
+elif [[ "$MODE" == "overnight" ]] && command -v caffeinate >/dev/null 2>&1; then
+  RUN_CMD=(caffeinate -i "${RUN_CMD[@]}")
+fi
 
 cd "$WORKTREE_DIR"
 if [[ -n "$EXEC_CMD" ]]; then
-  env -i "${CLEAN_ENV[@]}" sandbox-exec -f "$PROFILE" /bin/bash -c "$EXEC_CMD"
+  "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" /bin/bash -c "$EXEC_CMD"
 else
   OPENCODE_BIN="$(command -v opencode || echo "$HOME/.opencode/bin/opencode")"
   if [[ ! -x "$OPENCODE_BIN" ]]; then
     echo "ERROR: opencode binary not found or not executable at '$OPENCODE_BIN'" >&2
     exit 1
   fi
-  echo "Launching worker '$WORKER' in macOS Seatbelt ($WORKTREE_DIR, model: $MODEL)..."
-  env -i "${CLEAN_ENV[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" -m "$MODEL"
+  echo "Launching worker '$WORKER' in macOS Seatbelt ($WORKTREE_DIR, mode: $MODE, model: $MODEL)..."
+  "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" -m "$MODEL"
 fi
