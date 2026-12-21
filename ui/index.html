@@ -1231,9 +1231,10 @@
         return;
       }
 
-      const step = 300 / nodes.length;
+      const step = 312 / nodes.length;
+      const boxW = Math.min(72, Math.floor(step - 6));
       nodes.forEach((n, idx) => {
-        const cx = Math.round(10 + step * idx + step / 2);
+        const cx = Math.round(4 + step * idx + step / 2);
         const cy = 122;
         const isRun = n.status === "running";
         svg.appendChild(el("path", {
@@ -1243,12 +1244,12 @@
           "stroke-width": isRun ? 1.5 : 1
         }));
         svg.appendChild(el("rect", {
-          x: cx - 34, y: cy - 18, width: 68, height: 36, rx: 6,
+          x: cx - boxW / 2, y: cy - 18, width: boxW, height: 36, rx: 7,
           fill: "#111113", stroke: isRun ? "#22c55e" : "#27272a"
         }));
-        svg.appendChild(el("circle", { cx: cx - 22, cy: cy - 3, r: 3.5, fill: isRun ? "#22c55e" : "#71717a" }));
-        const t = el("text", { x: cx + 4, y: cy + 1, "text-anchor": "middle", fill: "#fafafa", "font-size": 10, "font-family": "JetBrains Mono, monospace" });
-        t.textContent = n.name.slice(0, 8);
+        svg.appendChild(el("circle", { cx: cx - boxW / 2 + 10, cy: cy, r: 3, fill: isRun ? "#22c55e" : "#71717a" }));
+        const t = el("text", { x: cx - boxW / 2 + 18, y: cy + 3.5, "text-anchor": "start", fill: "#fafafa", "font-size": 9.5, "font-family": "JetBrains Mono, monospace" });
+        t.textContent = n.name.length > 7 ? n.name.slice(0, 6) + ".." : n.name;
         svg.appendChild(t);
       });
     }
@@ -1262,7 +1263,12 @@
         const prev = byName.get(s.name) || { name: s.name, branch: `worker/${s.name}`, changed_files: 0 };
         byName.set(s.name, { ...prev, session: s });
       }
-      const items = [...byName.values()];
+      const items = [...byName.values()].sort((a, b) => {
+        const aRun = a.session && a.session.status === "running" ? 1 : 0;
+        const bRun = b.session && b.session.status === "running" ? 1 : 0;
+        if (bRun !== aRun) return bRun - aRun;
+        return a.name.localeCompare(b.name);
+      });
       if (!items.length) {
         const p = document.createElement("div");
         p.style.color = "var(--ink-3)";
@@ -1546,6 +1552,7 @@
             return;
           }
           if (parsed.tool_call) {
+            if (thinking) slot.thinkBox.open = false;
             phase = `Running ${parsed.tool_call.name}`;
             const chip = document.createElement("button");
             chip.type = "button";
