@@ -907,7 +907,17 @@
     let chatHistory = [];
     let chatStreaming = false;
     let chatAbort = null;
+    let autoScrollChat = true;
     let expandedRooms = { ideas: true, research: true, experiments: true, projects: true };
+
+    const chatScroller = document.getElementById("chat-messages");
+    chatScroller.addEventListener("scroll", () => {
+      autoScrollChat = (chatScroller.scrollHeight - chatScroller.scrollTop - chatScroller.clientHeight) < 48;
+    }, { passive: true });
+
+    function maybeScrollChat() {
+      if (autoScrollChat) chatScroller.scrollTop = chatScroller.scrollHeight;
+    }
 
     let term = null;
     let fitAddon = null;
@@ -1424,6 +1434,7 @@
       const text = input.value.trim();
       if (!text || chatStreaming) return;
       input.value = "";
+      autoScrollChat = true;
       chatStreaming = true;
       chatAbort = new AbortController();
       sendBtn.textContent = "Stop";
@@ -1480,8 +1491,9 @@
             phase = "Thinking";
             thinking += parsed.message.thinking;
             slot.thinkBox.classList.remove("hidden");
+            const nearThinkBottom = (slot.thinkBody.scrollHeight - slot.thinkBody.scrollTop - slot.thinkBody.clientHeight) < 32;
             slot.thinkBody.textContent = thinking;
-            slot.thinkBody.scrollTop = slot.thinkBody.scrollHeight;
+            if (nearThinkBottom) slot.thinkBody.scrollTop = slot.thinkBody.scrollHeight;
           }
           if (parsed.message && parsed.message.content) {
             if (!full && thinking) slot.thinkBox.open = false;
@@ -1506,8 +1518,7 @@
             handleLine(ln);
             if (hadError) break;
           }
-          const scroller = document.getElementById("chat-messages");
-          scroller.scrollTop = scroller.scrollHeight;
+          maybeScrollChat();
           if (hadError) break;
         }
         if (!hadError && buf.trim()) handleLine(buf);
@@ -1586,16 +1597,14 @@
         meta.append(pill, saveBtn);
 
         wrap.append(meta, thinkBox, body);
-        const scroller = document.getElementById("chat-messages");
-        scroller.appendChild(wrap);
-        scroller.scrollTop = scroller.scrollHeight;
+        chatScroller.appendChild(wrap);
+        maybeScrollChat();
         return slotObj;
       }
 
       wrap.appendChild(body);
-      const scroller = document.getElementById("chat-messages");
-      scroller.appendChild(wrap);
-      scroller.scrollTop = scroller.scrollHeight;
+      chatScroller.appendChild(wrap);
+      maybeScrollChat();
       return body;
     }
 
