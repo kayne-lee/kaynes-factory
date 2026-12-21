@@ -208,16 +208,18 @@ def safe_room_path(room: str, rel: str, must_exist: bool = True) -> str:
 class WorkerSession:
     """Manages one sandboxed PTY worker process and its live terminal buffer."""
 
-    def __init__(self, name: str, mode: str, model: str, proc: subprocess.Popen[bytes], fd: int):
+    def __init__(self, name: str, mode: str, model: str, proc: subprocess.Popen[bytes], fd: int, task: str = ""):
         self.name = name
         self.mode = mode
         self.model = model
+        self.task = task
         self.proc = proc
         self.fd = fd
         self.started_at = time.time()
         self.status = "running"
         self.exit_code: int | None = None
         self.last_line = "Starting sandboxed worker..."
+        self.recent_lines: deque[str] = deque(maxlen=40)
         self.buffer: deque[bytes] = deque(maxlen=256)
         self.subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[bytes | None]]] = set()
         self._lock = threading.Lock()
@@ -255,6 +257,8 @@ class WorkerSession:
                     self.buffer.append(data)
                     if lines:
                         self.last_line = lines[-1][:140]
+                        for ln in lines:
+                            self.recent_lines.append(ln[:240])
                 self._notify_subs(data)
         except OSError:
             pass
@@ -337,10 +341,12 @@ class WorkerSession:
                 "name": self.name,
                 "mode": self.mode,
                 "model": self.model,
+                "task": self.task,
                 "status": self.status,
                 "exit_code": self.exit_code,
                 "elapsed_sec": int(time.time() - self.started_at),
                 "last_line": self.last_line,
+                "recent_output": "\n".join(self.recent_lines),
             }
 
 
@@ -561,7 +567,7 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
         )
         os.close(slave_fd)
         slave_fd = -1
-        session = WorkerSession(worker, mode, model, proc, master_fd)
+        session = WorkerSession(worker, mode, model, proc, master_fd, task=task)
         master_fd = -1
         with SESSIONS_LOCK:
             SESSIONS[worker] = session
