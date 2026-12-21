@@ -1,0 +1,1214 @@
+const TOKEN = document.querySelector('meta[name="factory-token"]')?.content || "";
+const SESSIONS_STORAGE_KEY = "kaynes_factory_sessions_v1";
+const LEGACY_CHAT_KEY = "kaynes_factory_chat_v1";
+const MODE_DEFAULTS = {
+  light: "ollama/huihui_ai/qwen3.5-abliterated:9b",
+  overnight: "ollama/huihui_ai/qwen3-coder-abliterated:30b"
+};
+
+let state = { rooms: {}, workers: [], live_sessions: [], models: [], active_coordinator: null };
+let mode = "light";
+let activeInsp = "swarm";
+let sessions = [];
+let currentSessionId = null;
+let chatHistory = [];
+let attachedFile = null;
+let chatStreaming = false;
+let chatAbort = null;
+let autoScrollChat = true;
+let autoResumeCount = 0;
+
+let drawerWorker = null;
+let drawerView = "info";
+let drawerFile = null;
+let fileEditing = false;
+let openMenuSessionId = null;
+let filesFilter = "session";
+
+let term = null;
+let fitAddon = null;
+let termWs = null;
+
+const chatScroller = document.getElementById("chat-messages");
+chatScroller.addEventListener("scroll", () => {
+  autoScrollChat = (chatScroller.scrollHeight - chatScroller.scrollTop - chatScroller.clientHeight) < 48;
+}, { passive: true });
+function maybeScrollChat() {
+  if (autoScrollChat) chatScroller.scrollTop = chatScroller.scrollHeight;
+}
+
+const toastEl = document.getElementById("toast");
+let toastTimer = null;
+function notify(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2500);
+}
+
+async function apiPost(url, payload) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Factory-Token": TOKEN },
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || data.error || `Request failed (${res.status})`);
+  return data;
+}
+
+function renderMarkdownInto(el, raw) {
+  if (window.marked && window.DOMPurify) {
+    el.className = "md-body";
+    el.innerHTML = DOMPurify.sanitize(marked.parse(raw || "", { gfm: true, breaks: true }));
+  } else {
+    el.className = "msg-body";
+    el.textContent = raw || "";
+  }
+}
+
+function setMode(next) {
+  mode = next;
+  document.getElementById("mode-light").classList.toggle("active", mode === "light");
+  document.getElementById("mode-overnight").classList.toggle("active", mode === "overnight");
+  const sel = document.getElementById("model-select");
+  if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) sel.value = MODE_DEFAULTS[mode];
+}
+
+function switchInsp(insp) {
+  activeInsp = insp;
+  document.querySelectorAll(".tab[data-insp]").forEach(b => b.classList.toggle("active", b.dataset.insp === insp));
+  ["swarm", "files", "board"].forEach(k => {
+    document.getElementById(`insp-${k}`).classList.toggle("hidden", k !== insp);
+  });
+  if (insp === "board") loadBoard();
+}
+
+// Sessions (1 session = 1 Coordinator)
+function makeSession(title = "New orchestrator", messages = []) {
+  return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages, workers: [], artifacts: [], completed_workers: [] };
+}
+
+function currentSession() {
+  return sessions.find(s => s.id === currentSessionId) || sessions[0];
+}
+
+function requestAutoTitle(sessionId, promptText) {
+  apiPost("/api/sessions/title", {
+    session_id: sessionId,
+    prompt: promptText,
+    model: document.getElementById("model-select").value
+  }).then(data => {
+    if (!data || !data.title) return;
+    const target = sessions.find(x => x.id === sessionId);
+    if (!target) return;
+    target.title = data.title;
+    if (currentSessionId === sessionId) {
+      document.getElementById("session-crumb").textContent = target.title;
+    }
+    try { localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions })); } catch {}
+    renderSessions();
+  }).catch(() => {});
+}
+
+async function deleteSessionById(id) {
+  const target = sessions.find(s => s.id === id);
+  if (!target) return;
+  if (chatStreaming && id === currentSessionId) {
+    notify("Stop the active Orchestrator before deleting this session");
+    return;
+  }
+  if (!confirm(`Delete "${target.title}" along with its chat history, workers, and session files?`)) return;
+  try {
+    const res = await apiPost("/api/sessions/delete", { id });
+    sessions = sessions.filter(s => s.id !== id);
+    if (!sessions.length) {
+      const fresh = makeSession("New orchestrator", []);
+      sessions = [fresh];
+      currentSessionId = fresh.id;
+    } else if (currentSessionId === id) {
+      currentSessionId = sessions[0].id;
+    }
+    const cur = currentSession();
+    chatHistory = [...(cur.messages || [])];
+    document.getElementById("session-crumb").textContent = cur.title;
+    try { localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions })); } catch {}
+    renderSessions();
+    renderChatMessages();
+    fetchState();
+    const extra = (res.removed_artifacts?.length || 0) + (res.removed_workers?.length || 0);
+    notify(extra ? `Deleted session and ${extra} tied items` : "Deleted session");
+  } catch (err) {
+    notify(err.message);
+  }
+}
+
+function renameSessionById(id) {
+  const target = sessions.find(s => s.id === id);
+  if (!target) return;
+  const next = prompt("Rename session", target.title);
+  if (!next || !next.trim()) return;
+  target.title = next.trim().slice(0, 60);
+  if (currentSessionId === id) document.getElementById("session-crumb").textContent = target.title;
+  apiPost("/api/sessions", { id: target.id, title: target.title, messages: target.messages || [] }).catch(() => {});
+  try { localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions })); } catch {}
+  renderSessions();
+}
+
+function persistChat(syncToGithub = false) {
+  const s = currentSession();
+  if (s) {
+    s.messages = chatHistory.slice(-60);
+    const needsAutoTitle = (s.title === "New orchestrator" || s.title === "Orchestrator 1" || s.title === "New coordinator" || s.title === "Coordinator 1") && chatHistory.length;
+    if (needsAutoTitle) {
+      const firstUser = chatHistory.find(m => m.role === "user");
+      if (firstUser) {
+        s.title = firstUser.content.trim().slice(0, 30) || "Orchestrator";
+        requestAutoTitle(s.id, firstUser.content);
+      }
+    }
+    document.getElementById("session-crumb").textContent = s.title;
+    apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages })
+      .then(res => {
+        if (res?.session) {
+          s.workers = res.session.workers || s.workers || [];
+          s.artifacts = res.session.artifacts || s.artifacts || [];
+          renderFilesList();
+        }
+        if (syncToGithub) {
+          return apiPost("/api/sessions/sync", { reason: s.title }).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
+  try {
+    localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions }));
+  } catch {}
+  renderSessions();
+}
+
+function renderSessions() {
+  const list = document.getElementById("sessions-list");
+  list.innerHTML = "";
+  for (const s of sessions) {
+    const row = document.createElement("div");
+    row.className = "session-row" + (s.id === currentSessionId ? " active" : "");
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "session-item";
+    const title = document.createElement("span");
+    title.className = "truncate";
+    title.textContent = s.title;
+    const isRun = (chatStreaming && s.id === currentSessionId) || state.active_coordinator === s.id;
+    btn.appendChild(title);
+    if (isRun) {
+      const dot = document.createElement("span");
+      dot.className = "dot pulsing";
+      btn.appendChild(dot);
+    }
+    btn.onclick = () => { openMenuSessionId = null; switchSession(s.id); };
+
+    const menuBtn = document.createElement("button");
+    menuBtn.type = "button";
+    menuBtn.className = "session-menu-btn";
+    menuBtn.title = "Session options";
+    menuBtn.setAttribute("aria-label", `Options for ${s.title}`);
+    menuBtn.textContent = "...";
+    menuBtn.onclick = (e) => {
+      e.stopPropagation();
+      openMenuSessionId = openMenuSessionId === s.id ? null : s.id;
+      renderSessions();
+    };
+
+    row.append(btn, menuBtn);
+
+    if (openMenuSessionId === s.id) {
+      const pop = document.createElement("div");
+      pop.className = "session-popover";
+      pop.onclick = (e) => e.stopPropagation();
+
+      const renBtn = document.createElement("button");
+      renBtn.type = "button";
+      renBtn.textContent = "Rename";
+      renBtn.onclick = () => { openMenuSessionId = null; renderSessions(); renameSessionById(s.id); };
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "danger";
+      delBtn.textContent = "Delete";
+      delBtn.onclick = () => { openMenuSessionId = null; renderSessions(); deleteSessionById(s.id); };
+
+      pop.append(renBtn, delBtn);
+      row.appendChild(pop);
+    }
+
+    list.appendChild(row);
+  }
+}
+
+function switchSession(id) {
+  if (chatStreaming) { notify("Stop the active Orchestrator before switching sessions"); return; }
+  const target = sessions.find(s => s.id === id);
+  if (!target) return;
+  closeAgentDrawer();
+  currentSessionId = target.id;
+  chatHistory = [...(target.messages || [])];
+  persistChat();
+  renderChatMessages();
+  renderAgentCards();
+  renderFilesList();
+  updateRunBanner();
+  if (activeInsp === "board") loadBoard();
+}
+
+async function restoreChat() {
+  try {
+    const res = await fetch("/api/sessions");
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data.sessions) && data.sessions.length) {
+        sessions = data.sessions;
+        currentSessionId = sessions[0].id;
+      }
+    }
+  } catch {}
+
+  if (!sessions.length) {
+    try {
+      const raw = localStorage.getItem(SESSIONS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.sessions) && parsed.sessions.length) {
+          sessions = parsed.sessions;
+          currentSessionId = parsed.currentSessionId || sessions[0].id;
+        }
+      }
+      if (!sessions.length) {
+        let legacy = [];
+        const oldRaw = localStorage.getItem(LEGACY_CHAT_KEY);
+        if (oldRaw) {
+          const old = JSON.parse(oldRaw);
+          if (Array.isArray(old)) legacy = old.filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string");
+        }
+        const s = makeSession(legacy.length ? legacy[0].content.trim().slice(0, 30) : "Orchestrator 1", legacy);
+        sessions = [s];
+        currentSessionId = s.id;
+      }
+      // Migrate browser sessions to disk immediately
+      for (const s of sessions) {
+        apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages || [] }).catch(() => {});
+      }
+    } catch {
+      const s = makeSession("Orchestrator 1", []);
+      sessions = [s];
+      currentSessionId = s.id;
+    }
+  }
+  const cur = currentSession();
+  document.getElementById("session-crumb").textContent = cur.title;
+  chatHistory = [...(cur.messages || [])];
+  renderSessions();
+  renderChatMessages();
+}
+
+function renderChatMessages() {
+  const col = document.getElementById("chat-col");
+  col.querySelectorAll(".msg").forEach(m => m.remove());
+  const empty = document.getElementById("chat-empty");
+  if (!chatHistory.length) { empty.classList.remove("hidden"); return; }
+  empty.classList.add("hidden");
+  for (const m of chatHistory) {
+    if (m.role === "user") {
+      appendChatBubble("user", m.content);
+    } else {
+      const slot = appendChatBubble("assistant", m.content);
+      slot.dot.classList.remove("pulsing");
+      slot.statusText.textContent = "Saved";
+      slot.rawText = m.content;
+      if (Array.isArray(m.updates) && m.updates.length) {
+        slot.statusFeed.classList.remove("hidden");
+        for (const u of m.updates) {
+          const row = document.createElement("div");
+          row.className = "status-item";
+          row.textContent = u;
+          slot.statusFeed.appendChild(row);
+        }
+      }
+      renderMarkdownInto(slot.body, m.content);
+    }
+  }
+}
+
+function appendChatBubble(role, text) {
+  const wrap = document.createElement("div");
+  wrap.className = `msg ${role}`;
+  const body = document.createElement("div");
+  body.className = "msg-body";
+  body.textContent = text;
+  const col = document.getElementById("chat-col");
+
+  if (role === "assistant") {
+    const meta = document.createElement("div");
+    meta.className = "msg-meta";
+    const pill = document.createElement("span");
+    pill.className = "live-pill";
+    const dot = document.createElement("span");
+    dot.className = "dot pulsing";
+    const label = document.createElement("span");
+    label.textContent = document.getElementById("model-select").selectedOptions[0]?.textContent || "Orchestrator";
+    const statusText = document.createElement("span");
+    statusText.style.color = "var(--ink-3)";
+    statusText.textContent = "Starting (0.0s)";
+    pill.append(dot, label, statusText);
+    meta.appendChild(pill);
+
+    const activityBox = document.createElement("details");
+    activityBox.className = "activity-box hidden";
+    activityBox.open = false;
+    const activitySummary = document.createElement("summary");
+    activitySummary.textContent = "Activity (0 actions)";
+    const toolsBox = document.createElement("div");
+    toolsBox.className = "tool-chips";
+    activityBox.append(activitySummary, toolsBox);
+
+    const thinkBox = document.createElement("details");
+    thinkBox.className = "thinking-box hidden";
+    thinkBox.open = false;
+    const summary = document.createElement("summary");
+    summary.textContent = "Reasoning";
+    const thinkBody = document.createElement("div");
+    thinkBody.className = "thinking-body";
+    thinkBox.append(summary, thinkBody);
+
+    const statusFeed = document.createElement("div");
+    statusFeed.className = "status-feed hidden";
+
+    wrap.append(meta, activityBox, thinkBox, statusFeed, body);
+    col.appendChild(wrap);
+    maybeScrollChat();
+    return { body, dot, statusText, activityBox, activitySummary, toolsBox, thinkBox, thinkBody, statusFeed, rawText: text, lastChip: null, toolCount: 0, updates: [] };
+  }
+
+  wrap.appendChild(body);
+  col.appendChild(wrap);
+  maybeScrollChat();
+  return body;
+}
+
+async function sendChat(overrideText = null, isAutoResume = false) {
+  const hasOverride = typeof overrideText === "string";
+  const sendBtn = document.getElementById("send-chat-btn");
+  if (chatStreaming && chatAbort && !hasOverride) { chatAbort.abort(); return; }
+  if (state.active_coordinator && state.active_coordinator !== currentSessionId) {
+    notify("Another Orchestrator session is already running");
+    return;
+  }
+  const input = document.getElementById("chat-input");
+  const text = hasOverride ? overrideText : input.value.trim();
+  if (!text || chatStreaming) return;
+  if (!isAutoResume) {
+    input.value = "";
+    autoResumeCount = 0;
+  }
+  autoScrollChat = true;
+  chatStreaming = true;
+  chatAbort = new AbortController();
+  updateRunBanner();
+  sendBtn.textContent = "Stop";
+  sendBtn.classList.remove("primary");
+  sendBtn.classList.add("danger");
+  document.getElementById("chat-empty").classList.add("hidden");
+
+  chatHistory.push({ role: "user", content: text });
+  persistChat();
+  appendChatBubble("user", text);
+  const slot = appendChatBubble("assistant", "");
+  let shouldAutoResume = false;
+  const t0 = performance.now();
+  let phase = "Loading model";
+  const tick = setInterval(() => {
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    slot.statusText.textContent = `${phase} (${secs}s)`;
+  }, 150);
+
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Factory-Token": TOKEN },
+      signal: chatAbort.signal,
+      body: JSON.stringify({
+        session_id: currentSessionId,
+        mode,
+        model: document.getElementById("model-select").value,
+        messages: chatHistory.map(m => ({ role: m.role, content: m.content })),
+        context: attachedFile
+      })
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      slot.body.textContent = errData.detail || errData.error || `Request failed (${res.status})`;
+      slot.dot.classList.remove("pulsing");
+      slot.statusText.textContent = "Error";
+      chatHistory.pop();
+      persistChat();
+      return;
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let full = "";
+    let thinking = "";
+    let buf = "";
+    let hadError = false;
+    let evalStats = "";
+    let doneReason = "";
+
+    const handleLine = (ln) => {
+      if (!ln.trim()) return;
+      const parsed = JSON.parse(ln);
+      if (parsed.error) {
+        hadError = true;
+        full = parsed.error;
+        slot.body.textContent = full;
+        return;
+      }
+      if (parsed.tool_call) {
+        if (thinking) slot.thinkBox.open = false;
+        phase = `Running ${parsed.tool_call.name}`;
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "tool-chip";
+        const target = parsed.tool_call.args?.name || parsed.tool_call.args?.path || "";
+        chip.textContent = target ? `${parsed.tool_call.name}: ${target}` : parsed.tool_call.name;
+        if (parsed.tool_call.name === "spawn_worker" && target) {
+          chip.onclick = () => openAgentDrawer(target);
+        } else if ((parsed.tool_call.name === "write_room_file" || parsed.tool_call.name === "read_room_file") && parsed.tool_call.args?.room && parsed.tool_call.args?.path) {
+          const r = parsed.tool_call.args.room;
+          const p = parsed.tool_call.args.path.replace(new RegExp(`^${r}/`), "");
+          chip.onclick = () => openFileDrawer(r, p);
+        }
+        slot.toolCount += 1;
+        slot.activitySummary.textContent = `Activity (${slot.toolCount} ${slot.toolCount === 1 ? "action" : "actions"})`;
+        slot.activityBox.classList.remove("hidden");
+        slot.toolsBox.appendChild(chip);
+        slot.lastChip = chip;
+        fetchState();
+      }
+      if (parsed.tool_result) {
+        if (parsed.tool_result.result?.error && slot.lastChip) {
+          slot.lastChip.classList.add("err");
+          slot.lastChip.title = parsed.tool_result.result.error;
+        }
+        fetchState();
+      }
+      if (parsed.status_update) {
+        slot.updates.push(parsed.status_update);
+        slot.statusFeed.classList.remove("hidden");
+        const row = document.createElement("div");
+        row.className = "status-item";
+        row.textContent = parsed.status_update;
+        slot.statusFeed.appendChild(row);
+        // Checkpoint in-progress updates to disk so restarts never lose state
+        const s = currentSession();
+        if (s) {
+          const snap = [...chatHistory, { role: "assistant", content: full, updates: slot.updates }].slice(-60);
+          apiPost("/api/sessions", { id: s.id, title: s.title, messages: snap }).catch(() => {});
+        }
+        maybeScrollChat();
+      }
+      if (parsed.message && parsed.message.thinking) {
+        phase = "Thinking";
+        thinking += parsed.message.thinking;
+        slot.thinkBox.classList.remove("hidden");
+        const near = (slot.thinkBody.scrollHeight - slot.thinkBody.scrollTop - slot.thinkBody.clientHeight) < 32;
+        slot.thinkBody.textContent = thinking;
+        if (near) slot.thinkBody.scrollTop = slot.thinkBody.scrollHeight;
+      }
+      if (parsed.message && parsed.message.content) {
+        if (!full && thinking) slot.thinkBox.open = false;
+        phase = "Streaming";
+        full += parsed.message.content;
+        slot.rawText = full;
+        renderMarkdownInto(slot.body, full);
+      }
+      if (parsed.done) {
+        doneReason = parsed.done_reason || "";
+        if (parsed.eval_count && parsed.eval_duration) {
+          const tps = (parsed.eval_count / (parsed.eval_duration / 1e9)).toFixed(1);
+          evalStats = ` (${tps} tok/s)`;
+        }
+      }
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const ln of lines) {
+        handleLine(ln);
+        if (hadError) break;
+      }
+      maybeScrollChat();
+      if (hadError) break;
+    }
+    if (!hadError && buf.trim()) handleLine(buf);
+    const totalSecs = ((performance.now() - t0) / 1000).toFixed(1);
+    slot.dot.classList.remove("pulsing");
+    if (hadError) {
+      slot.statusText.textContent = "Error";
+      chatHistory.pop();
+      persistChat(false);
+    } else if (doneReason === "length") {
+      slot.statusText.textContent = `Truncated (${totalSecs}s)${evalStats}`;
+      chatHistory.push({ role: "assistant", content: full, updates: slot.updates });
+      persistChat(true);
+    } else {
+      slot.statusText.textContent = `Done in ${totalSecs}s${evalStats}`;
+      chatHistory.push({ role: "assistant", content: full, updates: slot.updates });
+      persistChat(true);
+    }
+  } catch (err) {
+    slot.dot.classList.remove("pulsing");
+    if (err.name === "AbortError") {
+      slot.statusText.textContent = "Stopped";
+      if (slot.rawText || slot.updates.length) chatHistory.push({ role: "assistant", content: slot.rawText, updates: slot.updates });
+      else chatHistory.pop();
+      persistChat();
+    } else {
+      slot.statusText.textContent = "Reconnecting";
+      const note = `Connection interrupted (${err.message}). Keeping progress and attempting to resume...`;
+      slot.updates.push(note);
+      slot.statusFeed.classList.remove("hidden");
+      const row = document.createElement("div");
+      row.className = "status-item";
+      row.textContent = note;
+      slot.statusFeed.appendChild(row);
+      chatHistory.push({ role: "assistant", content: slot.rawText || "", updates: slot.updates });
+      persistChat(false);
+      if (autoResumeCount < 3) {
+        autoResumeCount += 1;
+        shouldAutoResume = true;
+      }
+    }
+  } finally {
+    clearInterval(tick);
+    chatStreaming = false;
+    chatAbort = null;
+    sendBtn.textContent = "Send";
+    sendBtn.classList.remove("danger");
+    sendBtn.classList.add("primary");
+    renderSessions();
+    updateRunBanner();
+  }
+  if (shouldAutoResume) {
+    for (let i = 0; i < 6; i++) {
+      await new Promise(r => setTimeout(r, 2500));
+      try {
+        const stRes = await fetch("/api/state");
+        if (stRes.ok) {
+          const st = await stRes.json();
+          if (!st.active_coordinator) {
+            sendChat("Connection was briefly interrupted. Check list_workers and BOARD.md first so you do not duplicate work, then pick up right where you left off and continue until finished.", true);
+            return;
+          }
+        }
+      } catch {}
+    }
+    notify("Server did not come back in time. Send 'continue' to resume.");
+  }
+}
+
+// State polling & Right Inspector
+async function fetchState() {
+  try {
+    const res = await fetch("/api/state");
+    if (!res.ok) return;
+    state = await res.json();
+  } catch { return; }
+
+  const sel = document.getElementById("model-select");
+  if (!sel.options.length) {
+    for (const m of state.models) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.name.replace(" (Local)", "");
+      sel.appendChild(opt);
+    }
+    if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) sel.value = MODE_DEFAULTS[mode];
+  }
+
+  try {
+    const sRes = await fetch("/api/sessions");
+    if (sRes.ok) {
+      const sData = await sRes.json();
+      if (Array.isArray(sData.sessions)) {
+        const byId = new Map(sData.sessions.map(x => [x.id, x]));
+        for (const s of sessions) {
+          const disk = byId.get(s.id);
+          if (disk) {
+            s.workers = disk.workers || [];
+            s.artifacts = disk.artifacts || [];
+            s.completed_workers = disk.completed_workers || [];
+          }
+        }
+      }
+    }
+  } catch {}
+
+  renderSessions();
+  renderAgentCards();
+  renderFilesList();
+  updateRunBanner();
+  if (drawerWorker) renderAgentDrawer(drawerWorker);
+  if (activeInsp === "board") loadBoard();
+}
+
+function getSessionRunningWorkers() {
+  const cur = currentSession();
+  if (!cur) return [];
+  const owned = new Set(cur.workers || []);
+  return state.live_sessions.filter(s => s.status === "running" && (s.session_id === cur.id || owned.has(s.name)));
+}
+
+function updateRunBanner() {
+  const banner = document.getElementById("run-banner");
+  const text = document.getElementById("run-banner-text");
+  const running = getSessionRunningWorkers();
+  const orchActive = chatStreaming || state.active_coordinator === currentSessionId;
+  if (!orchActive && !running.length) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const parts = [];
+  if (orchActive) parts.push("Orchestrator active");
+  if (running.length) parts.push(`${running.length} subagent${running.length === 1 ? "" : "s"} running`);
+  text.textContent = parts.join(" | ");
+  banner.classList.remove("hidden");
+}
+
+function renderAgentCards() {
+  const box = document.getElementById("agent-cards");
+  box.innerHTML = "";
+  const cur = currentSession();
+  const owned = new Set((cur && cur.workers) || []);
+  const completedDisk = (cur && cur.completed_workers) || [];
+
+  const runningMap = new Map();
+  for (const s of state.live_sessions) {
+    if (s.status === "running" && (s.session_id === cur?.id || owned.has(s.name))) {
+      runningMap.set(s.name, { name: s.name, session: s });
+    }
+  }
+
+  const completedMap = new Map();
+  for (const c of completedDisk) {
+    if (!runningMap.has(c.name)) completedMap.set(c.name, c);
+  }
+  for (const w of state.workers) {
+    if (owned.has(w.name) && !runningMap.has(w.name) && !completedMap.has(w.name)) {
+      const live = state.live_sessions.find(s => s.name === w.name) || w.session;
+      completedMap.set(w.name, {
+        name: w.name,
+        mode: live?.mode || "light",
+        status: live?.exit_code ? "failed" : "finished",
+        elapsed_sec: live?.elapsed_sec || 0,
+        task: live?.task || w.subject || "",
+        summary: live?.last_event || live?.last_line || `${w.changed_files || 0} changed`,
+        files: [],
+        dirty: w.dirty
+      });
+    }
+  }
+
+  const runningList = [...runningMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const completedList = [...completedMap.values()].sort((a, b) => (b.finished_at || 0) - (a.finished_at || 0));
+
+  if (!runningList.length && !completedList.length) {
+    const p = document.createElement("div");
+    p.style.color = "var(--ink-3)";
+    p.style.fontSize = "12.5px";
+    p.textContent = "Subagents spawned by this Orchestrator session appear here.";
+    box.appendChild(p);
+    return;
+  }
+
+  if (runningList.length) {
+    const h = document.createElement("div");
+    h.className = "swarm-sec-title";
+    h.textContent = `Running (${runningList.length})`;
+    box.appendChild(h);
+    for (const item of runningList) {
+      const sess = item.session;
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "agent-card";
+      card.onclick = () => openAgentDrawer(item.name);
+
+      const top = document.createElement("div");
+      top.className = "agent-row";
+      const nameBox = document.createElement("div");
+      nameBox.className = "agent-name";
+      const dot = document.createElement("span");
+      dot.className = "dot pulsing";
+      const nSpan = document.createElement("span");
+      nSpan.textContent = item.name;
+      nameBox.append(dot, nSpan);
+      const meta = document.createElement("span");
+      meta.className = "agent-sub";
+      meta.textContent = `${sess.mode} ${sess.elapsed_sec}s`;
+      top.append(nameBox, meta);
+      card.appendChild(top);
+
+      if (sess.task) {
+        const tDiv = document.createElement("div");
+        tDiv.className = "agent-task";
+        tDiv.textContent = sess.task;
+        card.appendChild(tDiv);
+      }
+
+      const log = document.createElement("div");
+      log.className = "agent-log";
+      log.textContent = sess.last_event || sess.last_line || "Working...";
+      card.appendChild(log);
+      box.appendChild(card);
+    }
+  }
+
+  if (completedList.length) {
+    const h = document.createElement("div");
+    h.className = "swarm-sec-title";
+    h.textContent = `Completed (${completedList.length})`;
+    box.appendChild(h);
+    for (const c of completedList) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "agent-card";
+      card.onclick = () => openAgentDrawer(c.name);
+
+      const top = document.createElement("div");
+      top.className = "agent-row";
+      const nameBox = document.createElement("div");
+      nameBox.className = "agent-name";
+      const dot = document.createElement("span");
+      dot.className = "dot" + (c.status === "failed" ? " dirty" : "");
+      const nSpan = document.createElement("span");
+      nSpan.textContent = c.name;
+      nameBox.append(dot, nSpan);
+      const meta = document.createElement("span");
+      meta.className = "agent-sub";
+      meta.textContent = c.elapsed_sec ? `${c.status} ${c.elapsed_sec}s` : c.status;
+      top.append(nameBox, meta);
+      card.appendChild(top);
+
+      const detail = document.createElement("div");
+      detail.className = "agent-task";
+      if (Array.isArray(c.files) && c.files.length) {
+        detail.textContent = `Wrote ${c.files.join(", ")}`;
+      } else {
+        detail.textContent = (c.summary || c.task || "Completed").split("\n")[0];
+      }
+      card.appendChild(detail);
+      box.appendChild(card);
+    }
+  }
+}
+
+function renderFilesList() {
+  const box = document.getElementById("files-list");
+  box.innerHTML = "";
+  const all = [];
+  for (const room of ["ideas", "research", "experiments", "projects"]) {
+    for (const path of (state.rooms[room] || [])) all.push({ room, path, key: `${room}/${path}` });
+  }
+  const cur = currentSession();
+  const owned = new Set((cur && cur.artifacts) || []);
+
+  const filterBar = document.createElement("div");
+  filterBar.style.display = "flex";
+  filterBar.style.gap = "6px";
+  const btnSess = document.createElement("button");
+  btnSess.type = "button";
+  btnSess.className = "btn sm" + (filesFilter === "session" ? "" : " ghost");
+  btnSess.textContent = `This session (${owned.size})`;
+  btnSess.onclick = () => { filesFilter = "session"; renderFilesList(); };
+  const btnAll = document.createElement("button");
+  btnAll.type = "button";
+  btnAll.className = "btn sm" + (filesFilter === "all" ? "" : " ghost");
+  btnAll.textContent = `All vault (${all.length})`;
+  btnAll.onclick = () => { filesFilter = "all"; renderFilesList(); };
+  filterBar.append(btnSess, btnAll);
+  box.appendChild(filterBar);
+
+  const shown = filesFilter === "session" ? all.filter(f => owned.has(f.key)) : all;
+  if (!shown.length) {
+    const p = document.createElement("div");
+    p.style.color = "var(--ink-3)";
+    p.style.fontSize = "12.5px";
+    p.textContent = filesFilter === "session"
+      ? "Files created or merged by this session appear here."
+      : "Files created by the Orchestrator or its subagents appear here.";
+    box.appendChild(p);
+    return;
+  }
+  for (const f of shown) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "file-card";
+    card.onclick = () => openFileDrawer(f.room, f.path);
+    const top = document.createElement("div");
+    top.className = "agent-row";
+    const name = document.createElement("span");
+    name.className = "truncate";
+    name.style.fontFamily = "var(--font-mono)";
+    name.style.fontSize = "12px";
+    name.textContent = f.path;
+    const tag = document.createElement("span");
+    tag.className = "room-tag";
+    tag.textContent = f.room;
+    top.append(name, tag);
+    card.appendChild(top);
+    box.appendChild(card);
+  }
+}
+
+async function loadBoard() {
+  const box = document.getElementById("board-view");
+  try {
+    const q = currentSessionId ? `?session_id=${encodeURIComponent(currentSessionId)}` : "";
+    const res = await fetch(`/api/board${q}`);
+    const data = await res.json();
+    renderMarkdownInto(box, data.content || "No messages for this session yet. The Orchestrator and its subagents post updates here.");
+  } catch {
+    box.textContent = "Unable to load message board.";
+  }
+}
+
+// Subagent Drawer
+function setDrawerTab(tab) {
+  drawerView = tab;
+  ["info", "term", "diff"].forEach(t => {
+    document.getElementById(`drawer-${t}-pane`).classList.toggle("hidden", t !== tab);
+    const btn = document.getElementById(`drawer-tab-${t}`);
+    btn.classList.toggle("ghost", t !== tab);
+  });
+  if (tab === "term" && drawerWorker) attachDrawerTerminal(drawerWorker);
+  if (tab === "diff" && drawerWorker) loadDrawerDiff(drawerWorker);
+}
+
+function openAgentDrawer(name) {
+  closeFileDrawer();
+  drawerWorker = name;
+  setDrawerTab("info");
+  renderAgentDrawer(name);
+  document.getElementById("agent-drawer").classList.add("open");
+}
+
+function closeAgentDrawer() {
+  drawerWorker = null;
+  if (termWs) { try { termWs.close(); } catch {} termWs = null; }
+  document.getElementById("agent-drawer").classList.remove("open");
+}
+
+function renderAgentDrawer(name) {
+  const cur = currentSession();
+  const w = state.workers.find(x => x.name === name);
+  const sess = state.live_sessions.find(x => x.name === name) || (w && w.session);
+  const comp = (cur && cur.completed_workers || []).find(x => x.name === name);
+  const isRun = sess && sess.status === "running";
+
+  document.getElementById("drawer-name").textContent = name;
+  document.getElementById("drawer-dot").className = "dot" + (isRun ? " pulsing" : (w && w.dirty ? " dirty" : ""));
+  const modelShort = sess?.model ? sess.model.replace("ollama/huihui_ai/", "") : (comp ? comp.status : "branch only");
+  if (sess) {
+    document.getElementById("drawer-meta").textContent = `${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed)`;
+  } else if (comp) {
+    const filesLine = comp.files?.length ? `\nfiles: ${comp.files.join(", ")}` : "";
+    document.getElementById("drawer-meta").textContent = `${comp.status} | mode: ${comp.mode || "light"} | ${comp.elapsed_sec || 0}s${filesLine}`;
+  } else {
+    document.getElementById("drawer-meta").textContent = `idle | branch: worker/${name} (${w?.changed_files || 0} changed)`;
+  }
+  document.getElementById("drawer-task").textContent = (sess && sess.task) || (comp && comp.task) || (w && w.subject) || "No task description recorded.";
+
+  const evBox = document.getElementById("drawer-events");
+  evBox.innerHTML = "";
+  const events = (sess && sess.events && sess.events.length) ? sess.events : ((comp && comp.events) || []);
+  if (!events.length) {
+    const empty = document.createElement("div");
+    empty.className = "drawer-event";
+    empty.textContent = (sess && sess.last_event) || (comp && comp.summary) || "Waiting for first activity update...";
+    evBox.appendChild(empty);
+  } else {
+    for (const ev of events) {
+      const item = document.createElement("div");
+      item.className = "drawer-event";
+      item.textContent = ev;
+      evBox.appendChild(item);
+    }
+  }
+
+  const outText = (sess && sess.final_output) || (comp && comp.summary) || "";
+  const outSec = document.getElementById("drawer-output-sec");
+  if (outText) {
+    outSec.classList.remove("hidden");
+    renderMarkdownInto(document.getElementById("drawer-output"), outText);
+  } else {
+    outSec.classList.add("hidden");
+  }
+
+  const rText = (sess && sess.reasoning) || (comp && comp.reasoning) || "";
+  const rBox = document.getElementById("drawer-reason-box");
+  if (rText) {
+    rBox.classList.remove("hidden");
+    document.getElementById("drawer-reason-body").textContent = rText;
+  } else {
+    rBox.classList.add("hidden");
+  }
+
+  const foot = document.getElementById("drawer-actions");
+  foot.innerHTML = "";
+  if (isRun) {
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "btn danger sm";
+    stopBtn.textContent = "Stop";
+    stopBtn.onclick = async () => {
+      try { const d = await apiPost("/api/workers/stop", { worker: name }); notify(d.message); fetchState(); }
+      catch (e) { notify(e.message); }
+    };
+    foot.appendChild(stopBtn);
+  }
+  if (w) {
+    const mergeBtn = document.createElement("button");
+    mergeBtn.type = "button";
+    mergeBtn.className = "btn primary sm";
+    mergeBtn.textContent = "Merge into main";
+    mergeBtn.onclick = async () => {
+      try { const d = await apiPost("/api/merge", { worker: name, session_id: currentSessionId }); notify(d.message); fetchState(); }
+      catch (e) { notify(e.message); }
+    };
+    const cleanBtn = document.createElement("button");
+    cleanBtn.type = "button";
+    cleanBtn.className = "btn sm";
+    cleanBtn.textContent = "Clean up";
+    cleanBtn.onclick = async () => {
+      try { const d = await apiPost("/api/cleanup", { worker: name, force: false }); notify(d.message); closeAgentDrawer(); fetchState(); }
+      catch (e) { notify(e.message); }
+    };
+    foot.append(mergeBtn, cleanBtn);
+  }
+}
+
+function attachDrawerTerminal(worker) {
+  if (termWs) { try { termWs.close(); } catch {} termWs = null; }
+  const mount = document.getElementById("drawer-term-mount");
+  if (!window.Terminal) { mount.textContent = "Terminal unavailable offline."; return; }
+  if (!term) {
+    term = new Terminal({
+      cursorBlink: true,
+      fontFamily: '"JetBrains Mono", ui-monospace, monospace',
+      fontSize: 12,
+      theme: { background: "#09090b", foreground: "#fafafa", cursor: "#fafafa" }
+    });
+    fitAddon = new FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(mount);
+    term.onData(data => {
+      if (termWs && termWs.readyState === WebSocket.OPEN) termWs.send(JSON.stringify({ type: "input", data }));
+    });
+  }
+  term.reset();
+  setTimeout(() => fitAddon.fit(), 30);
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/ws/terminal/${encodeURIComponent(worker)}?token=${encodeURIComponent(TOKEN)}`);
+  termWs = ws;
+  ws.onopen = () => {
+    if (termWs !== ws) return;
+    fitAddon.fit();
+    ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+  };
+  ws.onmessage = (ev) => {
+    if (termWs !== ws) return;
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "output") term.write(msg.data);
+      if (msg.type === "exit") term.write(`\r\n[exited ${msg.code}]\r\n`);
+    } catch {}
+  };
+}
+
+async function loadDrawerDiff(worker) {
+  const box = document.getElementById("drawer-diff-view");
+  box.textContent = "Loading diff...";
+  try {
+    const res = await fetch(`/api/diff?worker=${encodeURIComponent(worker)}`);
+    const data = await res.json();
+    if (!res.ok) { box.textContent = data.detail || "No diff available."; return; }
+    box.innerHTML = "";
+    const raw = (data.log ? data.log + "\n" : "") + (data.diff || "No committed diff yet.");
+    for (const line of raw.split("\n")) {
+      const div = document.createElement("div");
+      if (line.startsWith("+") && !line.startsWith("+++")) div.className = "diff-add";
+      else if (line.startsWith("-") && !line.startsWith("---")) div.className = "diff-del";
+      else if (line.startsWith("@@")) div.className = "diff-hunk";
+      div.textContent = line;
+      box.appendChild(div);
+    }
+  } catch {
+    box.textContent = "Unable to load diff.";
+  }
+}
+
+// File Drawer
+async function openFileDrawer(room, path) {
+  closeAgentDrawer();
+  drawerFile = { room, path };
+  fileEditing = false;
+  document.getElementById("file-drawer-title").textContent = `${room}/${path}`;
+  document.getElementById("file-edit-toggle").textContent = "Edit";
+  document.getElementById("file-save-btn").classList.add("hidden");
+  document.getElementById("file-editor").classList.add("hidden");
+  document.getElementById("file-preview").classList.remove("hidden");
+  document.getElementById("file-drawer").classList.add("open");
+  try {
+    const res = await fetch(`/api/file?room=${encodeURIComponent(room)}&path=${encodeURIComponent(path)}`);
+    const data = await res.json();
+    document.getElementById("file-editor").value = data.content || "";
+    renderMarkdownInto(document.getElementById("file-preview"), data.content || data.detail || "");
+  } catch {
+    document.getElementById("file-preview").textContent = "Unable to read file.";
+  }
+}
+
+function closeFileDrawer() {
+  drawerFile = null;
+  document.getElementById("file-drawer").classList.remove("open");
+}
+
+// Wire events
+document.getElementById("mode-light").onclick = () => setMode("light");
+document.getElementById("mode-overnight").onclick = () => setMode("overnight");
+document.querySelectorAll(".tab[data-insp]").forEach(b => b.onclick = () => switchInsp(b.dataset.insp));
+document.getElementById("refresh-btn").onclick = fetchState;
+document.getElementById("send-chat-btn").onclick = () => sendChat();
+document.getElementById("chat-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
+});
+
+document.getElementById("new-session-btn").onclick = () => {
+  if (chatStreaming) { notify("Stop the active Orchestrator before starting a new session"); return; }
+  const s = makeSession("New orchestrator", []);
+  sessions.unshift(s);
+  currentSessionId = s.id;
+  chatHistory = [];
+  persistChat();
+  renderChatMessages();
+  renderAgentCards();
+  renderFilesList();
+  updateRunBanner();
+  if (activeInsp === "board") loadBoard();
+  document.getElementById("chat-input").focus();
+};
+
+document.getElementById("stop-all-btn").onclick = async () => {
+  if (chatStreaming && chatAbort) chatAbort.abort();
+  try {
+    const d = await apiPost("/api/sessions/stop_all", { session_id: currentSessionId });
+    notify(d.message || "Stopped all");
+    fetchState();
+  } catch (err) {
+    notify(err.message);
+  }
+};
+
+document.getElementById("sync-btn").onclick = async () => {
+  notify("Syncing to private GitHub...");
+  try {
+    const s = currentSession();
+    if (s) await apiPost("/api/sessions", { id: s.id, title: s.title, messages: chatHistory.slice(-60) });
+    const d = await apiPost("/api/sessions/sync", { reason: s?.title || "manual sync" });
+    notify(d.message || "Synced");
+  } catch (err) {
+    notify(err.message);
+  }
+};
+
+document.getElementById("clear-chat-btn").onclick = () => {
+  if (chatStreaming && chatAbort) chatAbort.abort();
+  chatHistory = [];
+  persistChat();
+  renderChatMessages();
+};
+
+document.getElementById("compact-chat-btn").onclick = async () => {
+  if (chatStreaming) { notify("Stop the active reply before compacting"); return; }
+  if (chatHistory.length < 3) { notify("Need at least 3 messages to compact"); return; }
+  notify("Compacting session...");
+  try {
+    const data = await apiPost("/api/chat/compact", {
+      model: document.getElementById("model-select").value,
+      messages: chatHistory
+    });
+    chatHistory = data.messages || [];
+    persistChat();
+    renderChatMessages();
+    notify(data.message || "Session compacted");
+  } catch (err) {
+    notify(err.message);
+  }
+};
+
+document.getElementById("board-post-btn").onclick = async () => {
+  const inp = document.getElementById("board-input");
+  const msg = inp.value.trim();
+  if (!msg) return;
+  inp.value = "";
+  try { await apiPost("/api/board", { sender: "kayne", message: msg, session_id: currentSessionId }); loadBoard(); }
+  catch (err) { notify(err.message); }
+};
+document.getElementById("board-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); document.getElementById("board-post-btn").click(); }
+});
+document.getElementById("board-compact-btn").onclick = async () => {
+  notify("Compacting board...");
+  try { const d = await apiPost("/api/board/compact", { model: document.getElementById("model-select").value, session_id: currentSessionId }); loadBoard(); notify(d.message); }
+  catch (err) { notify(err.message); }
+};
+
+document.getElementById("drawer-tab-info").onclick = () => setDrawerTab("info");
+document.getElementById("drawer-tab-term").onclick = () => setDrawerTab("term");
+document.getElementById("drawer-tab-diff").onclick = () => setDrawerTab("diff");
+document.getElementById("drawer-close").onclick = closeAgentDrawer;
+
+document.getElementById("file-drawer-close").onclick = closeFileDrawer;
+document.getElementById("file-attach-btn").onclick = () => {
+  if (!drawerFile) return;
+  attachedFile = { ...drawerFile };
+  document.getElementById("context-pill").textContent = `Attached: ${drawerFile.room}/${drawerFile.path}`;
+  notify(`Attached ${drawerFile.room}/${drawerFile.path} to Chat`);
+};
+document.getElementById("file-edit-toggle").onclick = () => {
+  fileEditing = !fileEditing;
+  document.getElementById("file-edit-toggle").textContent = fileEditing ? "Preview" : "Edit";
+  document.getElementById("file-save-btn").classList.toggle("hidden", !fileEditing);
+  document.getElementById("file-editor").classList.toggle("hidden", !fileEditing);
+  document.getElementById("file-preview").classList.toggle("hidden", fileEditing);
+  if (!fileEditing) renderMarkdownInto(document.getElementById("file-preview"), document.getElementById("file-editor").value);
+};
+document.getElementById("file-save-btn").onclick = async () => {
+  if (!drawerFile) return;
+  try {
+    const d = await apiPost("/api/file", { room: drawerFile.room, path: drawerFile.path, content: document.getElementById("file-editor").value, session_id: currentSessionId });
+    notify(d.message || "Saved");
+    fetchState();
+  } catch (err) { notify(err.message); }
+};
+
+document.addEventListener("click", () => {
+  if (openMenuSessionId) { openMenuSessionId = null; renderSessions(); }
+});
+
+restoreChat();
+fetchState();
+setInterval(fetchState, 4000);
