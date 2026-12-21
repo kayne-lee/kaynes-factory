@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <worker-name> [--mode light|overnight] [--model <model>] [--native] [--exec \"<cmd>\"]" >&2
+  echo "Usage: $0 <worker-name> [--mode light|overnight] [--model <model>] [--native] [--task \"<prompt>\"] [--exec \"<cmd>\"]" >&2
   exit 1
 }
 
@@ -14,6 +14,7 @@ MODE="light"
 MODEL=""
 NATIVE=0
 EXEC_CMD=""
+TASK_PROMPT=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -30,6 +31,11 @@ while [[ $# -gt 0 ]]; do
     --native)
       NATIVE=1
       shift
+      ;;
+    --task)
+      [[ $# -lt 2 || -z "$2" ]] && { echo "ERROR: --task requires a non-empty prompt" >&2; exit 1; }
+      TASK_PROMPT="$2"
+      shift 2
       ;;
     --exec)
       [[ $# -lt 2 ]] && usage
@@ -64,8 +70,8 @@ if ! LC_ALL=C bash -c '[[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]' _ "$WORKER"; th
 fi
 
 if [[ "$NATIVE" -eq 0 ]]; then
-  if [[ -n "$EXEC_CMD" ]]; then
-    echo "ERROR: --exec is only supported with --native." >&2
+  if [[ -n "$EXEC_CMD" || -n "$TASK_PROMPT" ]]; then
+    echo "ERROR: --exec and --task are only supported with --native." >&2
     exit 1
   fi
   if [[ -n "$MODEL" ]]; then
@@ -215,5 +221,9 @@ else
     exit 1
   fi
   echo "Launching worker '$WORKER' in macOS Seatbelt ($WORKTREE_DIR, mode: $MODE, model: $MODEL)..."
-  "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" --standalone
+  if [[ -n "$TASK_PROMPT" ]]; then
+    "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" run --standalone --auto --model "$MODEL" "$TASK_PROMPT"
+  else
+    "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" --standalone
+  fi
 fi
