@@ -583,7 +583,10 @@
 
     <div class="grid">
       <aside class="sidebar">
-        <button type="button" id="new-session-btn" class="new-session-btn">+ New session</button>
+        <div style="display:flex; gap:6px;">
+          <button type="button" id="new-session-btn" class="new-session-btn" style="flex:1;">+ New session</button>
+          <button type="button" id="sync-btn" class="btn sm" title="Commit and push sessions to private GitHub">Sync</button>
+        </div>
         <div class="sessions-list" id="sessions-list"></div>
       </aside>
 
@@ -796,17 +799,24 @@
       return sessions.find(s => s.id === currentSessionId) || sessions[0];
     }
 
-    function persistChat() {
-      try {
-        const s = currentSession();
-        if (s) {
-          s.messages = chatHistory.slice(-60);
-          if ((s.title === "New coordinator" || s.title === "Coordinator 1") && chatHistory.length) {
-            const firstUser = chatHistory.find(m => m.role === "user");
-            if (firstUser) s.title = firstUser.content.trim().slice(0, 30) || "Coordinator";
-          }
-          document.getElementById("session-crumb").textContent = s.title;
+    function persistChat(syncToGithub = false) {
+      const s = currentSession();
+      if (s) {
+        s.messages = chatHistory.slice(-60);
+        if ((s.title === "New coordinator" || s.title === "Coordinator 1") && chatHistory.length) {
+          const firstUser = chatHistory.find(m => m.role === "user");
+          if (firstUser) s.title = firstUser.content.trim().slice(0, 30) || "Coordinator";
         }
+        document.getElementById("session-crumb").textContent = s.title;
+        apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages })
+          .then(() => {
+            if (syncToGithub) {
+              return apiPost("/api/sessions/sync", { reason: s.title }).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
+      try {
         localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions }));
       } catch {}
       renderSessions();
@@ -844,31 +854,48 @@
       renderChatMessages();
     }
 
-    function restoreChat() {
+    async function restoreChat() {
       try {
-        const raw = localStorage.getItem(SESSIONS_STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed.sessions) && parsed.sessions.length) {
-            sessions = parsed.sessions;
-            currentSessionId = parsed.currentSessionId || sessions[0].id;
+        const res = await fetch("/api/sessions");
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data.sessions) && data.sessions.length) {
+            sessions = data.sessions;
+            currentSessionId = sessions[0].id;
           }
         }
-        if (!sessions.length) {
-          let legacy = [];
-          const oldRaw = localStorage.getItem(LEGACY_CHAT_KEY);
-          if (oldRaw) {
-            const old = JSON.parse(oldRaw);
-            if (Array.isArray(old)) legacy = old.filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string");
+      } catch {}
+
+      if (!sessions.length) {
+        try {
+          const raw = localStorage.getItem(SESSIONS_STORAGE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed.sessions) && parsed.sessions.length) {
+              sessions = parsed.sessions;
+              currentSessionId = parsed.currentSessionId || sessions[0].id;
+            }
           }
-          const s = makeSession(legacy.length ? legacy[0].content.trim().slice(0, 30) : "Coordinator 1", legacy);
+          if (!sessions.length) {
+            let legacy = [];
+            const oldRaw = localStorage.getItem(LEGACY_CHAT_KEY);
+            if (oldRaw) {
+              const old = JSON.parse(oldRaw);
+              if (Array.isArray(old)) legacy = old.filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string");
+            }
+            const s = makeSession(legacy.length ? legacy[0].content.trim().slice(0, 30) : "Coordinator 1", legacy);
+            sessions = [s];
+            currentSessionId = s.id;
+          }
+          // Migrate browser sessions to disk immediately
+          for (const s of sessions) {
+            apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages || [] }).catch(() => {});
+          }
+        } catch {
+          const s = makeSession("Coordinator 1", []);
           sessions = [s];
           currentSessionId = s.id;
         }
-      } catch {
-        const s = makeSession("Coordinator 1", []);
-        sessions = [s];
-        currentSessionId = s.id;
       }
       const cur = currentSession();
       document.getElementById("session-crumb").textContent = cur.title;
@@ -1083,14 +1110,16 @@
         if (hadError) {
           slot.statusText.textContent = "Error";
           chatHistory.pop();
+          persistChat(false);
         } else if (doneReason === "length") {
           slot.statusText.textContent = `Truncated (${totalSecs}s)${evalStats}`;
           chatHistory.push({ role: "assistant", content: full });
+          persistChat(true);
         } else {
           slot.statusText.textContent = `Done in ${totalSecs}s${evalStats}`;
           chatHistory.push({ role: "assistant", content: full });
+          persistChat(true);
         }
-        persistChat();
       } catch (err) {
         slot.dot.classList.remove("pulsing");
         if (err.name === "AbortError") {
@@ -1476,6 +1505,18 @@
       persistChat();
       renderChatMessages();
       document.getElementById("chat-input").focus();
+    };
+
+    document.getElementById("sync-btn").onclick = async () => {
+      notify("Syncing to private GitHub...");
+      try {
+        const s = currentSession();
+        if (s) await apiPost("/api/sessions", { id: s.id, title: s.title, messages: chatHistory.slice(-60) });
+        const d = await apiPost("/api/sessions/sync", { reason: s?.title || "manual sync" });
+        notify(d.message || "Synced");
+      } catch (err) {
+        notify(err.message);
+      }
     };
 
     document.getElementById("clear-chat-btn").onclick = () => {
