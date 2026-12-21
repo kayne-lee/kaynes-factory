@@ -1,15 +1,19 @@
 """Orchestrator tool schema, execution, start-of-session intake questions, streaming auto-continue loop, and compaction."""
 
 import asyncio
+from collections import deque
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import aclosing
 import json
 import os
 import re
+import sys
 import threading
 import time
 from typing import Any
 
 import httpx
-from fastapi import HTTPException, Request
+from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
 from config import (
@@ -18,6 +22,8 @@ from config import (
     MAX_CHAT_BYTES,
     MAX_CHAT_MESSAGES,
     MAX_FILE_BYTES,
+    MAX_REPLY_CHARS,
+    MAX_RUN_SECONDS,
     OLLAMA_URL,
     SESSION_ID_RE,
     list_session_files,
@@ -27,7 +33,16 @@ from config import (
     use_model,
     worker_tools,
 )
-from sessions import append_board_entry, read_board_text, record_session_worker, summarize
+from sessions import (
+    append_board_entry,
+    clean_chat,
+    read_board_text,
+    read_session,
+    record_session_worker,
+    save_run,
+    summarize,
+    sync_private_vault,
+)
 import workers as wk
 
 ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
@@ -299,8 +314,10 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
             initial_running = wk.running_workers(session_id)
             if not initial_running:
                 return {"status": "no_running_workers", "workers": wk.worker_briefs(session_id)}
+            stopping = wk.ACTIVE_RUN.stopping if wk.ACTIVE_RUN else threading.Event()
             while time.time() < deadline and wk.running_workers(session_id) >= initial_running:
-                time.sleep(2)
+                if stopping.wait(2):
+                    break
             return {"status": "updated", "workers": wk.worker_briefs(session_id)}
         if name == "merge_worker":
             w_name = str(args.get("name", "")).strip().lower()
@@ -361,7 +378,315 @@ def fit_history(messages: list[dict[str, str]]) -> list[dict[str, str]]:
     return [{**messages[0], "content": first}, *messages[start:]]
 
 
-def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingResponse:
+async def _in_thread(func: Callable[..., Any], *args: Any) -> Any:
+    """Like asyncio.to_thread, but a cancelled run waits for the thread, so no save or spawn lands after it ended."""
+    call = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(call)
+    except asyncio.CancelledError:
+        await asyncio.wait([call])
+        raise
+
+
+class OrchestratorRun:
+    """One Orchestrator run. It belongs to the server, and any number of pages can watch it or leave."""
+
+    def __init__(self, session_id: str, history: list[dict[str, Any]]):
+        self.session_id = session_id
+        self.history = history
+        self.started = time.monotonic()
+        self.stopping = threading.Event()
+        self.finished = threading.Event()
+        self._loop = asyncio.get_running_loop()
+        self._ending = False
+        self._final: dict[str, Any] | None = None
+        self._reply: list[str] = []
+        self._thinking: list[str] = []
+        self._updates: deque[str] = deque(maxlen=50)
+        self._tools: deque[dict[str, Any]] = deque(maxlen=300)
+        self._watchers: set[asyncio.Queue[dict[str, Any] | None]] = set()
+
+    def start(self, events: AsyncGenerator[dict[str, Any], None]) -> None:
+        self.task = asyncio.create_task(self._drive(events))
+
+    def stop(self) -> None:
+        """End the run from any thread. `finished` is set once its progress is saved and the slot is free."""
+        if not self.stopping.is_set():
+            self.stopping.set()
+            self._loop.call_soon_threadsafe(self._cancel)
+
+    def _cancel(self) -> None:
+        if not self._ending:
+            self.task.cancel()
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        msg = event.get("message") or {}
+        for parts, text, limit in ((self._reply, msg.get("content"), MAX_REPLY_CHARS), (self._thinking, msg.get("thinking"), 20_000)):
+            if text:
+                parts.append(text)
+                if len(parts) > 1000:
+                    parts[:] = ["".join(parts)[-limit:]]
+        if "status_update" in event:
+            self._updates.append(event["status_update"][:300])
+        if "tool_call" in event:
+            args = event["tool_call"]["args"]
+            shown = {k: str(args[k])[:200] for k in ("name", "path") if isinstance(args, dict) and k in args}
+            self._tools.append({"tool_call": {"name": event["tool_call"]["name"], "args": shown}})
+        if "tool_result" in event and "error" in event["tool_result"]["result"]:
+            error = str(event["tool_result"]["result"]["error"])[:300]
+            self._tools.append({"tool_result": {"name": event["tool_result"]["name"], "result": {"error": error}}})
+        for queue in list(self._watchers):
+            if queue.full():  # this page stopped reading: end its stream, and it can attach again
+                self._watchers.discard(queue)
+                queue.get_nowait()
+                queue.put_nowait(None)
+            else:
+                queue.put_nowait(event)
+
+    def _replay(self) -> list[dict[str, Any]]:
+        message = {"thinking": "".join(self._thinking), "content": "".join(self._reply)}
+        return [*self._tools, *({"status_update": u} for u in self._updates), {"message": message}]
+
+    async def watch(self, attach: bool = False) -> AsyncIterator[str]:
+        """Yield what happened so far, then live events. `attach` adds the chat that led up to the run."""
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=5000)
+        events = self._replay()
+        if attach:
+            events.insert(0, {"history": self.history, "active": True, "elapsed_sec": int(time.monotonic() - self.started)})
+        if self._final:
+            events.append(self._final)
+        else:
+            self._watchers.add(queue)
+        try:
+            for event in events:
+                yield json.dumps(event) + "\n"
+            while not self._final or not queue.empty():
+                event = await queue.get()
+                if event is None:
+                    return
+                yield json.dumps(event) + "\n"
+        finally:
+            self._watchers.discard(queue)
+
+    async def _save(self, running: bool = True) -> None:
+        reply = {"role": "assistant", "content": "".join(self._reply), "updates": list(self._updates)}
+        messages = [*self.history, reply] if reply["content"] or reply["updates"] else self.history
+        try:
+            await _in_thread(save_run, self.session_id, messages, running)
+        except OSError as exc:
+            print(f"Could not save session {self.session_id}: {exc}", file=sys.stderr)
+
+    async def _drive(self, events: AsyncGenerator[dict[str, Any], None]) -> None:
+        final: dict[str, Any] = {"done": True, "done_reason": "stopped"}
+        interrupted = False
+        try:
+            try:
+                await self._save()
+                async with asyncio.timeout(MAX_RUN_SECONDS), aclosing(events):
+                    async for event in events:
+                        if event.get("done") or "error" in event:
+                            final = event
+                            break
+                        self._emit(event)
+                        if "status_update" in event:
+                            await self._save()
+                self._ending = True
+                if "error" in final:
+                    self._emit({"status_update": f"Error: {final['error']}"})
+            except TimeoutError:
+                self._ending = True
+                final["done_reason"] = "time_limit"
+                await self._save()
+                self._emit({"status_update": await asyncio.to_thread(self._wrap_up)})
+            except asyncio.CancelledError:
+                self._ending = True
+                interrupted = not self.stopping.is_set()  # the server is shutting down
+                self._emit({"status_update": "The server shut down during this run." if interrupted else "Stopped."})
+            except Exception as exc:
+                self._ending = True
+                final = {"error": f"The Orchestrator failed: {exc}"}
+                self._emit({"status_update": f"Error: {final['error']}"})
+            await self._save(running=interrupted)
+        finally:
+            with wk.ORCHESTRATOR_LOCK:
+                wk.ACTIVE_RUN = None
+            self._final = final
+            for queue in self._watchers:
+                behind = queue.full()
+                if behind:
+                    queue.get_nowait()
+                queue.put_nowait(None if interrupted or behind else final)
+            self.finished.set()
+        threading.Thread(target=self._after, daemon=True).start()
+
+    def _wrap_up(self) -> str:
+        """At the time limit: stop the workers and sync. Returns the message for the user."""
+        wk.stop_workers(self.session_id)
+        problem = _sync(self.session_id)
+        note = f"Reached the {MAX_RUN_SECONDS // 3600}-hour limit, so this run has stopped. All progress is saved"
+        note += f", but not synced ({problem})." if problem else " and synced."
+        left = [w["name"] for w in wk.worker_briefs(self.session_id)]
+        if left:
+            note += f" Worker branches not merged yet: {', '.join(left)}."
+        return f"{note} Send \"continue\" to start another run."
+
+    def _after(self) -> None:
+        wk.unload_idle_ollama_models()
+        _sync(self.session_id)
+
+
+def _sync(session_id: str) -> str:
+    """Sync the private workspace. Returns "" or why it didn't happen."""
+    try:
+        sync_private_vault(f"session {session_id}")
+        return ""
+    except HTTPException as exc:
+        return str(exc.detail)
+    except Exception as exc:
+        return str(exc)
+
+
+async def _orchestrate(
+    session_id: str, convo: list[dict[str, Any]], ollama_model: str, chat_mode: str
+) -> AsyncIterator[dict[str, Any]]:
+    """Yield the run's events. The last one is Ollama's final chunk or an error."""
+    length_recoveries = 0
+    timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        while True:
+            if len(convo) > 30:
+                convo[:] = [convo[0], convo[1], *convo[-24:]]
+            payload = {
+                "model": use_model(ollama_model),
+                "messages": convo,
+                "tools": ORCHESTRATOR_TOOLS,
+                "stream": True,
+                "options": {"num_ctx": 32768},
+            }
+            round_content = ""
+            round_tool_calls: list[dict[str, Any]] = []
+            last_done = {"done": True}
+            last_done_reason = ""
+            round_ok = False
+            last_ollama_err = ""
+            for attempt in range(4):
+                round_content = ""
+                round_tool_calls = []
+                last_done = {"done": True}
+                last_done_reason = ""
+                try:
+                    async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as resp:
+                        if resp.status_code != 200:
+                            err = await resp.aread()
+                            last_ollama_err = f"Ollama error ({resp.status_code}): {err.decode('utf-8', 'replace')[:200]}"
+                            raise httpx.HTTPError(last_ollama_err)
+                        async for line in resp.aiter_lines():
+                            if not line:
+                                continue
+                            try:
+                                chunk = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if chunk.get("error"):
+                                raise httpx.HTTPError(f"Ollama error: {chunk['error']}")
+                            msg = chunk.get("message") or {}
+                            if msg.get("content"):
+                                round_content += msg["content"]
+                            if msg.get("tool_calls"):
+                                round_tool_calls.extend(msg["tool_calls"])
+                            if chunk.get("done"):
+                                last_done = chunk
+                                last_done_reason = str(chunk.get("done_reason") or "")
+                                continue
+                            yield chunk
+                    round_ok = True
+                    break
+                except httpx.HTTPError as exc:
+                    last_ollama_err = str(exc)
+                    wait_s = 3 * (2 ** attempt)
+                    yield {"status_update": f"Ollama hiccup ({attempt + 1}/4). Retrying in {wait_s}s..."}
+                    await asyncio.sleep(wait_s)
+
+            if not round_ok:
+                yield {"error": f"Cannot reach local Ollama after 4 retries: {last_ollama_err}"}
+                return
+
+            if not round_tool_calls:
+                if last_done_reason == "length" and length_recoveries < 3:
+                    length_recoveries += 1
+                    if round_content:
+                        convo.append({"role": "assistant", "content": round_content})
+                    if len(convo) > 10:
+                        convo[:] = [convo[0], convo[1], *convo[-8:]]
+                    yield {"status_update": f"Hit token limit mid-turn. Compacting context and continuing ({length_recoveries}/3)..."}
+                    convo.append({
+                        "role": "user",
+                        "content": (
+                            "[System] Your previous response hit the token limit before finishing. "
+                            "Keep your reasoning very brief, call your next required tool directly (e.g. merge_worker, write_file, or spawn_worker), and continue."
+                        ),
+                    })
+                    continue
+                with wk.SESSIONS_LOCK:
+                    active_now = {
+                        k: s for k, s in wk.SESSIONS.items()
+                        if s is not None and s.session_id == session_id and s.status == "running"
+                    }
+                if not active_now:
+                    yield last_done
+                    return
+                if round_content:
+                    convo.append({"role": "assistant", "content": round_content})
+                    yield {"message": {"content": "\n\n"}}
+                yield {"status_update": f"Waiting for {len(active_now)} running subagent(s) to finish ({', '.join(sorted(active_now))})..."}
+                tracked = set(active_now.keys())
+                finished_notes: list[str] = []
+                while tracked:
+                    await asyncio.sleep(2)
+                    done_now: list[str] = []
+                    with wk.SESSIONS_LOCK:
+                        for w_name in list(tracked):
+                            sess = wk.SESSIONS.get(w_name)
+                            if sess is None or sess.status != "running":
+                                code = sess.exit_code if sess is not None else 0
+                                done_now.append(w_name)
+                                status_lbl = "finished" if code == 0 else f"exited with error ({code})"
+                                finished_notes.append(f"{w_name} ({status_lbl})")
+                    for w_name in done_now:
+                        tracked.discard(w_name)
+                        yield {"status_update": f"Subagent `{w_name}` finished."}
+                convo.append({
+                    "role": "user",
+                    "content": (
+                        f"[System] All active subagents in this wave finished: {', '.join(finished_notes)}. "
+                        "Merge their branches with merge_worker, write a brief incremental progress update for the user summarizing what they found, "
+                        "and automatically continue to the next wave until the overall goal is complete."
+                    ),
+                })
+                continue
+
+            length_recoveries = 0
+            convo.append({"role": "assistant", "content": round_content, "tool_calls": round_tool_calls})
+            for tc in round_tool_calls:
+                fn = tc.get("function") or {}
+                t_name = str(fn.get("name", ""))
+                t_args = fn.get("arguments") or {}
+                if isinstance(t_args, str):
+                    try:
+                        t_args = json.loads(t_args)
+                    except json.JSONDecodeError:
+                        t_args = {}
+                yield {"tool_call": {"name": t_name, "args": t_args}}
+                result = await _in_thread(_execute_tool, t_name, t_args, session_id, chat_mode)
+                yield {"tool_result": {"name": t_name, "result": result}}
+                status_msg = _status_line(t_name, t_args, result, chat_mode)
+                if status_msg:
+                    yield {"status_update": status_msg}
+                convo.append({"role": "tool", "name": t_name, "content": json.dumps(result)})
+
+
+async def start_run(body: dict[str, Any]) -> StreamingResponse:
+    """Start the Orchestrator as a server task and stream it. The run goes on if the browser leaves."""
     session_id = body.get("session_id", "default")
     if not isinstance(session_id, str) or not session_id.strip() or not SESSION_ID_RE.match(session_id.strip()):
         session_id = "default"
@@ -372,7 +697,7 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
     chat_mode = body.get("mode", "light")
     if not isinstance(chat_mode, str) or chat_mode not in ("light", "overnight"):
         chat_mode = "light"
-    ollama_model = require_model(model_id)
+    ollama_model = await asyncio.to_thread(require_model, model_id)
 
     raw_messages = body.get("messages")
     if not isinstance(raw_messages, list) or not raw_messages:
@@ -386,7 +711,10 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
         content = item.get("content")
         if role not in ("user", "assistant") or not isinstance(content, str):
             raise HTTPException(status_code=400, detail="Messages must have role user|assistant and string content")
-        clean_messages.append({"role": role, "content": content})
+        if content.strip():
+            clean_messages.append({"role": role, "content": content})
+    if not clean_messages:
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
     clean_messages = fit_history(clean_messages)
 
     system_parts = [
@@ -413,166 +741,24 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
 
     convo: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}, *clean_messages]
 
-    stop_ev = threading.Event()
+    run = OrchestratorRun(session_id, clean_chat(raw_messages))
     with wk.ORCHESTRATOR_LOCK:
-        if wk.ACTIVE_ORCHESTRATOR is not None:
+        if wk.ACTIVE_RUN is not None:
             raise HTTPException(
                 status_code=409,
-                detail=f"Orchestrator '{wk.ACTIVE_ORCHESTRATOR}' is already running. Stop it before starting another session.",
+                detail=f"Orchestrator '{wk.ACTIVE_RUN.session_id}' is already running. Stop it before starting another session.",
             )
-        wk.ACTIVE_ORCHESTRATOR = session_id
-        wk.STOP_EVENTS[session_id] = stop_ev
+        wk.ACTIVE_RUN = run
+        run.start(_orchestrate(session_id, convo, ollama_model, chat_mode))
+    return StreamingResponse(run.watch(), media_type="application/x-ndjson")
 
-    async def gen():
-        length_recoveries = 0
-        try:
-            timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                while True:
-                    if stop_ev.is_set() or await request.is_disconnected():
-                        return
-                    if len(convo) > 30:
-                        convo[:] = [convo[0], convo[1], *convo[-24:]]
-                    payload = {
-                        "model": use_model(ollama_model),
-                        "messages": convo,
-                        "tools": ORCHESTRATOR_TOOLS,
-                        "stream": True,
-                        "options": {"num_ctx": 32768},
-                    }
-                    round_content = ""
-                    round_tool_calls: list[dict[str, Any]] = []
-                    last_done_line = ""
-                    last_done_reason = ""
-                    round_ok = False
-                    last_ollama_err = ""
-                    for attempt in range(4):
-                        if stop_ev.is_set() or await request.is_disconnected():
-                            return
-                        round_content = ""
-                        round_tool_calls = []
-                        last_done_line = ""
-                        last_done_reason = ""
-                        try:
-                            async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as resp:
-                                if resp.status_code != 200:
-                                    err = await resp.aread()
-                                    last_ollama_err = f"Ollama error ({resp.status_code}): {err.decode('utf-8', 'replace')[:200]}"
-                                    raise httpx.HTTPError(last_ollama_err)
-                                async for line in resp.aiter_lines():
-                                    if stop_ev.is_set():
-                                        return
-                                    if not line:
-                                        continue
-                                    try:
-                                        chunk = json.loads(line)
-                                    except json.JSONDecodeError:
-                                        continue
-                                    msg = chunk.get("message") or {}
-                                    if msg.get("content"):
-                                        round_content += msg["content"]
-                                    if msg.get("tool_calls"):
-                                        round_tool_calls.extend(msg["tool_calls"])
-                                    if chunk.get("done"):
-                                        last_done_line = line
-                                        last_done_reason = str(chunk.get("done_reason") or "")
-                                        continue
-                                    yield line + "\n"
-                            round_ok = True
-                            break
-                        except httpx.HTTPError as exc:
-                            last_ollama_err = str(exc)
-                            wait_s = 3 * (2 ** attempt)
-                            yield json.dumps({"status_update": f"Ollama hiccup ({attempt + 1}/4). Retrying in {wait_s}s..."}) + "\n"
-                            await asyncio.sleep(wait_s)
 
-                    if not round_ok:
-                        yield json.dumps({"error": f"Cannot reach local Ollama after 4 retries: {last_ollama_err}"}) + "\n"
-                        return
-
-                    if not round_tool_calls:
-                        if last_done_reason == "length" and length_recoveries < 3:
-                            length_recoveries += 1
-                            if round_content:
-                                convo.append({"role": "assistant", "content": round_content})
-                            if len(convo) > 10:
-                                convo[:] = [convo[0], convo[1], *convo[-8:]]
-                            yield json.dumps({"status_update": f"Hit token limit mid-turn. Compacting context and continuing ({length_recoveries}/3)..."}) + "\n"
-                            convo.append({
-                                "role": "user",
-                                "content": (
-                                    "[System] Your previous response hit the token limit before finishing. "
-                                    "Keep your reasoning very brief, call your next required tool directly (e.g. merge_worker, write_file, or spawn_worker), and continue."
-                                ),
-                            })
-                            continue
-                        with wk.SESSIONS_LOCK:
-                            active_now = {
-                                k: s for k, s in wk.SESSIONS.items()
-                                if s is not None and s.session_id == session_id and s.status == "running"
-                            }
-                        if not active_now:
-                            yield (last_done_line or json.dumps({"done": True})) + "\n"
-                            return
-                        if round_content:
-                            convo.append({"role": "assistant", "content": round_content})
-                            yield json.dumps({"message": {"content": "\n\n"}}) + "\n"
-                        yield json.dumps({"status_update": f"Waiting for {len(active_now)} running subagent(s) to finish ({', '.join(sorted(active_now))})..."}) + "\n"
-                        tracked = set(active_now.keys())
-                        finished_notes: list[str] = []
-                        while tracked:
-                            if stop_ev.is_set() or await request.is_disconnected():
-                                return
-                            await asyncio.sleep(2)
-                            done_now: list[str] = []
-                            with wk.SESSIONS_LOCK:
-                                for w_name in list(tracked):
-                                    sess = wk.SESSIONS.get(w_name)
-                                    if sess is None or sess.status != "running":
-                                        code = sess.exit_code if sess is not None else 0
-                                        done_now.append(w_name)
-                                        status_lbl = "finished" if code == 0 else f"exited with error ({code})"
-                                        finished_notes.append(f"{w_name} ({status_lbl})")
-                            for w_name in done_now:
-                                tracked.discard(w_name)
-                                yield json.dumps({"status_update": f"Subagent `{w_name}` finished."}) + "\n"
-                        convo.append({
-                            "role": "user",
-                            "content": (
-                                f"[System] All active subagents in this wave finished: {', '.join(finished_notes)}. "
-                                "Merge their branches with merge_worker, write a brief incremental progress update for the user summarizing what they found, "
-                                "and automatically continue to the next wave until the overall goal is complete."
-                            ),
-                        })
-                        continue
-
-                    length_recoveries = 0
-                    convo.append({"role": "assistant", "content": round_content, "tool_calls": round_tool_calls})
-                    for tc in round_tool_calls:
-                        if stop_ev.is_set() or await request.is_disconnected():
-                            return
-                        fn = tc.get("function") or {}
-                        t_name = str(fn.get("name", ""))
-                        t_args = fn.get("arguments") or {}
-                        if isinstance(t_args, str):
-                            try:
-                                t_args = json.loads(t_args)
-                            except json.JSONDecodeError:
-                                t_args = {}
-                        yield json.dumps({"tool_call": {"name": t_name, "args": t_args}}) + "\n"
-                        result = await asyncio.to_thread(_execute_tool, t_name, t_args, session_id, chat_mode)
-                        yield json.dumps({"tool_result": {"name": t_name, "result": result}}) + "\n"
-                        status_msg = _status_line(t_name, t_args, result, chat_mode)
-                        if status_msg:
-                            yield json.dumps({"status_update": status_msg}) + "\n"
-                        convo.append({"role": "tool", "name": t_name, "content": json.dumps(result)})
-        except httpx.HTTPError as exc:
-            yield json.dumps({"error": f"Cannot reach local Ollama at {OLLAMA_URL}: {exc}"}) + "\n"
-        finally:
-            with wk.ORCHESTRATOR_LOCK:
-                if wk.ACTIVE_ORCHESTRATOR == session_id:
-                    wk.ACTIVE_ORCHESTRATOR = None
-                wk.STOP_EVENTS.pop(session_id, None)
-            threading.Thread(target=wk.unload_idle_ollama_models, daemon=True).start()
-
-    return StreamingResponse(gen(), media_type="application/x-ndjson")
+async def attach_run(session_id: str) -> StreamingResponse:
+    """Stream the session's saved chat, then its active run if it has one."""
+    with wk.ORCHESTRATOR_LOCK:
+        run = wk.ACTIVE_RUN
+    if run is not None and run.session_id == session_id:
+        return StreamingResponse(run.watch(attach=True), media_type="application/x-ndjson")
+    data = await asyncio.to_thread(read_session, session_id)
+    line = {"history": data["messages"], "active": False, "interrupted": bool(data.get("running"))}
+    return StreamingResponse(iter([json.dumps(line) + "\n"]), media_type="application/x-ndjson")

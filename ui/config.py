@@ -29,6 +29,8 @@ MAX_FILE_BYTES = 512 * 1024
 MAX_CHAT_MESSAGES = 100
 MAX_CHAT_BYTES = 128 * 1024
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
+MAX_RUN_SECONDS = 8 * 3600
+MAX_REPLY_CHARS = 400_000  # shortcut: a longer reply loses its start; save replies in parts if runs ever write this much
 MAX_CONCURRENT_WORKERS = int(os.environ.get("FACTORY_MAX_WORKERS", "0") or "0")
 BOARD_MAX_LINES = 80
 

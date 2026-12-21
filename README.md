@@ -9,6 +9,7 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 
 - **Zero API cost, 100% local Ollama:** Switch between **Light mode** (`9B`, ~6.6 GB RAM, `nice -n 10` so your laptop stays snappy) and **Overnight mode** (`30B`, ~18 GB RAM, `caffeinate -i`). Idle Ollama models auto-unload (`keep_alive: 0`) when a run finishes or when you click **Stop all**.
 - **Clarify upfront, then run autonomously:** New sessions start with an interactive **Clarifying Questions** card (clickable options + custom input + `Skip and run`) so the Orchestrator gathers constraints once, then spawns parallel subagents, waits, merges branches, reads outputs, and loops across waves on its own.
+- **Runs outlive the browser tab:** A run belongs to the server. Close or reload the page and it keeps going; reopen it to pick up the live view. It ends when the goal is done, when you click **Stop all**, or after 8 hours.
 - **Session-isolated workspaces:** Every session owns one self-contained directory (`sessions/<id>/{session.json, board.md, files/}`). Deleting a session cleanly removes its chat history, tied workers/branches, board, and files.
 - **Hardened macOS Seatbelt + Git worktrees:** Every subagent runs in its own `git worktree` (`worker/<name>`) inside a `sandbox-exec` jail that blocks `$HOME` reads, `.git/hooks` / `.git/config` writes, and env leaks.
 - **Public framework, private vault:** Point `FACTORY_WORKSPACE` at your own private GitHub repo. Sessions auto-commit and push only when GitHub confirms the vault is private (checked with `gh`), and refuse (`403`) otherwise.
@@ -45,7 +46,7 @@ FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
 | Path | Responsibility |
 | :--- | :--- |
 | `ui/server.py` | Localhost-only FastAPI app, Host/Origin/CSRF/CSP middleware, HTTP & WebSocket routes |
-| `ui/orchestrator.py` | Orchestrator tools, start-of-session intake questions, streaming auto-continue loop, retries |
+| `ui/orchestrator.py` | Orchestrator tools, start-of-session intake questions, detachable runs with an auto-continue loop, retries |
 | `ui/workers.py` | Sandboxed PTY `WorkerSession`, line-buffered progress parser, git merge/cleanup, Ollama unload |
 | `ui/sessions.py` | Disk-backed `sessions/<id>/` storage, auto-naming, per-session boards, private GitHub sync |
 | `ui/config.py` | Workspace paths, validators, Ollama address (`OLLAMA_HOST`), model loader, symlink/traversal guards |

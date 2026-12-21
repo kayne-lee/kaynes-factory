@@ -46,8 +46,7 @@ from sessions import (
 SESSIONS: dict[str, "WorkerSession | None"] = {}
 SESSIONS_LOCK = threading.Lock()
 ORCHESTRATOR_LOCK = threading.Lock()
-ACTIVE_ORCHESTRATOR: str | None = None
-STOP_EVENTS: dict[str, threading.Event] = {}
+ACTIVE_RUN: Any = None  # the one orchestrator.OrchestratorRun, if any
 
 
 def format_worker_tool_line(raw_line: str) -> str:
@@ -90,7 +89,7 @@ def format_worker_tool_line(raw_line: str) -> str:
 def unload_idle_ollama_models(stopped_sid: str = "", stopped_workers: tuple[str, ...] = ()) -> list[str]:
     """Unload the models this server loaded, once no other Orchestrator or subagent needs them."""
     with ORCHESTRATOR_LOCK:
-        if ACTIVE_ORCHESTRATOR not in (None, stopped_sid):
+        if ACTIVE_RUN is not None and ACTIVE_RUN.session_id != stopped_sid:
             return []
     with SESSIONS_LOCK:
         # None marks a worker that is still starting
@@ -619,22 +618,11 @@ def delete_session_and_resources(sid: str) -> dict[str, Any]:
     if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
         raise HTTPException(status_code=400, detail="Invalid session id")
     with ORCHESTRATOR_LOCK:
-        if ACTIVE_ORCHESTRATOR == sid:
+        if ACTIVE_RUN is not None and ACTIVE_RUN.session_id == sid:
             raise HTTPException(status_code=409, detail="Stop the active Orchestrator before deleting this session")
 
     sdir = session_dir(sid)
-    workers: list[str] = []
-    with SESSION_FILE_LOCK:
-        target = os.path.join(sdir, "session.json")
-        if os.path.isfile(target) and not os.path.islink(target):
-            try:
-                with open(target, encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    workers = [str(w) for w in (data.get("workers") or []) if isinstance(w, str) and WORKER_RE.match(w)]
-            except Exception:
-                pass
-
+    workers = sorted(w for w in session_worker_names(sid) if WORKER_RE.match(w))
     removed_workers: list[str] = []
     for w in workers:
         with SESSIONS_LOCK:
@@ -670,24 +658,27 @@ def delete_session_and_resources(sid: str) -> dict[str, Any]:
     return {"deleted": sid, "removed_workers": removed_workers}
 
 
+def stop_workers(sid: str) -> list[str]:
+    names = running_workers(sid)
+    with SESSIONS_LOCK:
+        to_stop = [s for n, s in SESSIONS.items() if n in names and s is not None]
+    for sess in to_stop:
+        sess.stop(wait_timeout=1.5)
+    return [sess.name for sess in to_stop]
+
+
 def stop_all_for_session(sid: str) -> dict[str, Any]:
     if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
         raise HTTPException(status_code=400, detail="Invalid session_id")
 
     with ORCHESTRATOR_LOCK:
-        ev = STOP_EVENTS.get(sid)
-        if ev is not None:
-            ev.set()
-
-    names = running_workers(sid)
-    with SESSIONS_LOCK:
-        to_stop = [s for n, s in SESSIONS.items() if n in names and s is not None]
-
-    stopped: list[str] = []
-    for sess in to_stop:
-        sess.stop(wait_timeout=1.5)
-        stopped.append(sess.name)
-
+        run = ACTIVE_RUN if ACTIVE_RUN is not None and ACTIVE_RUN.session_id == sid else None
+    if run is not None:
+        run.stop()
+        run.finished.wait(10)
+    stopped = stop_workers(sid)
+    if run is not None and not run.finished.is_set():
+        raise HTTPException(status_code=409, detail="Stopping: the Orchestrator is finishing its current step")
     unloaded = unload_idle_ollama_models(sid, tuple(stopped))
     msg = f"Stopped Orchestrator and {len(stopped)} subagent(s)" if stopped else "Stopped Orchestrator"
     if unloaded:

@@ -43,7 +43,7 @@ from config import (
     safe_session_file_path,
     tokens_match,
 )
-from orchestrator import build_chat_stream, compact_chat_messages, generate_intake_questions
+from orchestrator import attach_run, compact_chat_messages, generate_intake_questions, start_run
 from sessions import (
     append_board_entry,
     compact_board_sync,
@@ -61,6 +61,10 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        run = wk.ACTIVE_RUN
+        if run is not None:
+            run.task.cancel()
+            await asyncio.wait([run.task], timeout=5)
         with wk.SESSIONS_LOCK:
             active = [s for s in wk.SESSIONS.values() if s is not None]
             wk.SESSIONS.clear()
@@ -126,7 +130,7 @@ def get_state(session_id: str = ""):
     with wk.SESSIONS_LOCK:
         live = [s.to_dict() for s in wk.SESSIONS.values() if s is not None]
     with wk.ORCHESTRATOR_LOCK:
-        active_orch = wk.ACTIVE_ORCHESTRATOR
+        active_orch = wk.ACTIVE_RUN.session_id if wk.ACTIVE_RUN else None
     return {
         "repo": os.path.basename(REPO_ROOT),
         "files": list_session_files(session_id),
@@ -188,6 +192,8 @@ def get_sessions_api(session_id: str = ""):
 @app.post("/api/sessions")
 async def save_session_api(request: Request):
     body = await read_json_object(request)
+    if wk.ACTIVE_RUN is not None and wk.ACTIVE_RUN.session_id == body.get("id"):
+        body.pop("messages", None)  # the run saves this chat itself, and a page may be behind it
     rec = await asyncio.to_thread(save_disk_session, body)
     return {"session": rec}
 
@@ -275,7 +281,12 @@ async def compact_chat_api(request: Request):
 @app.post("/api/chat")
 async def chat_stream(request: Request):
     body = await read_json_object(request)
-    return build_chat_stream(request, body)
+    return await start_run(body)
+
+
+@app.get("/api/chat/stream")
+async def attach_chat_stream(session_id: str = ""):
+    return await attach_run(session_id)
 
 
 @app.get("/api/diff")
@@ -441,7 +452,7 @@ def main():
     app.state.allowed_hosts = {f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
     app.state.allowed_origins = {f"http://127.0.0.1:{args.port}", f"http://localhost:{args.port}"}
     print(f"Kayne's Factory Command Center running at http://127.0.0.1:{args.port}", flush=True)
-    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning", timeout_graceful_shutdown=3)
 
 
 if __name__ == "__main__":
