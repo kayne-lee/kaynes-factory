@@ -312,6 +312,7 @@ def main() -> int:
         content_buf = ""
         tool_calls = []
         in_thinking = False
+        in_output = False
         succeeded = False
         last_err = ""
         for attempt in range(4):
@@ -319,6 +320,7 @@ def main() -> int:
             content_buf = ""
             tool_calls = []
             in_thinking = False
+            in_output = False
             try:
                 with urllib.request.urlopen(req, timeout=300) as resp:
                     for raw in resp:
@@ -334,12 +336,14 @@ def main() -> int:
                             if not in_thinking:
                                 print("\n[Reasoning]", flush=True)
                                 in_thinking = True
+                                in_output = False
                             print(think, end="", flush=True)
                         text = msg.get("content") or ""
                         if text:
-                            if in_thinking:
-                                print("\n\n[Output]", flush=True)
+                            if not in_output:
+                                print("\n\n[Output]" if in_thinking else "\n[Output]", flush=True)
                                 in_thinking = False
+                                in_output = True
                             print(text, end="", flush=True)
                             content_buf += text
                         if msg.get("tool_calls"):
