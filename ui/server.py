@@ -870,7 +870,12 @@ async def chat_stream(request: Request):
         try:
             timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
             async with httpx.AsyncClient(timeout=timeout) as client:
-                for _round in range(30):
+                while True:
+                    if await request.is_disconnected():
+                        return
+                    # Compact long overnight loops: keep system + initial goal + latest 24 turns
+                    if len(convo) > 30:
+                        convo[:] = [convo[0], convo[1], *convo[-24:]]
                     payload = {
                         "model": ollama_model,
                         "messages": convo,
