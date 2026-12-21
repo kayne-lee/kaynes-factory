@@ -342,6 +342,25 @@ async def compact_chat_messages(body: dict[str, Any]) -> dict[str, Any]:
     return {"message": f"Compacted {len(raw_messages)} messages to {len(compacted_messages)}", "messages": compacted_messages}
 
 
+def fit_history(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Keep the first message, which holds the goal, and the newest ones that fit the chat limits."""
+    sizes = [len(m["content"].encode("utf-8")) for m in messages]
+    if len(messages) <= MAX_CHAT_MESSAGES and sum(sizes) <= MAX_CHAT_BYTES:
+        return messages
+    room = MAX_CHAT_BYTES - sizes[-1]
+    if room < 0:
+        raise HTTPException(status_code=413, detail="Message too large")
+    if len(messages) == 1:
+        return messages
+    first = messages[0]["content"].encode("utf-8")[:room].decode("utf-8", "ignore")
+    room -= sizes[0]
+    start = len(messages) - 1
+    while start > 1 and len(messages) - start < MAX_CHAT_MESSAGES - 1 and sizes[start - 1] <= room:
+        start -= 1
+        room -= sizes[start]
+    return [{**messages[0], "content": first}, *messages[start:]]
+
+
 def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingResponse:
     session_id = body.get("session_id", "default")
     if not isinstance(session_id, str) or not session_id.strip() or not SESSION_ID_RE.match(session_id.strip()):
@@ -356,11 +375,10 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
     ollama_model = require_model(model_id)
 
     raw_messages = body.get("messages")
-    if not isinstance(raw_messages, list) or not raw_messages or len(raw_messages) > MAX_CHAT_MESSAGES:
-        raise HTTPException(status_code=400, detail="messages must be a non-empty list (max 100)")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise HTTPException(status_code=400, detail="messages must be a non-empty list")
 
     clean_messages: list[dict[str, str]] = []
-    total_bytes = 0
     for item in raw_messages:
         if not isinstance(item, dict):
             raise HTTPException(status_code=400, detail="Each message must be an object")
@@ -368,10 +386,8 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
         content = item.get("content")
         if role not in ("user", "assistant") or not isinstance(content, str):
             raise HTTPException(status_code=400, detail="Messages must have role user|assistant and string content")
-        total_bytes += len(content.encode("utf-8"))
-        if total_bytes > MAX_CHAT_BYTES:
-            raise HTTPException(status_code=413, detail="Chat history too large")
         clean_messages.append({"role": role, "content": content})
+    clean_messages = fit_history(clean_messages)
 
     system_parts = [
         f"You are the Orchestrator inside Kayne's Factory (session: {session_id}, active mode: {chat_mode}), a local-first autonomous multi-agent workspace. "

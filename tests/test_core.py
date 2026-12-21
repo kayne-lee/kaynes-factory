@@ -577,6 +577,37 @@ class ModelList(Base):
         self.assertEqual(set(state["default_models"].values()) - {m["id"] for m in state["models"]}, set())
 
 
+class LongChats(Base):
+    def fit(self, *contents):
+        out = orchestrator.fit_history([{"role": "user", "content": c} for c in contents])
+        self.assertLessEqual(len(out), config.MAX_CHAT_MESSAGES)
+        self.assertLessEqual(sum(len(m["content"].encode()) for m in out), config.MAX_CHAT_BYTES)
+        return [m["content"] for m in out]
+
+    def test_first_and_newest_messages_are_kept(self):
+        many = [str(i) for i in range(250)]
+        self.assertEqual(self.fit(*many), ["0", *many[-99:]])
+        big = ["goal", *(f"{i}" + "\u00e9" * 15000 for i in range(10)), "newest"]
+        kept = self.fit(*big)
+        self.assertEqual(kept, ["goal", *big[-4 - 1:]])
+        self.assertEqual(self.fit("a", "b"), ["a", "b"])
+
+    def test_huge_messages(self):
+        self.assertEqual(self.fit("\u00e9" * 65535, "middle", "newest")[1:], ["newest"])
+        with self.assertRaises(HTTPException) as ctx:
+            self.fit("goal", "x" * (config.MAX_CHAT_BYTES + 1))
+        self.assertEqual(ctx.exception.status_code, 413)
+
+    def test_request_size_is_capped(self):
+        async def stream():
+            for _ in range(20):
+                yield b" " * 1024 * 1024
+
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(config.read_json_object(types.SimpleNamespace(stream=stream)))
+        self.assertEqual(ctx.exception.status_code, 413)
+
+
 if __name__ == "__main__":
     try:
         unittest.main()

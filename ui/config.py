@@ -28,6 +28,7 @@ FORBIDDEN_FILE_RE = re.compile(
 MAX_FILE_BYTES = 512 * 1024
 MAX_CHAT_MESSAGES = 100
 MAX_CHAT_BYTES = 128 * 1024
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_CONCURRENT_WORKERS = int(os.environ.get("FACTORY_MAX_WORKERS", "0") or "0")
 BOARD_MAX_LINES = 80
 
@@ -70,9 +71,14 @@ def tokens_match(provided: str, expected: str) -> bool:
 
 
 async def read_json_object(request: Request) -> dict[str, Any]:
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_REQUEST_BYTES:
+            raise HTTPException(status_code=413, detail="Request too large")
     try:
-        body = await request.json()
-    except Exception:
+        body = json.loads(raw)
+    except ValueError:
         raise HTTPException(status_code=400, detail="Invalid JSON")
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="JSON body must be an object")
