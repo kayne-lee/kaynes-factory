@@ -64,6 +64,7 @@ bash tests/test_pre_commit.sh
 bash tests/test_ui.sh
 bash tests/test_sandbox.sh
 bash tests/test_evals.sh
+uv run --script tests/test_core.py
 ```
 
 ## Evals

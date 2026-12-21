@@ -275,7 +275,7 @@ def get_diff(worker: str = ""):
     branch = f"worker/{worker}"
     if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
         raise HTTPException(status_code=404, detail=f"Branch {branch} not found")
-    diff = run_git("diff", "--no-color", f"main..{branch}").stdout[:MAX_FILE_BYTES]
+    diff = run_git("diff", "--no-color", f"main...{branch}").stdout[:MAX_FILE_BYTES]
     log = run_git("log", "--oneline", f"main..{branch}").stdout[:MAX_FILE_BYTES]
     return {"worker": worker, "branch": branch, "log": log, "diff": diff}
 

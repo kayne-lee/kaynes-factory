@@ -1104,7 +1104,8 @@ function renderAgentDrawer(name) {
       try { const d = await apiPost("/api/cleanup", { worker: name, force: false }); notify(d.message); closeAgentDrawer(); fetchState(); }
       catch (e) { notify(e.message); }
     };
-    foot.append(mergeBtn, cleanBtn);
+    if (!isRun) foot.appendChild(mergeBtn);
+    foot.appendChild(cleanBtn);
   }
 }
 

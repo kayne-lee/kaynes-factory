@@ -31,3 +31,6 @@ jobs:
 
       - name: Run eval harness self-check
         run: bash tests/test_evals.sh
+
+      - name: Run core Python tests
+        run: uv run --script tests/test_core.py
