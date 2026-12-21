@@ -28,8 +28,8 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 git clone https://github.com/kayne-lee/kaynes-factory.git
 cd kaynes-factory
 
-# 2. Install the secret-scanning pre-commit hook
-./swarm/install-hooks.sh
+# 2. Install the secret-scanning pre-commit hook in your private workspace repo
+./swarm/install-hooks.sh /path/to/your-private-vault
 
 # 3. Launch the Command Center pointed at your private workspace repo
 FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
@@ -57,7 +57,7 @@ FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
 - **Git RCE protection:** Writes to `.git/hooks`, `.git/config*`, `HEAD`, `refs/heads/main`, and `refs/remotes` are explicitly blocked at the kernel level.
 - **Localhost-only Web UI:** Bound strictly to `127.0.0.1`, protected with Host allowlisting (DNS rebinding), Origin + `Sec-Fetch-Site` + per-startup `X-Factory-Token` (CSRF), and strict CSP.
 - **Private-only sync:** Before every push, `gh repo view` must report the workspace remote as private. Public, internal, and framework repos are always refused. If visibility can't be checked (no `gh`, offline, not GitHub), sync is refused unless you set `FACTORY_ALLOW_UNVERIFIED_SYNC=1`.
-- **Pre-commit secret guard:** Blocks staged `.env` files, private keys, and API tokens before any commit can land.
+- **Pre-commit secret guard:** Blocks staged `.env` files, private keys, and API tokens before a commit can land in any repo where you installed it. Install it in your workspace repo, where worker output is committed; `ui.sh` warns if it is missing.
 
 ## Running Tests
 

@@ -152,7 +152,7 @@
           </div>
           <div class="spec-row">
             <div class="spec-key">Pre-commit secret scanner</div>
-            <div class="spec-val">Blocks staged <code>.env</code> files, private keys, and API tokens before a commit can land locally or on any worker branch.</div>
+            <div class="spec-val">Blocks staged <code>.env</code> files, private keys, and API tokens before a commit can land in your vault, including on worker branches, once you install the hook there.</div>
           </div>
         </div>
       </div>
@@ -209,8 +209,8 @@
 git clone https://github.com/kayne-lee/kaynes-factory.git
 cd kaynes-factory
 
-# 2. Install the secret-scanning pre-commit hook
-./swarm/install-hooks.sh
+# 2. Install the secret-scanning pre-commit hook in your private repo
+./swarm/install-hooks.sh ~/my-private-vault
 
 # 3. Point at your own private git repo and launch
 FACTORY_WORKSPACE=~/my-private-vault ./swarm/ui.sh
