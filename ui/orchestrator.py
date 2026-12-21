@@ -442,6 +442,7 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
         wk.STOP_EVENTS[session_id] = stop_ev
 
     async def gen():
+        length_recoveries = 0
         try:
             timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
             async with httpx.AsyncClient(timeout=timeout) as client:
@@ -455,11 +456,12 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
                         "messages": convo,
                         "tools": ORCHESTRATOR_TOOLS,
                         "stream": True,
-                        "options": {"num_ctx": 16384},
+                        "options": {"num_ctx": 32768},
                     }
                     round_content = ""
                     round_tool_calls: list[dict[str, Any]] = []
                     last_done_line = ""
+                    last_done_reason = ""
                     round_ok = False
                     last_ollama_err = ""
                     for attempt in range(4):
@@ -468,6 +470,7 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
                         round_content = ""
                         round_tool_calls = []
                         last_done_line = ""
+                        last_done_reason = ""
                         try:
                             async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as resp:
                                 if resp.status_code != 200:
@@ -490,6 +493,7 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
                                         round_tool_calls.extend(msg["tool_calls"])
                                     if chunk.get("done"):
                                         last_done_line = line
+                                        last_done_reason = str(chunk.get("done_reason") or "")
                                         continue
                                     yield line + "\n"
                             round_ok = True
@@ -505,6 +509,21 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
                         return
 
                     if not round_tool_calls:
+                        if last_done_reason == "length" and length_recoveries < 3:
+                            length_recoveries += 1
+                            if round_content:
+                                convo.append({"role": "assistant", "content": round_content})
+                            if len(convo) > 10:
+                                convo[:] = [convo[0], convo[1], *convo[-8:]]
+                            yield json.dumps({"status_update": f"Hit token limit mid-turn. Compacting context and continuing ({length_recoveries}/3)..."}) + "\n"
+                            convo.append({
+                                "role": "user",
+                                "content": (
+                                    "[System] Your previous response hit the token limit before finishing. "
+                                    "Keep your reasoning very brief, call your next required tool directly (e.g. merge_worker, write_file, or spawn_worker), and continue."
+                                ),
+                            })
+                            continue
                         with wk.SESSIONS_LOCK:
                             active_now = {
                                 k: s for k, s in wk.SESSIONS.items()
@@ -545,6 +564,7 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
                         })
                         continue
 
+                    length_recoveries = 0
                     convo.append({"role": "assistant", "content": round_content, "tool_calls": round_tool_calls})
                     for tc in round_tool_calls:
                         if stop_ev.is_set() or await request.is_disconnected():
