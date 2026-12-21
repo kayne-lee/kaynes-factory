@@ -904,11 +904,42 @@
     let docPreviewMode = true;
     let activeFile = null; // { room, path }
     let activeWorker = null;
+    const CHAT_STORAGE_KEY = "kaynes_factory_chat_v1";
     let chatHistory = [];
     let chatStreaming = false;
     let chatAbort = null;
     let autoScrollChat = true;
     let expandedRooms = { ideas: true, research: true, experiments: true, projects: true };
+
+    function persistChat() {
+      try {
+        localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(chatHistory.slice(-60)));
+      } catch {}
+    }
+
+    function restoreChat() {
+      try {
+        const raw = localStorage.getItem(CHAT_STORAGE_KEY);
+        if (!raw) return;
+        const saved = JSON.parse(raw);
+        if (!Array.isArray(saved) || !saved.length) return;
+        chatHistory = saved.filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string");
+        if (!chatHistory.length) return;
+        document.getElementById("chat-empty").classList.add("hidden");
+        for (const m of chatHistory) {
+          if (m.role === "user") {
+            appendChatBubble("user", m.content);
+          } else {
+            const slot = appendChatBubble("assistant", m.content);
+            slot.dot.classList.remove("pulsing");
+            slot.statusText.textContent = "Saved";
+            slot.rawText = m.content;
+            renderMarkdownInto(slot.body, m.content);
+            if (m.content) slot.saveBtn.classList.remove("hidden");
+          }
+        }
+      } catch {}
+    }
 
     const chatScroller = document.getElementById("chat-messages");
     chatScroller.addEventListener("scroll", () => {
@@ -1534,9 +1565,11 @@
         } else if (doneReason === "length") {
           slot.statusText.textContent = `Truncated at context limit (${totalSecs}s)${evalStats}`;
           chatHistory.push({ role: "assistant", content: full });
+          persistChat();
         } else {
           slot.statusText.textContent = `Done in ${totalSecs}s${evalStats}`;
           chatHistory.push({ role: "assistant", content: full });
+          persistChat();
         }
       } catch (err) {
         slot.dot.classList.remove("pulsing");
@@ -1544,6 +1577,7 @@
           slot.statusText.textContent = "Stopped";
           if (slot.rawText) {
             chatHistory.push({ role: "assistant", content: slot.rawText });
+            persistChat();
           } else {
             chatHistory.pop();
           }
@@ -1633,7 +1667,9 @@
     document.getElementById("refresh-btn").onclick = fetchState;
     document.getElementById("send-chat-btn").onclick = sendChat;
     document.getElementById("clear-chat-btn").onclick = () => {
+      if (chatStreaming && chatAbort) chatAbort.abort();
       chatHistory = [];
+      try { localStorage.removeItem(CHAT_STORAGE_KEY); } catch {}
       const scroller = document.getElementById("chat-messages");
       scroller.querySelectorAll(".msg").forEach(m => m.remove());
       document.getElementById("chat-empty").classList.remove("hidden");
@@ -1692,6 +1728,7 @@
       }
     };
 
+    restoreChat();
     fetchState();
     setInterval(fetchState, 4000);
   </script>
