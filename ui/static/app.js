@@ -67,6 +67,21 @@ function renderMarkdownInto(el, raw) {
   }
 }
 
+// Rebuild an element only when its data changed, keeping keyboard focus on the same item.
+function rebuild(box, data, build) {
+  const sig = JSON.stringify(data);
+  if (box.dataSig === sig) return;
+  box.dataSig = sig;
+  const key = box.contains(document.activeElement) && document.activeElement.dataset.key;
+  box.innerHTML = "";
+  build();
+  if (key) (findKey(key, box) || box.querySelector("[data-key]"))?.focus({ preventScroll: true });
+}
+
+function findKey(key, root = document) {
+  return [...root.querySelectorAll("[data-key]")].find(el => el.dataset.key === key);
+}
+
 function setMode(next) {
   mode = next;
   document.getElementById("mode-light").classList.toggle("active", mode === "light");
@@ -186,20 +201,21 @@ function persistChat(syncToGithub = false) {
 
 function renderSessions() {
   const list = document.getElementById("sessions-list");
-  list.innerHTML = "";
-  for (const s of sessions) {
+  const isRunning = (s) => (chatStreaming && s.id === currentSessionId) || state.active_coordinator === s.id;
+  const data = [currentSessionId, openMenuSessionId, sessions.map(s => [s.id, s.title, isRunning(s)])];
+  rebuild(list, data, () => sessions.forEach(s => {
     const row = document.createElement("div");
     row.className = "session-row" + (s.id === currentSessionId ? " active" : "");
 
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "session-item";
+    btn.dataset.key = `session:${s.id}`;
     const title = document.createElement("span");
     title.className = "truncate";
     title.textContent = s.title;
-    const isRun = (chatStreaming && s.id === currentSessionId) || state.active_coordinator === s.id;
     btn.appendChild(title);
-    if (isRun) {
+    if (isRunning(s)) {
       const dot = document.createElement("span");
       dot.className = "dot pulsing";
       btn.appendChild(dot);
@@ -210,7 +226,9 @@ function renderSessions() {
     menuBtn.type = "button";
     menuBtn.className = "session-menu-btn";
     menuBtn.title = "Session options";
+    menuBtn.dataset.key = `menu:${s.id}`;
     menuBtn.setAttribute("aria-label", `Options for ${s.title}`);
+    menuBtn.setAttribute("aria-expanded", String(openMenuSessionId === s.id));
     menuBtn.textContent = "...";
     menuBtn.onclick = (e) => {
       e.stopPropagation();
@@ -227,21 +245,30 @@ function renderSessions() {
 
       const renBtn = document.createElement("button");
       renBtn.type = "button";
+      renBtn.dataset.key = `rename:${s.id}`;
       renBtn.textContent = "Rename";
-      renBtn.onclick = () => { openMenuSessionId = null; renderSessions(); renameSessionById(s.id); };
+      renBtn.onclick = () => { closeSessionMenu(); renameSessionById(s.id); };
 
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "danger";
+      delBtn.dataset.key = `delete:${s.id}`;
       delBtn.textContent = "Delete";
-      delBtn.onclick = () => { openMenuSessionId = null; renderSessions(); deleteSessionById(s.id); };
+      delBtn.onclick = () => { closeSessionMenu(); deleteSessionById(s.id); };
 
       pop.append(renBtn, delBtn);
       row.appendChild(pop);
     }
 
     list.appendChild(row);
-  }
+  }));
+}
+
+function closeSessionMenu() {
+  const key = `menu:${openMenuSessionId}`;
+  openMenuSessionId = null;
+  renderSessions();
+  findKey(key)?.focus();
 }
 
 function switchSession(id) {
@@ -756,7 +783,7 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
 // State polling & Right Inspector
 async function fetchState() {
   const sid = currentSessionId;
-  const q = `?session_id=${encodeURIComponent(sid)}`;
+  const q = `?session_id=${encodeURIComponent(sid || "")}`;
   try {
     const res = await fetch(`/api/state${q}`);
     if (!res.ok) return;
@@ -822,7 +849,6 @@ function updateRunBanner() {
 
 function renderAgentCards() {
   const box = document.getElementById("agent-cards");
-  box.innerHTML = "";
   const cur = currentSession();
   const owned = new Set((cur && cur.workers) || []);
   const completedDisk = (cur && cur.completed_workers) || [];
@@ -857,6 +883,10 @@ function renderAgentCards() {
   const runningList = [...runningMap.values()].sort((a, b) => a.name.localeCompare(b.name));
   const completedList = [...completedMap.values()].sort((a, b) => (b.finished_at || 0) - (a.finished_at || 0));
 
+  rebuild(box, [runningList, completedList], () => buildAgentCards(box, runningList, completedList));
+}
+
+function buildAgentCards(box, runningList, completedList) {
   if (!runningList.length && !completedList.length) {
     const p = document.createElement("div");
     p.style.color = "var(--ink-3)";
@@ -876,6 +906,7 @@ function renderAgentCards() {
       const card = document.createElement("button");
       card.type = "button";
       card.className = "agent-card";
+      card.dataset.key = `agent:${item.name}`;
       card.onclick = () => openAgentDrawer(item.name);
 
       const top = document.createElement("div");
@@ -917,6 +948,7 @@ function renderAgentCards() {
       const card = document.createElement("button");
       card.type = "button";
       card.className = "agent-card";
+      card.dataset.key = `agent:${c.name}`;
       card.onclick = () => openAgentDrawer(c.name);
 
       const top = document.createElement("div");
@@ -949,8 +981,11 @@ function renderAgentCards() {
 
 function renderFilesList() {
   const box = document.getElementById("files-list");
-  box.innerHTML = "";
   const files = Array.isArray(state.files) ? state.files : [];
+  rebuild(box, files, () => buildFilesList(box, files));
+}
+
+function buildFilesList(box, files) {
   if (!files.length) {
     const p = document.createElement("div");
     p.style.color = "var(--ink-3)";
@@ -963,6 +998,7 @@ function renderFilesList() {
     const card = document.createElement("button");
     card.type = "button";
     card.className = "file-card";
+    card.dataset.key = `file:${path}`;
     card.onclick = () => openFileDrawer(path);
     const top = document.createElement("div");
     top.className = "agent-row";
@@ -983,10 +1019,35 @@ async function loadBoard() {
     const q = currentSessionId ? `?session_id=${encodeURIComponent(currentSessionId)}` : "";
     const res = await fetch(`/api/board${q}`);
     const data = await res.json();
-    renderMarkdownInto(box, data.content || "No messages for this session yet. The Orchestrator and its subagents post updates here.");
+    const text = data.content || "No messages for this session yet. The Orchestrator and its subagents post updates here.";
+    rebuild(box, text, () => renderMarkdownInto(box, text));
   } catch {
-    box.textContent = "Unable to load message board.";
+    rebuild(box, null, () => { box.textContent = "Unable to load message board."; });
   }
+}
+
+// Drawers: closed ones are inert, focus moves in on open and back to the opener on close
+let drawerOpener = null;
+
+function showDrawer(id, closeBtnId) {
+  const el = document.getElementById(id);
+  if (!el.contains(document.activeElement)) drawerOpener = document.activeElement;
+  el.inert = false;
+  el.classList.add("open");
+  document.getElementById(closeBtnId).focus({ preventScroll: true });
+}
+
+function hideDrawer(id) {
+  const el = document.getElementById(id);
+  const hadFocus = el.contains(document.activeElement);
+  el.classList.remove("open");
+  el.inert = true;
+  if (!hadFocus) return;
+  // The opener may have been rebuilt or hidden since.
+  const key = drawerOpener?.dataset.key;
+  const back = drawerOpener?.isConnected ? drawerOpener : key && findKey(key);
+  if (back) back.focus();
+  if (!back || document.activeElement !== back) document.getElementById("chat-input").focus();
 }
 
 // Subagent Drawer
@@ -1006,13 +1067,13 @@ function openAgentDrawer(name) {
   drawerWorker = name;
   setDrawerTab("info");
   renderAgentDrawer(name);
-  document.getElementById("agent-drawer").classList.add("open");
+  showDrawer("agent-drawer", "drawer-close");
 }
 
 function closeAgentDrawer() {
   drawerWorker = null;
   if (termWs) { try { termWs.close(); } catch {} termWs = null; }
-  document.getElementById("agent-drawer").classList.remove("open");
+  hideDrawer("agent-drawer");
 }
 
 function renderAgentDrawer(name) {
@@ -1036,27 +1097,23 @@ function renderAgentDrawer(name) {
   document.getElementById("drawer-task").textContent = (sess && sess.task) || (comp && comp.task) || (w && w.subject) || "No task description recorded.";
 
   const evBox = document.getElementById("drawer-events");
-  evBox.innerHTML = "";
-  const events = (sess && sess.events && sess.events.length) ? sess.events : ((comp && comp.events) || []);
-  if (!events.length) {
-    const empty = document.createElement("div");
-    empty.className = "drawer-event";
-    empty.textContent = (sess && sess.last_event) || (comp && comp.summary) || "Waiting for first activity update...";
-    evBox.appendChild(empty);
-  } else {
+  let events = (sess && sess.events && sess.events.length) ? sess.events : ((comp && comp.events) || []);
+  if (!events.length) events = [(sess && sess.last_event) || (comp && comp.summary) || "Waiting for first activity update..."];
+  rebuild(evBox, events, () => {
     for (const ev of events) {
       const item = document.createElement("div");
       item.className = "drawer-event";
       item.textContent = ev;
       evBox.appendChild(item);
     }
-  }
+  });
 
   const outText = (sess && sess.final_output) || (comp && comp.summary) || "";
   const outSec = document.getElementById("drawer-output-sec");
   if (outText) {
     outSec.classList.remove("hidden");
-    renderMarkdownInto(document.getElementById("drawer-output"), outText);
+    const outBox = document.getElementById("drawer-output");
+    rebuild(outBox, outText, () => renderMarkdownInto(outBox, outText));
   } else {
     outSec.classList.add("hidden");
   }
@@ -1071,11 +1128,15 @@ function renderAgentDrawer(name) {
   }
 
   const foot = document.getElementById("drawer-actions");
-  foot.innerHTML = "";
+  rebuild(foot, [name, Boolean(isRun), Boolean(w)], () => buildDrawerActions(foot, name, isRun, w));
+}
+
+function buildDrawerActions(foot, name, isRun, w) {
   if (isRun) {
     const stopBtn = document.createElement("button");
     stopBtn.type = "button";
     stopBtn.className = "btn danger sm";
+    stopBtn.dataset.key = "stop";
     stopBtn.textContent = "Stop";
     stopBtn.onclick = async () => {
       try { const d = await apiPost("/api/workers/stop", { worker: name }); notify(d.message); fetchState(); }
@@ -1087,6 +1148,7 @@ function renderAgentDrawer(name) {
     const mergeBtn = document.createElement("button");
     mergeBtn.type = "button";
     mergeBtn.className = "btn primary sm";
+    mergeBtn.dataset.key = "merge";
     mergeBtn.textContent = "Merge into main";
     mergeBtn.onclick = async () => {
       try { const d = await apiPost("/api/merge", { worker: name, session_id: currentSessionId }); notify(d.message); fetchState(); }
@@ -1095,6 +1157,7 @@ function renderAgentDrawer(name) {
     const cleanBtn = document.createElement("button");
     cleanBtn.type = "button";
     cleanBtn.className = "btn sm";
+    cleanBtn.dataset.key = "clean";
     cleanBtn.textContent = "Clean up";
     cleanBtn.onclick = async () => {
       try { const d = await apiPost("/api/cleanup", { worker: name, force: false }); notify(d.message); closeAgentDrawer(); fetchState(); }
@@ -1168,7 +1231,7 @@ async function loadDrawerDiff(worker) {
 // File Drawer
 async function openFileDrawer(path) {
   closeAgentDrawer();
-  const file = drawerFile = { path };
+  const file = drawerFile = { path, saved: "" };
   fileEditing = false;
   const preview = document.getElementById("file-preview");
   const note = document.getElementById("file-note");
@@ -1182,7 +1245,7 @@ async function openFileDrawer(path) {
   document.getElementById("file-save-btn").classList.add("hidden");
   document.getElementById("file-editor").classList.add("hidden");
   preview.classList.remove("hidden");
-  document.getElementById("file-drawer").classList.add("open");
+  showDrawer("file-drawer", "file-drawer-close");
   let problem = "";
   try {
     const res = await fetch(`/api/file?session_id=${encodeURIComponent(currentSessionId || "")}&path=${encodeURIComponent(path)}`);
@@ -1190,6 +1253,7 @@ async function openFileDrawer(path) {
     if (drawerFile !== file) return;
     if (!res.ok) throw new Error(data.detail);
     document.getElementById("file-editor").value = data.content;
+    file.saved = document.getElementById("file-editor").value;
     renderMarkdownInto(preview, data.content);
     if (data.truncated) problem = "Editing is off: this file is too large, so only the first part is shown.";
   } catch (err) {
@@ -1204,7 +1268,7 @@ async function openFileDrawer(path) {
 
 function closeFileDrawer() {
   drawerFile = null;
-  document.getElementById("file-drawer").classList.remove("open");
+  hideDrawer("file-drawer");
 }
 
 // Wire events
@@ -1322,12 +1386,26 @@ document.getElementById("file-edit-toggle").onclick = () => {
 };
 document.getElementById("file-save-btn").onclick = async () => {
   if (!drawerFile) return;
+  const file = drawerFile;
+  const content = document.getElementById("file-editor").value;
   try {
-    const d = await apiPost("/api/file", { session_id: currentSessionId, path: drawerFile.path, content: document.getElementById("file-editor").value });
+    const d = await apiPost("/api/file", { session_id: currentSessionId, path: file.path, content });
+    file.saved = content;
     notify(d.message || "Saved");
     fetchState();
   } catch (err) { notify(err.message); }
 };
+
+// Capture phase, so Escape also gets out of the terminal
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || e.isComposing) return;
+  if (openMenuSessionId) return closeSessionMenu();
+  if (drawerWorker) return closeAgentDrawer();
+  if (!drawerFile) return;
+  const unsaved = document.getElementById("file-editor").value !== drawerFile.saved;
+  if (unsaved && !confirm("Discard unsaved changes?")) return;
+  closeFileDrawer();
+}, true);
 
 document.addEventListener("click", () => {
   if (openMenuSessionId) { openMenuSessionId = null; renderSessions(); }

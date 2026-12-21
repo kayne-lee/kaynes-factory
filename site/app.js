@@ -119,4 +119,8 @@ if (copyBtn) {
   });
 }
 
+if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+  document.querySelector(".teaser-video").play().catch(() => {});
+}
+
 renderStage("intake");

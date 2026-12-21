@@ -703,6 +703,10 @@ details.thinking-box summary { cursor: pointer; color: var(--ink-3); font-weight
 
 .toast.show { opacity: 1; }
 
+@media (prefers-reduced-motion: reduce) {
+  *, *::before { animation: none !important; transition: none !important; }
+}
+
 @media (max-width: 980px) {
   .grid { grid-template-columns: 190px 1fr; }
   .inspector { display: none; }
