@@ -521,8 +521,7 @@ async function startIntakeFlow(initialPrompt) {
 
 async function sendChat(overrideText = null, isAutoResume = false, skipIntake = false) {
   const hasOverride = typeof overrideText === "string";
-  const sendBtn = document.getElementById("send-chat-btn");
-  if (chatStreaming && chatAbort && !hasOverride) { chatAbort.abort(); return; }
+  if (chatStreaming && !hasOverride) { notify("The Orchestrator is still running. Use Stop all to stop it."); return; }
   if (intakePending) { notify("Answer or skip the clarifying questions first"); return; }
   if (state.active_coordinator && state.active_coordinator !== currentSessionId) {
     notify("Another Orchestrator session is already running");
@@ -548,9 +547,6 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
   chatStreaming = true;
   chatAbort = new AbortController();
   updateRunBanner();
-  sendBtn.textContent = "Stop";
-  sendBtn.classList.remove("primary");
-  sendBtn.classList.add("danger");
   document.getElementById("chat-empty").classList.add("hidden");
 
   // Clearing the chat or switching sessions replaces chatHistory, so this run must not touch the new one.
@@ -730,11 +726,9 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
     clearInterval(tick);
     chatStreaming = false;
     chatAbort = null;
-    sendBtn.textContent = "Send";
-    sendBtn.classList.remove("danger");
-    sendBtn.classList.add("primary");
     renderSessions();
     updateRunBanner();
+    fetchState();
   }
   if (shouldAutoResume) {
     const len = history.length;
@@ -816,16 +810,15 @@ function updateRunBanner() {
   const banner = document.getElementById("run-banner");
   const text = document.getElementById("run-banner-text");
   const running = getSessionRunningWorkers();
-  const orchActive = chatStreaming || state.active_coordinator === currentSessionId;
-  if (!orchActive && !running.length) {
-    banner.classList.add("hidden");
-    return;
-  }
+  const orchActive = chatStreaming || (currentSessionId && state.active_coordinator === currentSessionId);
+  // "Stop all" is the only stop control, so Send steps aside while the Orchestrator runs.
+  document.getElementById("send-chat-btn").classList.toggle("hidden", Boolean(orchActive));
+  banner.classList.toggle("hidden", !orchActive && !running.length);
+  if (document.activeElement?.closest(".hidden")) document.getElementById("chat-input").focus();
   const parts = [];
   if (orchActive) parts.push("Orchestrator active");
   if (running.length) parts.push(`${running.length} subagent${running.length === 1 ? "" : "s"} running`);
   text.textContent = parts.join(" | ");
-  banner.classList.remove("hidden");
 }
 
 function renderAgentCards() {
