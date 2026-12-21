@@ -31,7 +31,7 @@ A sandboxed public "agent house" for running local AI agent swarms (OpenCode + O
    ./swarm/spawn.sh exp-1 --mode overnight
    ```
 
-3. **Optional local web studio (painting theme, localhost only):**
+3. **Optional local web command center (Chat + live worker terminals + swarm graph, localhost only):**
    ```bash
    ./swarm/ui.sh
    # Opens at http://127.0.0.1:8787 (0 MB RAM when not running)
