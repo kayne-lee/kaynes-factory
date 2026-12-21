@@ -5,14 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="factory-token" content="__FACTORY_TOKEN__">
   <title>Kayne's Factory</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
-  <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
+  <link rel="stylesheet" href="/static/vendor/xterm.css">
+  <script src="/static/vendor/xterm.js"></script>
+  <script src="/static/vendor/xterm-addon-fit.js"></script>
+  <script src="/static/vendor/marked.min.js"></script>
+  <script src="/static/vendor/purify.min.js"></script>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -104,7 +101,7 @@
   </div>
 
   <!-- Subagent detail drawer -->
-  <aside class="drawer" id="agent-drawer" aria-label="Subagent details">
+  <aside class="drawer" id="agent-drawer" aria-label="Subagent details" inert>
     <div class="drawer-head">
       <div class="drawer-title">
         <span class="dot" id="drawer-dot"></span>
@@ -149,7 +146,7 @@
   </aside>
 
   <!-- File reader / editor drawer -->
-  <aside class="drawer" id="file-drawer" aria-label="File viewer">
+  <aside class="drawer" id="file-drawer" aria-label="File viewer" inert>
     <div class="drawer-head">
       <div class="drawer-title">
         <span class="truncate" id="file-drawer-title">file.md</span>
@@ -162,6 +159,7 @@
       </div>
     </div>
     <div class="drawer-body">
+      <div id="file-note" class="drawer-note hidden" role="status"></div>
       <div id="file-preview" class="md-body"></div>
       <textarea id="file-editor" class="drawer-box mono hidden" style="flex:1; max-height:none; resize:none;" spellcheck="false"></textarea>
     </div>

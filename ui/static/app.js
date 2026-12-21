@@ -67,6 +67,21 @@ function renderMarkdownInto(el, raw) {
   }
 }
 
+// Rebuild an element only when its data changed, keeping keyboard focus on the same item.
+function rebuild(box, data, build) {
+  const sig = JSON.stringify(data);
+  if (box.dataSig === sig) return;
+  box.dataSig = sig;
+  const key = box.contains(document.activeElement) && document.activeElement.dataset.key;
+  box.innerHTML = "";
+  build();
+  if (key) (findKey(key, box) || box.querySelector("[data-key]"))?.focus({ preventScroll: true });
+}
+
+function findKey(key, root = document) {
+  return [...root.querySelectorAll("[data-key]")].find(el => el.dataset.key === key);
+}
+
 function setMode(next) {
   mode = next;
   document.getElementById("mode-light").classList.toggle("active", mode === "light");
@@ -122,19 +137,16 @@ async function deleteSessionById(id) {
   try {
     const res = await apiPost("/api/sessions/delete", { id });
     sessions = sessions.filter(s => s.id !== id);
-    if (!sessions.length) {
-      const fresh = makeSession("New orchestrator", []);
-      sessions = [fresh];
-      currentSessionId = fresh.id;
-    } else if (currentSessionId === id) {
-      currentSessionId = sessions[0].id;
+    if (currentSessionId === id) {
+      if (!sessions.length) sessions = [makeSession("New orchestrator", [])];
+      const cur = sessions[0];
+      currentSessionId = cur.id;
+      chatHistory = [...(cur.messages || [])];
+      document.getElementById("session-crumb").textContent = cur.title;
+      renderChatMessages();
     }
-    const cur = currentSession();
-    chatHistory = [...(cur.messages || [])];
-    document.getElementById("session-crumb").textContent = cur.title;
     try { localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions })); } catch {}
     renderSessions();
-    renderChatMessages();
     fetchState();
     const extra = (res.removed_artifacts?.length || 0) + (res.removed_workers?.length || 0);
     notify(extra ? `Deleted session and ${extra} tied items` : "Deleted session");
@@ -189,20 +201,21 @@ function persistChat(syncToGithub = false) {
 
 function renderSessions() {
   const list = document.getElementById("sessions-list");
-  list.innerHTML = "";
-  for (const s of sessions) {
+  const isRunning = (s) => (chatStreaming && s.id === currentSessionId) || state.active_coordinator === s.id;
+  const data = [currentSessionId, openMenuSessionId, sessions.map(s => [s.id, s.title, isRunning(s)])];
+  rebuild(list, data, () => sessions.forEach(s => {
     const row = document.createElement("div");
     row.className = "session-row" + (s.id === currentSessionId ? " active" : "");
 
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "session-item";
+    btn.dataset.key = `session:${s.id}`;
     const title = document.createElement("span");
     title.className = "truncate";
     title.textContent = s.title;
-    const isRun = (chatStreaming && s.id === currentSessionId) || state.active_coordinator === s.id;
     btn.appendChild(title);
-    if (isRun) {
+    if (isRunning(s)) {
       const dot = document.createElement("span");
       dot.className = "dot pulsing";
       btn.appendChild(dot);
@@ -213,7 +226,9 @@ function renderSessions() {
     menuBtn.type = "button";
     menuBtn.className = "session-menu-btn";
     menuBtn.title = "Session options";
+    menuBtn.dataset.key = `menu:${s.id}`;
     menuBtn.setAttribute("aria-label", `Options for ${s.title}`);
+    menuBtn.setAttribute("aria-expanded", String(openMenuSessionId === s.id));
     menuBtn.textContent = "...";
     menuBtn.onclick = (e) => {
       e.stopPropagation();
@@ -230,21 +245,30 @@ function renderSessions() {
 
       const renBtn = document.createElement("button");
       renBtn.type = "button";
+      renBtn.dataset.key = `rename:${s.id}`;
       renBtn.textContent = "Rename";
-      renBtn.onclick = () => { openMenuSessionId = null; renderSessions(); renameSessionById(s.id); };
+      renBtn.onclick = () => { closeSessionMenu(); renameSessionById(s.id); };
 
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "danger";
+      delBtn.dataset.key = `delete:${s.id}`;
       delBtn.textContent = "Delete";
-      delBtn.onclick = () => { openMenuSessionId = null; renderSessions(); deleteSessionById(s.id); };
+      delBtn.onclick = () => { closeSessionMenu(); deleteSessionById(s.id); };
 
       pop.append(renBtn, delBtn);
       row.appendChild(pop);
     }
 
     list.appendChild(row);
-  }
+  }));
+}
+
+function closeSessionMenu() {
+  const key = `menu:${openMenuSessionId}`;
+  openMenuSessionId = null;
+  renderSessions();
+  findKey(key)?.focus();
 }
 
 function switchSession(id) {
@@ -401,7 +425,8 @@ function appendChatBubble(role, text) {
 async function startIntakeFlow(initialPrompt) {
   const cur = currentSession();
   if (!cur || intakePending || chatStreaming) return;
-  intakePending = true;
+  // Clearing, switching or starting a session resets this, so late questions can't land in another chat.
+  const mine = intakePending = {};
   document.getElementById("chat-empty").classList.add("hidden");
   const col = document.getElementById("chat-col");
 
@@ -423,6 +448,7 @@ async function startIntakeFlow(initialPrompt) {
   } catch {
     questions = [];
   }
+  if (intakePending !== mine) return;
 
   if (!questions.length) {
     card.remove();
@@ -524,8 +550,7 @@ async function startIntakeFlow(initialPrompt) {
 
 async function sendChat(overrideText = null, isAutoResume = false, skipIntake = false) {
   const hasOverride = typeof overrideText === "string";
-  const sendBtn = document.getElementById("send-chat-btn");
-  if (chatStreaming && chatAbort && !hasOverride) { chatAbort.abort(); return; }
+  if (chatStreaming && !hasOverride) { notify("The Orchestrator is still running. Use Stop all to stop it."); return; }
   if (intakePending) { notify("Answer or skip the clarifying questions first"); return; }
   if (state.active_coordinator && state.active_coordinator !== currentSessionId) {
     notify("Another Orchestrator session is already running");
@@ -551,12 +576,17 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
   chatStreaming = true;
   chatAbort = new AbortController();
   updateRunBanner();
-  sendBtn.textContent = "Stop";
-  sendBtn.classList.remove("primary");
-  sendBtn.classList.add("danger");
   document.getElementById("chat-empty").classList.add("hidden");
 
-  chatHistory.push({ role: "user", content: text });
+  // Clearing the chat or switching sessions replaces chatHistory, so this run must not touch the new one.
+  const history = chatHistory;
+  const finish = (reply, sync = false) => {
+    if (chatHistory !== history) return;
+    if (reply) history.push(reply);
+    else history.pop();
+    persistChat(sync);
+  };
+  history.push({ role: "user", content: text });
   persistChat();
   appendChatBubble("user", text);
   const slot = appendChatBubble("assistant", "");
@@ -586,8 +616,7 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
       slot.body.textContent = errData.detail || errData.error || `Request failed (${res.status})`;
       slot.dot.classList.remove("pulsing");
       slot.statusText.textContent = "Error";
-      chatHistory.pop();
-      persistChat();
+      finish(null);
       return;
     }
     const reader = res.body.getReader();
@@ -645,8 +674,8 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
         slot.statusFeed.appendChild(row);
         // Checkpoint in-progress updates to disk so restarts never lose state
         const s = currentSession();
-        if (s) {
-          const snap = [...chatHistory, { role: "assistant", content: full, updates: slot.updates }].slice(-60);
+        if (s && chatHistory === history) {
+          const snap = [...history, { role: "assistant", content: full, updates: slot.updates }].slice(-60);
           apiPost("/api/sessions", { id: s.id, title: s.title, messages: snap }).catch(() => {});
         }
         maybeScrollChat();
@@ -693,24 +722,20 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
     slot.dot.classList.remove("pulsing");
     if (hadError) {
       slot.statusText.textContent = "Error";
-      chatHistory.pop();
-      persistChat(false);
+      finish(null);
     } else if (doneReason === "length") {
       slot.statusText.textContent = `Truncated (${totalSecs}s)${evalStats}`;
-      chatHistory.push({ role: "assistant", content: full, updates: slot.updates });
-      persistChat(true);
+      finish({ role: "assistant", content: full, updates: slot.updates }, true);
     } else {
       slot.statusText.textContent = `Done in ${totalSecs}s${evalStats}`;
-      chatHistory.push({ role: "assistant", content: full, updates: slot.updates });
-      persistChat(true);
+      finish({ role: "assistant", content: full, updates: slot.updates }, true);
     }
   } catch (err) {
     slot.dot.classList.remove("pulsing");
     if (err.name === "AbortError") {
       slot.statusText.textContent = "Stopped";
-      if (slot.rawText || slot.updates.length) chatHistory.push({ role: "assistant", content: slot.rawText, updates: slot.updates });
-      else chatHistory.pop();
-      persistChat();
+      const partial = slot.rawText || slot.updates.length;
+      finish(partial ? { role: "assistant", content: slot.rawText, updates: slot.updates } : null);
     } else {
       slot.statusText.textContent = "Reconnecting";
       const note = `Connection interrupted (${err.message}). Keeping progress and attempting to resume...`;
@@ -720,8 +745,7 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
       row.className = "status-item";
       row.textContent = note;
       slot.statusFeed.appendChild(row);
-      chatHistory.push({ role: "assistant", content: slot.rawText || "", updates: slot.updates });
-      persistChat(false);
+      finish({ role: "assistant", content: slot.rawText || "", updates: slot.updates });
       if (autoResumeCount < 3) {
         autoResumeCount += 1;
         shouldAutoResume = true;
@@ -731,19 +755,22 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
     clearInterval(tick);
     chatStreaming = false;
     chatAbort = null;
-    sendBtn.textContent = "Send";
-    sendBtn.classList.remove("danger");
-    sendBtn.classList.add("primary");
     renderSessions();
     updateRunBanner();
+    fetchState();
   }
   if (shouldAutoResume) {
+    const len = history.length;
+    // Resume only if this same chat is still open and nobody has written in it since.
+    const moved = () => chatHistory !== history || history.length !== len;
     for (let i = 0; i < 6; i++) {
       await new Promise(r => setTimeout(r, 2500));
+      if (moved()) return;
       try {
         const stRes = await fetch("/api/state");
         if (stRes.ok) {
           const st = await stRes.json();
+          if (moved()) return;
           if (!st.active_coordinator) {
             sendChat("Connection was briefly interrupted. Check list_workers and BOARD.md first so you do not duplicate work, then pick up right where you left off and continue until finished.", true);
             return;
@@ -757,11 +784,14 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
 
 // State polling & Right Inspector
 async function fetchState() {
+  const sid = currentSessionId;
+  const q = `?session_id=${encodeURIComponent(sid || "")}`;
   try {
-    const q = currentSessionId ? `?session_id=${encodeURIComponent(currentSessionId)}` : "";
     const res = await fetch(`/api/state${q}`);
     if (!res.ok) return;
-    state = await res.json();
+    const next = await res.json();
+    if (sid !== currentSessionId) return;
+    state = next;
   } catch { return; }
 
   const sel = document.getElementById("model-select");
@@ -776,19 +806,15 @@ async function fetchState() {
   }
 
   try {
-    const sRes = await fetch("/api/sessions");
+    const sRes = await fetch(`/api/sessions${q}`);
     if (sRes.ok) {
       const sData = await sRes.json();
-      if (Array.isArray(sData.sessions)) {
-        const byId = new Map(sData.sessions.map(x => [x.id, x]));
-        for (const s of sessions) {
-          const disk = byId.get(s.id);
-          if (disk) {
-            s.workers = disk.workers || [];
-            s.completed_workers = disk.completed_workers || [];
-            s.intake_done = Boolean(disk.intake_done);
-          }
-        }
+      const disk = sData.sessions?.[0];
+      const s = sessions.find(x => x.id === sid);
+      if (disk && s) {
+        s.workers = disk.workers || [];
+        s.completed_workers = disk.completed_workers || [];
+        s.intake_done = Boolean(disk.intake_done);
       }
     }
   } catch {}
@@ -812,21 +838,19 @@ function updateRunBanner() {
   const banner = document.getElementById("run-banner");
   const text = document.getElementById("run-banner-text");
   const running = getSessionRunningWorkers();
-  const orchActive = chatStreaming || state.active_coordinator === currentSessionId;
-  if (!orchActive && !running.length) {
-    banner.classList.add("hidden");
-    return;
-  }
+  const orchActive = chatStreaming || (currentSessionId && state.active_coordinator === currentSessionId);
+  // "Stop all" is the only stop control, so Send steps aside while the Orchestrator runs.
+  document.getElementById("send-chat-btn").classList.toggle("hidden", Boolean(orchActive));
+  banner.classList.toggle("hidden", !orchActive && !running.length);
+  if (document.activeElement?.closest(".hidden")) document.getElementById("chat-input").focus();
   const parts = [];
   if (orchActive) parts.push("Orchestrator active");
   if (running.length) parts.push(`${running.length} subagent${running.length === 1 ? "" : "s"} running`);
   text.textContent = parts.join(" | ");
-  banner.classList.remove("hidden");
 }
 
 function renderAgentCards() {
   const box = document.getElementById("agent-cards");
-  box.innerHTML = "";
   const cur = currentSession();
   const owned = new Set((cur && cur.workers) || []);
   const completedDisk = (cur && cur.completed_workers) || [];
@@ -861,6 +885,10 @@ function renderAgentCards() {
   const runningList = [...runningMap.values()].sort((a, b) => a.name.localeCompare(b.name));
   const completedList = [...completedMap.values()].sort((a, b) => (b.finished_at || 0) - (a.finished_at || 0));
 
+  rebuild(box, [runningList, completedList], () => buildAgentCards(box, runningList, completedList));
+}
+
+function buildAgentCards(box, runningList, completedList) {
   if (!runningList.length && !completedList.length) {
     const p = document.createElement("div");
     p.style.color = "var(--ink-3)";
@@ -880,6 +908,7 @@ function renderAgentCards() {
       const card = document.createElement("button");
       card.type = "button";
       card.className = "agent-card";
+      card.dataset.key = `agent:${item.name}`;
       card.onclick = () => openAgentDrawer(item.name);
 
       const top = document.createElement("div");
@@ -921,6 +950,7 @@ function renderAgentCards() {
       const card = document.createElement("button");
       card.type = "button";
       card.className = "agent-card";
+      card.dataset.key = `agent:${c.name}`;
       card.onclick = () => openAgentDrawer(c.name);
 
       const top = document.createElement("div");
@@ -953,8 +983,11 @@ function renderAgentCards() {
 
 function renderFilesList() {
   const box = document.getElementById("files-list");
-  box.innerHTML = "";
   const files = Array.isArray(state.files) ? state.files : [];
+  rebuild(box, files, () => buildFilesList(box, files));
+}
+
+function buildFilesList(box, files) {
   if (!files.length) {
     const p = document.createElement("div");
     p.style.color = "var(--ink-3)";
@@ -967,6 +1000,7 @@ function renderFilesList() {
     const card = document.createElement("button");
     card.type = "button";
     card.className = "file-card";
+    card.dataset.key = `file:${path}`;
     card.onclick = () => openFileDrawer(path);
     const top = document.createElement("div");
     top.className = "agent-row";
@@ -987,10 +1021,35 @@ async function loadBoard() {
     const q = currentSessionId ? `?session_id=${encodeURIComponent(currentSessionId)}` : "";
     const res = await fetch(`/api/board${q}`);
     const data = await res.json();
-    renderMarkdownInto(box, data.content || "No messages for this session yet. The Orchestrator and its subagents post updates here.");
+    const text = data.content || "No messages for this session yet. The Orchestrator and its subagents post updates here.";
+    rebuild(box, text, () => renderMarkdownInto(box, text));
   } catch {
-    box.textContent = "Unable to load message board.";
+    rebuild(box, null, () => { box.textContent = "Unable to load message board."; });
   }
+}
+
+// Drawers: closed ones are inert, focus moves in on open and back to the opener on close
+let drawerOpener = null;
+
+function showDrawer(id, closeBtnId) {
+  const el = document.getElementById(id);
+  if (!el.contains(document.activeElement)) drawerOpener = document.activeElement;
+  el.inert = false;
+  el.classList.add("open");
+  document.getElementById(closeBtnId).focus({ preventScroll: true });
+}
+
+function hideDrawer(id) {
+  const el = document.getElementById(id);
+  const hadFocus = el.contains(document.activeElement);
+  el.classList.remove("open");
+  el.inert = true;
+  if (!hadFocus) return;
+  // The opener may have been rebuilt or hidden since.
+  const key = drawerOpener?.dataset.key;
+  const back = drawerOpener?.isConnected ? drawerOpener : key && findKey(key);
+  if (back) back.focus();
+  if (!back || document.activeElement !== back) document.getElementById("chat-input").focus();
 }
 
 // Subagent Drawer
@@ -1010,13 +1069,13 @@ function openAgentDrawer(name) {
   drawerWorker = name;
   setDrawerTab("info");
   renderAgentDrawer(name);
-  document.getElementById("agent-drawer").classList.add("open");
+  showDrawer("agent-drawer", "drawer-close");
 }
 
 function closeAgentDrawer() {
   drawerWorker = null;
   if (termWs) { try { termWs.close(); } catch {} termWs = null; }
-  document.getElementById("agent-drawer").classList.remove("open");
+  hideDrawer("agent-drawer");
 }
 
 function renderAgentDrawer(name) {
@@ -1040,27 +1099,23 @@ function renderAgentDrawer(name) {
   document.getElementById("drawer-task").textContent = (sess && sess.task) || (comp && comp.task) || (w && w.subject) || "No task description recorded.";
 
   const evBox = document.getElementById("drawer-events");
-  evBox.innerHTML = "";
-  const events = (sess && sess.events && sess.events.length) ? sess.events : ((comp && comp.events) || []);
-  if (!events.length) {
-    const empty = document.createElement("div");
-    empty.className = "drawer-event";
-    empty.textContent = (sess && sess.last_event) || (comp && comp.summary) || "Waiting for first activity update...";
-    evBox.appendChild(empty);
-  } else {
+  let events = (sess && sess.events && sess.events.length) ? sess.events : ((comp && comp.events) || []);
+  if (!events.length) events = [(sess && sess.last_event) || (comp && comp.summary) || "Waiting for first activity update..."];
+  rebuild(evBox, events, () => {
     for (const ev of events) {
       const item = document.createElement("div");
       item.className = "drawer-event";
       item.textContent = ev;
       evBox.appendChild(item);
     }
-  }
+  });
 
   const outText = (sess && sess.final_output) || (comp && comp.summary) || "";
   const outSec = document.getElementById("drawer-output-sec");
   if (outText) {
     outSec.classList.remove("hidden");
-    renderMarkdownInto(document.getElementById("drawer-output"), outText);
+    const outBox = document.getElementById("drawer-output");
+    rebuild(outBox, outText, () => renderMarkdownInto(outBox, outText));
   } else {
     outSec.classList.add("hidden");
   }
@@ -1075,11 +1130,15 @@ function renderAgentDrawer(name) {
   }
 
   const foot = document.getElementById("drawer-actions");
-  foot.innerHTML = "";
+  rebuild(foot, [name, Boolean(isRun), Boolean(w)], () => buildDrawerActions(foot, name, isRun, w));
+}
+
+function buildDrawerActions(foot, name, isRun, w) {
   if (isRun) {
     const stopBtn = document.createElement("button");
     stopBtn.type = "button";
     stopBtn.className = "btn danger sm";
+    stopBtn.dataset.key = "stop";
     stopBtn.textContent = "Stop";
     stopBtn.onclick = async () => {
       try { const d = await apiPost("/api/workers/stop", { worker: name }); notify(d.message); fetchState(); }
@@ -1091,6 +1150,7 @@ function renderAgentDrawer(name) {
     const mergeBtn = document.createElement("button");
     mergeBtn.type = "button";
     mergeBtn.className = "btn primary sm";
+    mergeBtn.dataset.key = "merge";
     mergeBtn.textContent = "Merge into main";
     mergeBtn.onclick = async () => {
       try { const d = await apiPost("/api/merge", { worker: name, session_id: currentSessionId }); notify(d.message); fetchState(); }
@@ -1099,6 +1159,7 @@ function renderAgentDrawer(name) {
     const cleanBtn = document.createElement("button");
     cleanBtn.type = "button";
     cleanBtn.className = "btn sm";
+    cleanBtn.dataset.key = "clean";
     cleanBtn.textContent = "Clean up";
     cleanBtn.onclick = async () => {
       try { const d = await apiPost("/api/cleanup", { worker: name, force: false }); notify(d.message); closeAgentDrawer(); fetchState(); }
@@ -1172,27 +1233,45 @@ async function loadDrawerDiff(worker) {
 // File Drawer
 async function openFileDrawer(path) {
   closeAgentDrawer();
-  drawerFile = { path };
+  const file = drawerFile = { path, saved: "" };
   fileEditing = false;
+  const preview = document.getElementById("file-preview");
+  const note = document.getElementById("file-note");
+  // Saving overwrites the whole file, so editing stays off until all of it has loaded.
+  document.getElementById("file-edit-toggle").disabled = true;
+  document.getElementById("file-editor").value = "";
+  preview.textContent = "Loading...";
+  note.classList.add("hidden");
   document.getElementById("file-drawer-title").textContent = path;
   document.getElementById("file-edit-toggle").textContent = "Edit";
   document.getElementById("file-save-btn").classList.add("hidden");
   document.getElementById("file-editor").classList.add("hidden");
-  document.getElementById("file-preview").classList.remove("hidden");
-  document.getElementById("file-drawer").classList.add("open");
+  preview.classList.remove("hidden");
+  showDrawer("file-drawer", "file-drawer-close");
+  let problem = "";
   try {
     const res = await fetch(`/api/file?session_id=${encodeURIComponent(currentSessionId || "")}&path=${encodeURIComponent(path)}`);
     const data = await res.json();
-    document.getElementById("file-editor").value = data.content || "";
-    renderMarkdownInto(document.getElementById("file-preview"), data.content || data.detail || "");
-  } catch {
-    document.getElementById("file-preview").textContent = "Unable to read file.";
+    if (drawerFile !== file) return;
+    if (!res.ok) throw new Error(data.detail);
+    document.getElementById("file-editor").value = data.content;
+    file.saved = document.getElementById("file-editor").value;
+    renderMarkdownInto(preview, data.content);
+    if (data.lossy) problem = "Editing is off: this file is not UTF-8 text, so saving would damage it.";
+    if (data.truncated) problem = "Editing is off: this file is too large, so only the first part is shown.";
+  } catch (err) {
+    if (drawerFile !== file) return;
+    preview.textContent = err.message || "Unable to read file.";
+    problem = "Editing is off: this file did not load.";
   }
+  document.getElementById("file-edit-toggle").disabled = Boolean(problem);
+  note.textContent = problem;
+  note.classList.toggle("hidden", !problem);
 }
 
 function closeFileDrawer() {
   drawerFile = null;
-  document.getElementById("file-drawer").classList.remove("open");
+  hideDrawer("file-drawer");
 }
 
 // Wire events
@@ -1248,6 +1327,7 @@ document.getElementById("sync-btn").onclick = async () => {
 
 document.getElementById("clear-chat-btn").onclick = () => {
   if (chatStreaming && chatAbort) chatAbort.abort();
+  intakePending = false;
   chatHistory = [];
   persistChat();
   renderChatMessages();
@@ -1310,17 +1390,40 @@ document.getElementById("file-edit-toggle").onclick = () => {
 };
 document.getElementById("file-save-btn").onclick = async () => {
   if (!drawerFile) return;
+  const file = drawerFile;
+  const content = document.getElementById("file-editor").value;
   try {
-    const d = await apiPost("/api/file", { session_id: currentSessionId, path: drawerFile.path, content: document.getElementById("file-editor").value });
+    const d = await apiPost("/api/file", { session_id: currentSessionId, path: file.path, content });
+    file.saved = content;
     notify(d.message || "Saved");
     fetchState();
   } catch (err) { notify(err.message); }
 };
 
+// Capture phase, so Escape also gets out of the terminal
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || e.isComposing) return;
+  if (openMenuSessionId) return closeSessionMenu();
+  if (drawerWorker) return closeAgentDrawer();
+  if (!drawerFile) return;
+  const unsaved = document.getElementById("file-editor").value !== drawerFile.saved;
+  if (unsaved && !confirm("Discard unsaved changes?")) return;
+  closeFileDrawer();
+}, true);
+
 document.addEventListener("click", () => {
   if (openMenuSessionId) { openMenuSessionId = null; renderSessions(); }
 });
 
-restoreChat();
-fetchState();
-setInterval(fetchState, 4000);
+// Refresh every 4s while something runs, every 16s when idle, and not at all while the tab is hidden.
+let idleTicks = 0;
+function pollTick() {
+  if (document.hidden) return;
+  const busy = chatStreaming || state.active_coordinator || state.live_sessions.some(s => s.status === "running");
+  idleTicks = busy ? 0 : idleTicks + 1;
+  if (idleTicks % 4 === 0) fetchState();
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) fetchState(); });
+
+restoreChat().then(fetchState);
+setInterval(pollTick, 4000);

@@ -103,9 +103,9 @@ async def security_middleware(request: Request, call_next):
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; "
-        "font-src 'self' https://fonts.gstatic.com; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self'; "
         "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
         "frame-ancestors 'none'"
     )
@@ -146,8 +146,10 @@ def get_file(session_id: str = "", path: str = ""):
     except OSError:
         raise HTTPException(status_code=500, detail="Unable to read file")
     truncated = len(raw) > MAX_FILE_BYTES
-    content = raw[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
-    return {"session_id": session_id, "path": path, "content": content, "truncated": truncated}
+    raw = raw[:MAX_FILE_BYTES]
+    content = raw.decode("utf-8", errors="replace")
+    lossy = content.encode("utf-8") != raw
+    return {"session_id": session_id, "path": path, "content": content, "truncated": truncated, "lossy": lossy}
 
 
 @app.post("/api/file")
@@ -173,8 +175,12 @@ async def save_file(request: Request):
 
 
 @app.get("/api/sessions")
-def get_sessions_api():
-    return {"sessions": list_disk_sessions(), "can_sync": is_private_vault()}
+def get_sessions_api(session_id: str = ""):
+    sessions = list_disk_sessions()
+    if session_id:
+        # The UI polls this for one session's workers, so leave the chat history out.
+        sessions = [{k: v for k, v in s.items() if k != "messages"} for s in sessions if s["id"] == session_id]
+    return {"sessions": sessions, "can_sync": is_private_vault()}
 
 
 @app.post("/api/sessions")

@@ -32,6 +32,9 @@ jobs:
       - name: Run Command Center UI, API, and security tests
         run: bash tests/test_ui.sh
 
+      - name: Run UI logic tests
+        run: node tests/test_ui_logic.mjs
+
       - name: Run eval harness self-check
         run: bash tests/test_evals.sh
 

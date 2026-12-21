@@ -68,7 +68,7 @@ const STAGES = {
         <div class="demo-feed-row"><span class="signal-dot"></span><span>Synced to private GitHub repo and unloaded Ollama RAM.</span></div>
       </div>
       <div style="color:var(--ink);font-size:13px;">
-        <strong>Key finding:</strong> Wave pipelines with a shared board cut token overhead by 62% vs peer-to-peer meshes on single-GPU Apple Silicon while eliminating circular loops. Full memo saved in <code>swarm-topology-benchmark.md</code>.
+        <strong>Sample summary:</strong> This is where the Orchestrator reports what its subagents found. Full memo saved in <code>swarm-topology-benchmark.md</code>.
       </div>
     `,
     right: `
@@ -117,6 +117,10 @@ if (copyBtn) {
       copyBtn.textContent = "Select to copy";
     }
   });
+}
+
+if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+  document.querySelector(".teaser-video").play().catch(() => {});
 }
 
 renderStage("intake");
