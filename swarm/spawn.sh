@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <worker-name> [--model <model>] [--native] [--exec \"<cmd>\"]" >&2
+  echo "Usage: $0 <worker-name> [--mode light|overnight] [--model <model>] [--native] [--exec \"<cmd>\"]" >&2
   exit 1
 }
 
@@ -10,14 +10,20 @@ usage() {
 WORKER="$1"
 shift
 
-MODEL="ollama/huihui_ai/qwen3-coder-abliterated:30b"
+MODE="light"
+MODEL=""
 NATIVE=0
 EXEC_CMD=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --model)
+    --mode)
       [[ $# -lt 2 ]] && usage
+      MODE="$2"
+      shift 2
+      ;;
+    --model)
+      [[ $# -lt 2 || -z "$2" ]] && { echo "ERROR: --model requires a non-empty value" >&2; exit 1; }
       MODEL="$2"
       shift 2
       ;;
@@ -40,6 +46,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$MODE" in
+  light)
+    DEFAULT_MODEL="ollama/huihui_ai/qwen3.5-abliterated:9b"
+    ;;
+  overnight)
+    DEFAULT_MODEL="ollama/huihui_ai/qwen3-coder-abliterated:30b"
+    ;;
+  *)
+    echo "ERROR: --mode must be 'light' or 'overnight' (got '$MODE')" >&2
+    exit 1
+    ;;
+esac
 if ! LC_ALL=C bash -c '[[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]' _ "$WORKER"; then
   echo "ERROR: worker name must match ^[a-z0-9][a-z0-9_-]{0,31}$ (got '$WORKER')" >&2
   exit 1
@@ -50,6 +68,10 @@ if [[ "$NATIVE" -eq 0 ]]; then
     echo "ERROR: --exec is only supported with --native." >&2
     exit 1
   fi
+  if [[ -n "$MODEL" ]]; then
+    echo "ERROR: --model is only forwarded in --native mode (in sbx, pick the model inside OpenCode with /models)." >&2
+    exit 1
+  fi
   if ! command -v sbx >/dev/null 2>&1; then
     echo "ERROR: Docker Sandboxes ('sbx') not found." >&2
     echo "Install it with: brew trust docker/tap && brew install docker/tap/sbx && sbx login" >&2
@@ -57,6 +79,8 @@ if [[ "$NATIVE" -eq 0 ]]; then
     exit 1
   fi
 fi
+
+MODEL="${MODEL:-$DEFAULT_MODEL}"
 
 COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
 MAIN_ROOT="$(dirname "$COMMON_DIR")"
@@ -73,9 +97,15 @@ mkdir -p "$MAIN_ROOT/.worktrees"
 git -C "$MAIN_ROOT" worktree add -q "$WORKTREE_DIR" -b "$BRANCH"
 
 if [[ "$NATIVE" -eq 0 ]]; then
-  echo "Launching worker '$WORKER' in Docker sbx microVM ($WORKTREE_DIR)..."
+  SBX_CMD=(sbx run --name "$WORKER" sbx/opencode:latest "$WORKTREE_DIR")
+  if [[ "$MODE" == "light" ]]; then
+    SBX_CMD=(nice -n 10 "${SBX_CMD[@]}")
+  elif [[ "$MODE" == "overnight" ]] && command -v caffeinate >/dev/null 2>&1; then
+    SBX_CMD=(caffeinate -i "${SBX_CMD[@]}")
+  fi
+  echo "Launching worker '$WORKER' in Docker sbx microVM ($WORKTREE_DIR, mode: $MODE)..."
   cd "$WORKTREE_DIR"
-  exec sbx run --name "$WORKER" sbx/opencode:latest "$WORKTREE_DIR"
+  exec "${SBX_CMD[@]}"
 fi
 
 # --native: macOS Seatbelt (sandbox-exec) zero-RAM jail
@@ -161,17 +191,26 @@ CLEAN_ENV=(
   "GIT_CONFIG_COUNT=1"
   "GIT_CONFIG_KEY_0=commit.gpgsign"
   "GIT_CONFIG_VALUE_0=false"
+  "FACTORY_MODE=$MODE"
+  "FACTORY_MODEL=$MODEL"
 )
+
+RUN_CMD=(env -i "${CLEAN_ENV[@]}")
+if [[ "$MODE" == "light" ]]; then
+  RUN_CMD=(nice -n 10 "${RUN_CMD[@]}")
+elif [[ "$MODE" == "overnight" ]] && command -v caffeinate >/dev/null 2>&1; then
+  RUN_CMD=(caffeinate -i "${RUN_CMD[@]}")
+fi
 
 cd "$WORKTREE_DIR"
 if [[ -n "$EXEC_CMD" ]]; then
-  env -i "${CLEAN_ENV[@]}" sandbox-exec -f "$PROFILE" /bin/bash -c "$EXEC_CMD"
+  "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" /bin/bash -c "$EXEC_CMD"
 else
   OPENCODE_BIN="$(command -v opencode || echo "$HOME/.opencode/bin/opencode")"
   if [[ ! -x "$OPENCODE_BIN" ]]; then
     echo "ERROR: opencode binary not found or not executable at '$OPENCODE_BIN'" >&2
     exit 1
   fi
-  echo "Launching worker '$WORKER' in macOS Seatbelt ($WORKTREE_DIR, model: $MODEL)..."
-  env -i "${CLEAN_ENV[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" -m "$MODEL"
+  echo "Launching worker '$WORKER' in macOS Seatbelt ($WORKTREE_DIR, mode: $MODE, model: $MODEL)..."
+  "${RUN_CMD[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" -m "$MODEL"
 fi
