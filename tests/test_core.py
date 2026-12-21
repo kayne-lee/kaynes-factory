@@ -6,12 +6,14 @@
 """Core logic tests. Uses a throwaway workspace repo and never contacts a real Ollama."""
 
 import asyncio
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -191,6 +193,117 @@ class NoDataLoss(Base):
     def test_workers_see_the_newest_notes(self):
         self.long_board()
         self.assertIn("line78. ", worker.run_tool("read_board", {})["board"])
+
+
+class WorkerLoop(Base):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.multiple(worker, WORKTREE_ROOT=WS, BOARD_PATH="", SHELL_TIMEOUT=1))
+
+    def alive(self, marker):
+        return subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode == 0
+
+    def test_timeout_ends_child_processes(self):
+        res = worker.run_tool("run_shell", {"command": "echo before; sleep 31.4159; true"})
+        self.assertIn("timed out", res["error"])
+        self.assertIn("before", res["stdout"])
+        self.assertFalse(self.alive("^sleep 31.4159"))
+
+    def test_background_processes_end_with_the_worker(self):
+        res = worker.run_tool("run_shell", {"command": "sleep 27.1828 >/dev/null 2>&1 &"})
+        self.assertEqual(res["exit_code"], 0)
+        self.assertTrue(self.alive("^sleep 27.1828"))
+        worker.kill_commands()
+        time.sleep(0.2)
+        self.assertFalse(self.alive("^sleep 27.1828"))
+
+    def test_stop_ends_a_running_command(self):
+        """SIGTERM to the real worker process must also end the command it is running."""
+        code = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import worker, io, json; "
+                "call = {'function': {'name': 'run_shell', 'arguments': {'command': 'sleep 16.1803; true'}}}; "
+                "worker.urllib.request.urlopen = lambda *a, **k: io.BytesIO(json.dumps({'message': {'tool_calls': [call]}, 'done': True}).encode()); "
+                "worker.main()")
+        proc = subprocess.Popen([sys.executable, "-B", "-c", code, os.path.join(ROOT, "swarm"), "m", "t"], cwd=WS, stdout=subprocess.DEVNULL)
+        for _ in range(50):
+            if self.alive("^sleep 16.1803"):
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("command never started")
+        proc.terminate()
+        self.assertEqual(proc.wait(5), 143)
+        time.sleep(0.2)
+        self.assertFalse(self.alive("^sleep 16.1803"))
+
+    def test_long_output_keeps_the_end(self):
+        res = worker.run_tool("run_shell", {"command": "seq 1 5000; echo 3 failed"})
+        self.assertTrue(res["stdout"].endswith("3 failed\n"))
+        self.assertIn("characters cut", res["stdout"])
+        self.assertLess(len(res["stdout"]), 4100)
+
+    def test_long_files_can_be_read_in_parts(self):
+        text = "a" + "\u00e9" * 20000
+        path = write("big.txt", text)
+        got, offset = "", 0
+        while True:
+            part = worker.run_tool("read_file", {"path": "big.txt", "offset": offset})
+            got += part["content"]
+            if not part.get("truncated"):
+                break
+            offset = part["next_offset"]
+        self.assertEqual(got, text)
+        self.assertEqual(worker.read_chunk(path, 10**9)["content"], "")
+
+    def test_absolute_paths(self):
+        self.assertIn("relative path", worker.run_tool("write_file", {"path": "/tmp/t.py", "content": "x"})["error"])
+        self.assertFalse(os.path.exists(os.path.join(WS, "tmp")))
+        self.assertEqual(worker.run_tool("write_file", {"path": f"{WS}/a.py", "content": "x"}), {"ok": True, "path": "a.py"})
+        self.assertEqual(worker.run_tool("write_file", {"path": "/b.py", "content": "x"}), {"ok": True, "path": "b.py"})
+
+    def test_context_stays_in_budget_and_keeps_the_task(self):
+        call = [{"function": {"name": "read_file", "arguments": {"path": "x"}}}]
+        msgs = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "TASK"}]
+        for i in range(40):
+            msgs.append({"role": "assistant", "content": f"turn {i} " + "w" * 1500, "tool_calls": call})
+            msgs += [{"role": "tool", "name": "read_file", "content": c * 24000} for c in "yz"]
+            worker.fit_context(msgs)
+            self.assertLessEqual(sum(map(worker._size, msgs)), worker.MAX_CONTEXT_CHARS)
+        self.assertEqual([m["content"] for m in msgs[:2]], ["SYS", "TASK"])
+        self.assertEqual(msgs[2]["role"], "assistant")
+        self.assertTrue(msgs[-3]["content"].startswith("turn 39"))
+
+    def run_main(self, *chunks):
+        """Run the worker against canned replies; the last one repeats."""
+        sent = []
+
+        def urlopen(req, timeout=0):
+            sent.append(json.loads(req.data))
+            return io.BytesIO(json.dumps({"done": True, **chunks[min(len(sent), len(chunks)) - 1]}).encode())
+
+        with mock.patch.object(worker.urllib.request, "urlopen", urlopen), mock.patch.object(sys, "argv", ["w", "m", "TASK"]), \
+                mock.patch.object(worker.signal, "signal"), mock.patch.object(worker.atexit, "register"), mock.patch("builtins.print"):
+            return worker.main(), sent
+
+    CUT = {"message": {"content": ""}, "done_reason": "length"}
+    TOOL = {"message": {"tool_calls": [{"function": {"name": "list_files", "arguments": {}}}]}}
+
+    def test_cut_off_reply_is_retried_then_fails(self):
+        code, sent = self.run_main(self.CUT)
+        self.assertEqual((code, len(sent)), (1, 4))
+        code, sent = self.run_main(self.CUT, {"message": {"content": "all done"}, "done_reason": "stop"})
+        self.assertEqual((code, len(sent)), (0, 2))
+
+    def test_running_out_of_turns_is_a_failure(self):
+        code, sent = self.run_main(self.TOOL)
+        self.assertEqual((code, len(sent)), (1, 60))
+
+    def test_characters_split_across_reads_survive(self):
+        r, w = os.pipe()
+        os.write(w, b"[Output]\n" + b"a" * 4086 + "\u00e9 ok\n".encode())
+        os.close(w)
+        sess = workers.WorkerSession("u", "light", "m", mock.Mock(pid=2**30, wait=lambda **_: 0), r)
+        sess._thread.join(5)
+        self.assertTrue(sess.output_lines[-1].endswith("a\u00e9 ok"))
 
 
 if __name__ == "__main__":

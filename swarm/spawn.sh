@@ -118,10 +118,17 @@ fi
 
 # --native: macOS Seatbelt (sandbox-exec) zero-RAM jail
 # shortcut: Seatbelt shares the macOS kernel/Mach IPC and is deprecated by Apple; use sbx microVM for untrusted code.
+# A force-killed worker can't clean up after itself, so remove folders whose spawn.sh is gone.
+for stale in "${TMPDIR:-/tmp}"/kaynes-factory-*; do
+  if [[ -f "$stale/spawn.pid" ]] && ! kill -0 -- "$(tr -cd 0-9 < "$stale/spawn.pid")" 2>/dev/null; then
+    rm -rf "$stale"
+  fi
+done
 WORKER_TMP="$(mktemp -d "${TMPDIR:-/tmp}/kaynes-factory-${WORKER}.XXXXXX")"
 trap 'rm -rf "$WORKER_TMP"' EXIT INT TERM
+echo "$$" > "$WORKER_TMP/spawn.pid"
 mkdir -p "$WORKER_TMP/xdg-data" "$WORKER_TMP/xdg-state" "$WORKER_TMP/xdg-cache"
-if [[ -d "$HOME/.cache/opencode" ]]; then
+if [[ -z "$TASK_PROMPT$EXEC_CMD" && -d "$HOME/.cache/opencode" ]]; then
   # APFS copy-on-write clone gives workers installed plugins (ponytail/superpowers) without exposing host opencode.db
   cp -cR "$HOME/.cache/opencode" "$WORKER_TMP/xdg-cache/opencode" 2>/dev/null || cp -R "$HOME/.cache/opencode" "$WORKER_TMP/xdg-cache/opencode"
 fi

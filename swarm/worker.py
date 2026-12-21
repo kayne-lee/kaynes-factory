@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Lightweight headless swarm worker running inside Kayne's Factory Seatbelt jail."""
 
+import atexit
+import codecs
 import datetime
 import fcntl
 import html
@@ -8,6 +10,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -21,6 +24,12 @@ WORKTREE_ROOT = os.path.realpath(os.getcwd())
 BOARD_PATH = os.environ.get("FACTORY_BOARD", "")
 WORKER_NAME = os.environ.get("FACTORY_WORKER", "worker")
 SESSION_ID = os.environ.get("FACTORY_SESSION_ID", "")
+NUM_CTX = 16384
+# shortcut: assumes 3 characters per token and leaves about 4k tokens for the reply; use real token counts if that proves off.
+MAX_CONTEXT_CHARS = 36_000
+READ_LIMIT = 24 * 1024
+SHELL_TIMEOUT = 60
+COMMAND_GROUPS: set = set()
 
 TOOLS = [
     {
@@ -42,10 +51,10 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a UTF-8 file inside this worktree.",
+            "description": "Read a UTF-8 file inside this worktree. Long files come in parts: pass next_offset as offset to continue.",
             "parameters": {
                 "type": "object",
-                "properties": {"path": {"type": "string"}},
+                "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}},
                 "required": ["path"],
             },
         },
@@ -203,7 +212,104 @@ def fetch_url(url: str) -> dict:
     return {"url": url, "text": cleaned[:12000]}
 
 
+def read_chunk(path: str, offset: int = 0, limit: int = READ_LIMIT) -> dict:
+    """Read part of a text file and say so when there is more."""
+    size = os.path.getsize(path)
+    offset = max(0, offset)
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read(limit)
+    end = offset + len(data)
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    result = {"content": decoder.decode(data, final=end >= size)}
+    if end < size:
+        # Don't split a character between two reads
+        result.update(truncated=True, next_offset=end - len(decoder.getstate()[0]), size=size)
+    return result
+
+
+def clip(text: str, limit: int) -> str:
+    """Shorten text but keep the end, where commands print errors and totals."""
+    if len(text) <= limit:
+        return text
+    head = limit // 4
+    return f"{text[:head]}\n... [{len(text) - limit} characters cut] ...\n{text[head - limit:]}"
+
+
+def _kill_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def kill_commands() -> None:
+    for pgid in list(COMMAND_GROUPS):
+        _kill_group(pgid)
+    COMMAND_GROUPS.clear()
+
+
+def run_shell(cmd: str) -> dict:
+    # Own process group, so a timeout or stop also ends whatever the command started.
+    proc = subprocess.Popen(cmd, shell=True, cwd=WORKTREE_ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    COMMAND_GROUPS.add(proc.pid)
+    result: dict = {}
+    try:
+        out, err = proc.communicate(timeout=SHELL_TIMEOUT)
+        result["exit_code"] = proc.returncode
+    except subprocess.TimeoutExpired:
+        _kill_group(proc.pid)
+        out, err = proc.communicate()
+        result["error"] = f"Command timed out after {SHELL_TIMEOUT}s and was stopped"
+    try:
+        os.killpg(proc.pid, 0)  # still alive: a background process such as a dev server, ended when the worker exits
+    except OSError:
+        COMMAND_GROUPS.discard(proc.pid)
+    err = re.sub(r".*couldn't create cache file .*xcrun_db.*\n?", "", err)  # macOS noise inside the sandbox
+    return {**result, "stdout": clip(out, 4000), "stderr": clip(err, 2000)}
+
+
+def _size(msg: dict) -> int:
+    return len(msg.get("content") or "") + (len(json.dumps(msg["tool_calls"])) if msg.get("tool_calls") else 0)
+
+
+def fit_context(messages: list, budget: int = MAX_CONTEXT_CHARS) -> None:
+    """Shrink the conversation in place. The system prompt and task (first two messages) always stay."""
+    turns = [i for i, m in enumerate(messages) if i > 1 and m["role"] == "assistant"]
+    latest = turns[-1] if turns else len(messages)
+    total = sum(map(_size, messages))
+    for m in messages[2:latest]:
+        if total <= budget:
+            return
+        if m["role"] == "tool":
+            before = _size(m)
+            m["content"] = clip(m["content"], 400)
+            total -= before - _size(m)
+    # Still too big: drop whole turns, oldest first, so a tool result never loses its call.
+    while total > budget and len(turns) > 1:
+        cut = turns[1] - turns[0]
+        total -= sum(map(_size, messages[turns[0]:turns[1]]))
+        del messages[turns[0]:turns[1]]
+        turns = [i - cut for i in turns[1:]]
+    for m in messages[2:]:
+        if total <= budget:
+            return
+        if m["role"] == "tool":
+            before = _size(m)
+            m["content"] = clip(m["content"], 4000)
+            total -= before - _size(m)
+
+
 def safe_path(rel: str, for_write: bool = False) -> str:
+    if rel.startswith("/"):
+        full = os.path.realpath(rel)
+        if full == WORKTREE_ROOT or full.startswith(WORKTREE_ROOT + os.sep):
+            return full
+        # Quietly saving /tmp/x as ./tmp/x would hide it from run_shell, which sees the real /tmp.
+        top = rel.lstrip("/").split("/", 1)[0]
+        if not top or os.path.isdir(f"/{top}"):
+            raise ValueError(f"{rel} is outside your worktree. Use a relative path such as {os.path.basename(rel) or '.'}")
     rel = rel.lstrip("/")
     if SESSION_ID and re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z", SESSION_ID):
         prefix = f"sessions/{SESSION_ID}/files/"
@@ -227,16 +333,13 @@ def run_tool(name: str, args: dict) -> dict:
             return {"ok": True, "path": os.path.relpath(p, WORKTREE_ROOT)}
         if name == "read_file":
             p = safe_path(str(args.get("path", "")))
-            with open(p, "rb") as f:
-                return {"content": f.read(64 * 1024).decode("utf-8", errors="replace")}
+            return read_chunk(p, int(args.get("offset") or 0))
         if name == "list_files":
             p = safe_path(str(args.get("path", ".")))
             entries = sorted(os.listdir(p))[:100]
             return {"entries": entries}
         if name == "run_shell":
-            cmd = str(args.get("command", ""))
-            res = subprocess.run(cmd, shell=True, cwd=WORKTREE_ROOT, capture_output=True, text=True, timeout=60)
-            return {"exit_code": res.returncode, "stdout": res.stdout[:4000], "stderr": res.stderr[:2000]}
+            return run_shell(str(args.get("command", "")))
         if name == "web_search":
             return web_search(str(args.get("query", "")))
         if name == "fetch_url":
@@ -295,6 +398,8 @@ def main() -> int:
         return 2
     model = sys.argv[1].removeprefix("ollama/")
     task = sys.argv[2]
+    atexit.register(kill_commands)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so atexit also runs on Stop
 
     messages = [
         {
@@ -303,26 +408,29 @@ def main() -> int:
                 "You are an autonomous sandboxed worker inside Kayne's Factory. "
                 "Use write_file, read_file, list_files, web_search, fetch_url, read_board, post_board, and run_shell to complete the task in this git worktree. "
                 "If a tool or command fails, adapt and try another approach instead of giving up. "
+                f"Your working directory is {WORKTREE_ROOT}. Shell commands already start there and you cannot write outside it, so use relative paths, not /tmp. "
                 "Never run git push. When finished writing files, commit them with git add and git commit, then summarize what you did."
             ),
         },
         {"role": "user", "content": task},
     ]
 
-    for turn in range(1, 61):
-        if len(messages) > 36:
-            messages[:] = [messages[0], messages[1], *messages[-24:]]
+    cut_off = 0
+    for _turn in range(60):
+        fit_context(messages)
         payload = json.dumps({
             "model": model,
             "messages": messages,
             "tools": TOOLS,
             "stream": True,
             "keep_alive": "2m",
-            "options": {"num_ctx": 16384},
+            "options": {"num_ctx": NUM_CTX},
+            **({"think": False} if cut_off else {}),
         }).encode("utf-8")
 
         content_buf = ""
         tool_calls = []
+        done_reason = ""
         in_thinking = False
         in_output = False
         succeeded = False
@@ -342,6 +450,7 @@ def main() -> int:
                             chunk = json.loads(raw.decode("utf-8", errors="replace"))
                         except json.JSONDecodeError:
                             continue
+                        done_reason = chunk.get("done_reason") or done_reason
                         msg = chunk.get("message") or {}
                         think = msg.get("thinking") or ""
                         if think:
@@ -376,11 +485,24 @@ def main() -> int:
         if in_thinking or content_buf:
             print("", flush=True)
 
+        if not tool_calls and done_reason == "length":
+            cut_off += 1
+            if cut_off > 3:
+                checkpoint_worktree("reply cut off")
+                print("\n[Worker stopped: replies kept hitting the token limit]", flush=True)
+                return 1
+            print(f"\n[Worker reply cut off by the token limit, continuing ({cut_off}/3)]", flush=True)
+            if content_buf:
+                messages.append({"role": "assistant", "content": clip(content_buf, 4000)})
+            messages.append({"role": "user", "content": "Your last reply hit the token limit. Think briefly, call the next tool you need, and continue."})
+            continue
+
         if not tool_calls:
             checkpoint_worktree("final safety save")
             print("\n[Worker finished]", flush=True)
             return 0
 
+        cut_off = 0
         messages.append({"role": "assistant", "content": content_buf, "tool_calls": tool_calls})
         for tc in tool_calls:
             fn = tc.get("function") or {}
@@ -398,7 +520,7 @@ def main() -> int:
 
     checkpoint_worktree("reached max turns")
     print("\n[Worker reached max turns]", flush=True)
-    return 0
+    return 1
 
 
 if __name__ == "__main__":

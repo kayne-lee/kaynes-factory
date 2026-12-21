@@ -1,6 +1,7 @@
 """Sandboxed PTY worker lifecycle, structured progress parsing, git merge/cleanup, and Ollama memory unload."""
 
 import asyncio
+import codecs
 from collections import deque
 import fcntl
 import json
@@ -216,6 +217,7 @@ class WorkerSession:
                     self.subscribers.discard(item)
 
     def _read_loop(self) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")  # a character can span two reads
         try:
             while True:
                 with self._lock:
@@ -225,7 +227,7 @@ class WorkerSession:
                 data = os.read(fd, 4096)
                 if not data:
                     break
-                text = ANSI_RE.sub("", data.decode("utf-8", errors="replace")).replace("\r\n", "\n").replace("\r", "\n")
+                text = ANSI_RE.sub("", decoder.decode(data)).replace("\r\n", "\n").replace("\r", "\n")
                 with self._lock:
                     self.buffer.append(data)
                     combined = self._partial + text
