@@ -52,7 +52,7 @@ function makePage({ files = {}, chat }) {
     addEventListener: (type, fn) => { (document.listeners[type] ||= []).push(fn); }
   });
 
-  const page = { calls: [], document, $: id => byId[id], timers: [], server: { sessions: [], files: ["a.md"], workers: [], live: [], active: null } };
+  const page = { calls: [], document, $: id => byId[id], timers: [], server: { sessions: [], files: ["a.md"], workers: [], live: [], active: null, models: [] } };
   const json = (data, ok = true) => ({ ok, status: ok ? 200 : 500, json: async () => structuredClone(data) });
   const fetch = async (url, opts = {}) => {
     const body = opts.body && JSON.parse(opts.body);
@@ -60,7 +60,8 @@ function makePage({ files = {}, chat }) {
     const { server } = page;
     if (url === "/api/chat") return chat(page, opts);
     if (url === "/api/chat/intake") return new Promise(r => { page.answerIntake = () => r(json({ questions: [] })); });
-    if (url.startsWith("/api/state")) return json({ files: server.files, workers: server.workers, live_sessions: server.live, models: [], active_coordinator: server.active });
+
+    if (url.startsWith("/api/state")) return json({ files: server.files, workers: server.workers, live_sessions: server.live, models: server.models, default_models: { light: "m-light", overnight: "m-night" }, active_coordinator: server.active });
     if (url.startsWith("/api/sessions?")) return json({ sessions: [] });
     if (url === "/api/sessions" && body) { server.saved = body; return json({ session: {} }); }
     if (url === "/api/sessions") return json({ sessions: server.sessions });
@@ -117,6 +118,23 @@ const tests = {
     }
   },
 
+  async "the model list follows Ollama and keeps the user's choice (#56)"() {
+    const page = makePage({});
+    await settle();
+    const sel = page.$("model-select");
+    Object.defineProperty(sel, "options", { get: () => sel.children });
+    page.server.models = [{ id: "m-light", name: "Light", installed: false }, { id: "m-night", name: "Night", installed: true }];
+    await page.run("fetchState()");
+    assert.equal(sel.value, "m-light");
+    assert.deepEqual(sel.children.map(o => o.textContent), ["Light (not installed)", "Night"]);
+    page.$("mode-overnight").onclick();
+    assert.equal(sel.value, "m-night");
+    sel.value = "m-light";
+    page.server.models = [...page.server.models, { id: "new", name: "New", installed: true }];
+    await page.run("fetchState()");
+    assert.equal(sel.children.length, 3);
+    assert.equal(sel.value, "m-light");
+  },
   async "clearing mid-run leaves an empty chat (#61)"() {
     for (const text of ["partial reply", ""]) {
       const page = makePage({ chat: hangingChat(text) });

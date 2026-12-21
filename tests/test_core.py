@@ -554,6 +554,29 @@ class ModelUnload(Base):
         self.assertIn("ours:latest", self.ollama.loaded)
 
 
+class ModelList(Base):
+    def test_installed_models_can_be_picked(self):
+        with FakeOllama(installed=["qwen3.5:9b", config.DEFAULT_OLLAMA_MODEL]):
+            models = {m["id"]: m for m in config.load_models()}
+            self.assertTrue(models["ollama/qwen3.5:9b"]["installed"])
+            self.assertTrue(models[config.DEFAULT_LIGHT_MODEL]["installed"])
+            self.assertEqual(config.require_model("ollama/qwen3.5:9b"), "qwen3.5:9b")
+            for call in (lambda: orchestrator.build_chat_stream(None, {"model": config.DEFAULT_OVERNIGHT_MODEL}),
+                         lambda: workers.start_worker_session("w", "overnight", task="t")):
+                with self.assertRaises(HTTPException) as ctx:
+                    call()
+                self.assertIn("ollama pull huihui_ai/qwen3-coder-abliterated:30b", ctx.exception.detail)
+
+    def test_ollama_down_is_not_reported_as_missing(self):
+        with mock.patch("config.httpx.get", side_effect=httpx.ConnectError("down")) as get:
+            config._INSTALLED_CACHE = (0.0, "", None)
+            state = server.get_state()
+            server.get_state()
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual({m["installed"] for m in state["models"]}, {None})
+        self.assertEqual(set(state["default_models"].values()) - {m["id"] for m in state["models"]}, set())
+
+
 if __name__ == "__main__":
     try:
         unittest.main()

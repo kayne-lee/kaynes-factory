@@ -22,6 +22,7 @@ from config import (
     SESSION_ID_RE,
     list_session_files,
     load_models,
+    require_model,
     safe_session_file_path,
     use_model,
     worker_tools,
@@ -319,9 +320,7 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
 
 async def compact_chat_messages(body: dict[str, Any]) -> dict[str, Any]:
     model_id = body.get("model", DEFAULT_LIGHT_MODEL)
-    models = {m["id"]: m["ollama_name"] for m in load_models()}
-    if not isinstance(model_id, str) or model_id not in models:
-        raise HTTPException(status_code=400, detail="Unknown local model")
+    ollama_model = await asyncio.to_thread(require_model, model_id)
     raw_messages = body.get("messages")
     if not isinstance(raw_messages, list) or len(raw_messages) < 3:
         raise HTTPException(status_code=400, detail="Need at least 3 messages to compact")
@@ -330,7 +329,7 @@ async def compact_chat_messages(body: dict[str, Any]) -> dict[str, Any]:
     try:
         summary = await asyncio.to_thread(
             summarize,
-            models[model_id],
+            ollama_model,
             "Compact this chat session into a concise Markdown summary capturing the user's goal, intake answers, decisions made, files created, and current swarm status so the conversation can continue seamlessly.",
             [f"{m.get('role', 'user')}: {str(m.get('content', ''))[:3000]}" for m in older if isinstance(m, dict)],
         )
@@ -354,13 +353,7 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
     chat_mode = body.get("mode", "light")
     if not isinstance(chat_mode, str) or chat_mode not in ("light", "overnight"):
         chat_mode = "light"
-    if not isinstance(model_id, str):
-        raise HTTPException(status_code=400, detail="Invalid model")
-
-    models = {m["id"]: m["ollama_name"] for m in load_models()}
-    if model_id not in models:
-        raise HTTPException(status_code=400, detail="Unknown local model")
-    ollama_model = models[model_id]
+    ollama_model = require_model(model_id)
 
     raw_messages = body.get("messages")
     if not isinstance(raw_messages, list) or not raw_messages or len(raw_messages) > MAX_CHAT_MESSAGES:

@@ -17,7 +17,11 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 
 ### Prerequisites
 - macOS Apple Silicon (any unified memory size; scales to your hardware, with optional `FACTORY_MAX_WORKERS` cap)
-- [Ollama](https://ollama.com) with at least one tool-calling model pulled (e.g. `qwen3.5:9b` or `qwen3-coder:30b`)
+- [Ollama](https://ollama.com), running, with the default models pulled:
+  - Light mode: `ollama pull huihui_ai/qwen3.5-abliterated:9b`
+  - Overnight mode (optional): `ollama pull huihui_ai/qwen3-coder-abliterated:30b`
+
+  Any other tool-calling model you have pulled also shows up in the model list for the Orchestrator. Set `OLLAMA_HOST` if Ollama isn't on its default port.
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`)
 - [GitHub CLI](https://cli.github.com) logged in with `gh auth login`, for syncing to a private GitHub vault
 

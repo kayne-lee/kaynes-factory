@@ -1,12 +1,8 @@
 const TOKEN = document.querySelector('meta[name="factory-token"]')?.content || "";
 const SESSIONS_STORAGE_KEY = "kaynes_factory_sessions_v1";
 const LEGACY_CHAT_KEY = "kaynes_factory_chat_v1";
-const MODE_DEFAULTS = {
-  light: "ollama/huihui_ai/qwen3.5-abliterated:9b",
-  overnight: "ollama/huihui_ai/qwen3-coder-abliterated:30b"
-};
 
-let state = { files: [], workers: [], live_sessions: [], models: [], active_coordinator: null };
+let state = { files: [], workers: [], live_sessions: [], models: [], default_models: {}, active_coordinator: null };
 let mode = "light";
 let activeInsp = "swarm";
 let sessions = [];
@@ -86,8 +82,12 @@ function setMode(next) {
   mode = next;
   document.getElementById("mode-light").classList.toggle("active", mode === "light");
   document.getElementById("mode-overnight").classList.toggle("active", mode === "overnight");
+  selectModel(state.default_models[mode]);
+}
+
+function selectModel(id) {
   const sel = document.getElementById("model-select");
-  if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) sel.value = MODE_DEFAULTS[mode];
+  if ([...sel.options].some(o => o.value === id)) sel.value = id;
 }
 
 function switchInsp(insp) {
@@ -795,15 +795,16 @@ async function fetchState() {
   } catch { return; }
 
   const sel = document.getElementById("model-select");
-  if (!sel.options.length) {
+  const picked = sel.value || state.default_models[mode];
+  rebuild(sel, state.models, () => {
     for (const m of state.models) {
       const opt = document.createElement("option");
       opt.value = m.id;
-      opt.textContent = m.name.replace(" (Local)", "");
+      opt.textContent = m.name.replace(" (Local)", "") + (m.installed === false ? " (not installed)" : "");
       sel.appendChild(opt);
     }
-    if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) sel.value = MODE_DEFAULTS[mode];
-  }
+    selectModel(picked);
+  });
 
   try {
     const sRes = await fetch(`/api/sessions${q}`);

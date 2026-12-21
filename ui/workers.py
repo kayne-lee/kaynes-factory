@@ -22,8 +22,7 @@ from fastapi import HTTPException
 
 from config import (
     ANSI_RE,
-    DEFAULT_LIGHT_MODEL,
-    DEFAULT_OVERNIGHT_MODEL,
+    DEFAULT_MODELS,
     FRAMEWORK_ROOT,
     MAX_CONCURRENT_WORKERS,
     OLLAMA_URL,
@@ -31,7 +30,7 @@ from config import (
     SESSION_ID_RE,
     USED_MODELS,
     WORKER_RE,
-    load_models,
+    require_model,
     run_git,
     safe_session_file_path,
     session_dir,
@@ -450,11 +449,8 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
     if not isinstance(model, str):
         raise HTTPException(status_code=400, detail="Invalid model")
 
-    valid_models = {m["id"] for m in load_models()}
-    if not model:
-        model = DEFAULT_LIGHT_MODEL if mode == "light" else DEFAULT_OVERNIGHT_MODEL
-    elif model not in valid_models:
-        raise HTTPException(status_code=400, detail="Unknown model")
+    model = model or DEFAULT_MODELS[mode]
+    require_model(model)
 
     with SESSIONS_LOCK:
         existing = SESSIONS.get(worker)

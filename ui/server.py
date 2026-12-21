@@ -28,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 
 from config import (
     DEFAULT_LIGHT_MODEL,
+    DEFAULT_MODELS,
     DEFAULT_OLLAMA_MODEL,
     FRAMEWORK_ROOT,
     MAX_FILE_BYTES,
@@ -134,6 +135,7 @@ def get_state(session_id: str = ""):
         "active_coordinator": active_orch,
         "active_orchestrator": active_orch,
         "models": load_models(),
+        "default_models": DEFAULT_MODELS,
     }
 
 
