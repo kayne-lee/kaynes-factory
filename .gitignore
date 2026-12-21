@@ -1,6 +1,9 @@
-# Sandboxed worktrees & local agent scratch
+# Sandboxed worktrees, local sessions, & runtime scratch
 .worktrees/
 .superpowers/
+.vercel/
+sessions/
+BOARD.md
 
 # Secrets & environment files (never commit to public repo)
 .env

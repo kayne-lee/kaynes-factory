@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Kayne's Factory | Local-first AI agent swarms for Apple Silicon</title>
+  <meta name="description" content="Run autonomous multi-wave AI agent swarms locally on Ollama with macOS Seatbelt sandboxing, isolated git worktrees, and private GitHub vault sync.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a href="#" class="brand">
+        <span class="brand-mark">KF</span>
+        <span class="brand-name">Kayne's Factory</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#workflow">How it works</a>
+        <a href="#security">Security</a>
+        <a href="#modes">Hardware modes</a>
+        <a href="#quickstart">Quick start</a>
+      </nav>
+      <a class="btn-outline" href="https://github.com/kayne-lee/kaynes-factory" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <h1>Autonomous local agent swarms that stay inside the box.</h1>
+          <p class="lead">
+            An open-source Orchestrator and sandboxed swarm command center for Apple Silicon. Run multi-wave research, ideation, and coding loops on local Ollama models with zero API bills, kernel-enforced macOS Seatbelt jails, and private GitHub vault sync.
+          </p>
+          <div class="hero-actions">
+            <a class="btn-primary" href="#quickstart">Run locally in 60 seconds</a>
+            <a class="btn-outline" href="https://github.com/kayne-lee/kaynes-factory" target="_blank" rel="noopener">Read the source</a>
+          </div>
+          <div class="hero-facts">
+            <span>100% local Ollama</span>
+            <span>macOS Seatbelt + git worktrees</span>
+            <span>Zero build step</span>
+            <span>MIT licensed</span>
+          </div>
+        </div>
+
+        <div class="demo-shell" aria-label="Interactive Kayne's Factory workspace preview">
+          <div class="demo-topbar">
+            <div class="demo-brand">
+              <span class="brand-mark sm">KF</span>
+              <span>Kayne's Factory</span>
+              <span class="demo-crumb" id="demo-crumb">YC Startup Research</span>
+            </div>
+            <div class="demo-tabs" role="tablist" aria-label="Preview stage">
+              <button type="button" class="demo-tab active" data-stage="intake" role="tab" aria-selected="true">1. Intake</button>
+              <button type="button" class="demo-tab" data-stage="running" role="tab" aria-selected="false">2. Swarm running</button>
+              <button type="button" class="demo-tab" data-stage="done" role="tab" aria-selected="false">3. Synced</button>
+            </div>
+          </div>
+
+          <div class="demo-body">
+            <aside class="demo-sidebar" aria-hidden="true">
+              <div class="demo-new-btn">+ New session</div>
+              <div class="demo-sess active">
+                <span>YC Startup Research</span>
+                <span class="signal-dot" id="demo-sess-dot"></span>
+              </div>
+              <div class="demo-sess">Freight API Teardown</div>
+              <div class="demo-sess">Local Bench Suite</div>
+            </aside>
+
+            <div class="demo-center" id="demo-center"></div>
+
+            <aside class="demo-right" id="demo-right"></aside>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="workflow" class="section">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>How a session runs from first prompt to private commit</h2>
+          <p>Each session is one autonomous Orchestrator with its own files, subagents, and message board.</p>
+        </div>
+
+        <ol class="steps-list">
+          <li>
+            <span class="step-num">01</span>
+            <div>
+              <h3>Clarify once before launching</h3>
+              <p>On turn one, an interactive Clarifying Questions card gathers scope, constraints, and exclusions with clickable options or custom text. Once answered, the Orchestrator executes without nagging you again.</p>
+            </div>
+          </li>
+          <li>
+            <span class="step-num">02</span>
+            <div>
+              <h3>Spawn parallel sandboxed workers</h3>
+              <p>Up to four concurrent subagents spin up in isolated git worktrees inside macOS Seatbelt. Each worker gets DuckDuckGo web search, URL fetching, file tools, shell access, and a per-session message board.</p>
+            </div>
+          </li>
+          <li>
+            <span class="step-num">03</span>
+            <div>
+              <h3>Auto-continue and self-heal across waves</h3>
+              <p>When workers finish, the Orchestrator wakes up automatically, merges their branches into main, cleans up stale branches, posts an incremental update in chat, and launches the next wave. Ollama hiccups and token limits retry and compact automatically.</p>
+            </div>
+          </li>
+          <li>
+            <span class="step-num">04</span>
+            <div>
+              <h3>Sync to your private vault and free RAM</h3>
+              <p>Every session lives in <code>sessions/&lt;id&gt;/</code> and auto-pushes only to your private GitHub workspace repo. When the run finishes or you hit Stop all, Ollama immediately unloads models from unified memory.</p>
+            </div>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="security" class="section border-top">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Built so local agents cannot touch your host or leak secrets</h2>
+          <p>No Docker overhead required on Apple Silicon, with Docker <code>sbx</code> microVMs still supported when you want full kernel isolation.</p>
+        </div>
+
+        <div class="spec-table">
+          <div class="spec-row">
+            <div class="spec-key">Kernel filesystem jail</div>
+            <div class="spec-val">macOS <code>sandbox-exec</code> denies reads across <code>$HOME</code> and sibling worktrees by default, allowing writes only inside the worker's own worktree, session board, and temp directory.</div>
+          </div>
+          <div class="spec-row">
+            <div class="spec-key">Git host-RCE protection</div>
+            <div class="spec-val">Kernel rules block writes to <code>.git/hooks</code>, <code>.git/config</code>, <code>HEAD</code>, <code>refs/heads/main</code>, and <code>refs/remotes</code>. Workers commit only to their own <code>worker/&lt;name&gt;</code> branch.</div>
+          </div>
+          <div class="spec-row">
+            <div class="spec-key">Public framework, private vault</div>
+            <div class="spec-val">Set <code>FACTORY_WORKSPACE</code> to a separate private repo. Auto-sync refuses with HTTP <code>403</code> if pointed at the public <code>kaynes-factory</code> repository.</div>
+          </div>
+          <div class="spec-row">
+            <div class="spec-key">Localhost-only web server</div>
+            <div class="spec-val">Binds strictly to <code>127.0.0.1</code> with Host allowlisting, Origin and <code>Sec-Fetch-Site</code> checks, per-startup CSRF tokens, strict CSP, and symlink/traversal blocking.</div>
+          </div>
+          <div class="spec-row">
+            <div class="spec-key">Pre-commit secret scanner</div>
+            <div class="spec-val">Blocks staged <code>.env</code> files, private keys, and API tokens before a commit can land locally or on any worker branch.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="modes" class="section border-top">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Tuned for a 24 GB Apple Silicon laptop</h2>
+          <p>Pick Light mode while you work in other apps, or Overnight mode when you step away.</p>
+        </div>
+
+        <div class="modes-grid">
+          <div class="mode-panel">
+            <div class="mode-head">
+              <h3>Light mode</h3>
+              <span class="mode-tag">6.6 GB RAM</span>
+            </div>
+            <p class="mode-desc">Runs Qwen 3.5 9B with <code>nice -n 10</code> CPU priority so your browser, editor, and calls stay responsive while subagents research in the background.</p>
+            <div class="mode-meta">
+              <span>Default model: qwen3.5-abliterated:9b</span>
+              <span>Priority: nice -n 10</span>
+            </div>
+          </div>
+
+          <div class="mode-panel">
+            <div class="mode-head">
+              <h3>Overnight mode</h3>
+              <span class="mode-tag">18 GB RAM</span>
+            </div>
+            <p class="mode-desc">Runs Qwen3-Coder 30B (or Gemma 4 26B) with <code>caffeinate -i</code> to prevent idle sleep during multi-hour research and coding runs, then unloads RAM on finish.</p>
+            <div class="mode-meta">
+              <span>Default model: qwen3-coder-abliterated:30b</span>
+              <span>Wake lock: caffeinate -i</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section border-top">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Start your own factory</h2>
+          <p>Requires macOS Apple Silicon, Ollama, and uv. No Node build step and zero cloud API keys.</p>
+        </div>
+
+        <div class="code-panel">
+          <div class="code-bar">
+            <span>Terminal</span>
+            <button type="button" id="copy-quickstart" class="copy-btn">Copy commands</button>
+          </div>
+          <pre id="quickstart-code"><code># 1. Clone the public framework
+git clone https://github.com/kayne-lee/kaynes-factory.git
+cd kaynes-factory
+
+# 2. Install the secret-scanning pre-commit hook
+./swarm/install-hooks.sh
+
+# 3. Point at your own private git repo and launch
+FACTORY_WORKSPACE=~/my-private-vault ./swarm/ui.sh
+# Command Center opens at http://127.0.0.1:8787</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-row">
+      <span>Kayne's Factory. Open-source MIT license.</span>
+      <div class="footer-links">
+        <a href="https://github.com/kayne-lee/kaynes-factory" target="_blank" rel="noopener">Repository</a>
+        <a href="https://github.com/kayne-lee/kaynes-factory/issues" target="_blank" rel="noopener">Issues</a>
+        <a href="https://github.com/kayne-lee/kaynes-factory/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
