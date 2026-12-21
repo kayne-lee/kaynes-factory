@@ -69,10 +69,11 @@ uv run --script tests/test_core.py
 
 ## Evals
 
-`evals/` compares one Factory worker with a single one-shot call to the same local model, on 20 coding tasks graded by hidden tests. It measures the worker loop, not the multi-agent Orchestrator.
+`evals/` runs one Factory worker on 23 coding tasks graded by hidden tests, and compares it with the same local model used without tools: once (`baseline`), or with retries in the same time budget (`retry`). It measures the worker loop, not the multi-agent Orchestrator.
 
 ```bash
-python3 evals/run.py --out evals/results/qwen3.5-9b.jsonl   # takes hours on a 9B model; rerun to resume
+# Takes many hours on a 9B model. Rerun the same command to resume.
+python3 evals/run.py --conditions baseline,retry,factory --runs 3 --out evals/results/qwen3.5-9b.jsonl
 python3 evals/run.py --summary evals/results/qwen3.5-9b.jsonl
 ```
 
