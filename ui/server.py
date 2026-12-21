@@ -636,6 +636,7 @@ async def chat_stream(request: Request):
         "model": ollama_model,
         "messages": [{"role": "system", "content": "\n\n".join(system_parts)}, *clean_messages],
         "stream": True,
+        "options": {"num_ctx": 16384},
     }
 
     async def gen():
