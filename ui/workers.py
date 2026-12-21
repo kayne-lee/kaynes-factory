@@ -31,6 +31,7 @@ from config import (
     WORKER_RE,
     load_models,
     run_git,
+    safe_session_file_path,
     session_dir,
 )
 from sessions import (
@@ -519,7 +520,25 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
 
     owner_sid = session_id or (prev_sess.session_id if prev_sess else "")
     prefix = f"sessions/{owner_sid}/files/" if owner_sid else ""
-    rel_files = [f[len(prefix):] if prefix and f.startswith(prefix) else f for f in touched_files]
+    rel_files: list[str] = []
+    for f in touched_files:
+        if f in ("BOARD.md",) or f.startswith("."):
+            continue
+        if prefix and f.startswith(prefix):
+            rel_files.append(f[len(prefix):])
+        elif owner_sid and SESSION_ID_RE.match(owner_sid):
+            # Mirror files written outside sessions/<sid>/files/ (e.g. via shell) into the session folder
+            src = os.path.join(REPO_ROOT, f)
+            if os.path.isfile(src) and not os.path.islink(src):
+                try:
+                    dst = safe_session_file_path(owner_sid, f, must_exist=False)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copy2(src, dst)
+                    rel_files.append(f)
+                except HTTPException:
+                    pass
+        else:
+            rel_files.append(f)
     if owner_sid and SESSION_ID_RE.match(owner_sid):
         record_session_worker(owner_sid, worker)
         record_completed_worker(owner_sid, {
