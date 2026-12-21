@@ -7,8 +7,8 @@
 
 `baseline`: one Ollama chat call, no tools; the code block in the reply becomes solution.py.
 `factory`:  swarm/worker.py (the real Factory worker, tool loop with run_shell/write_file)
-            in a fresh git repo under a Seatbelt jail that cannot read $HOME (so no peeking
-            at evals/tasks.py) and can write only its own temp dir.
+            in a fresh git repo under a Seatbelt jail that cannot read $HOME or this repo (so no
+            peeking at evals/tasks.py) and can write only its own temp dir.
 Hidden tests are then run, also inside the jail, against solution.py.
 """
 
@@ -41,7 +41,7 @@ def jail(tmp: str) -> str:
 (allow default)
 (deny file-write*)
 (allow file-write* (subpath "{tmp}") (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$"))
-(deny file-read-data (subpath "{home}"))
+(deny file-read-data (subpath "{home}") (subpath "{ROOT}"))
 (allow file-read-data (subpath "{tmp}") (literal "{os.path.realpath(WORKER)}"))
 """
 

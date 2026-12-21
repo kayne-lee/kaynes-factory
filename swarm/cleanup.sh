@@ -27,11 +27,13 @@ WORKTREE_DIR="$MAIN_ROOT/.worktrees/$WORKER"
 BRANCH="worker/$WORKER"
 
 if [[ ! -d "$WORKTREE_DIR" ]]; then
-  echo "ERROR: worktree not found at $WORKTREE_DIR (run 'git worktree prune' if stale)" >&2
-  exit 1
-fi
-
-if [[ "$FORCE" -eq 1 ]]; then
+  if ! git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+    echo "ERROR: no worktree or branch found for worker '$WORKER'" >&2
+    exit 1
+  fi
+  # The folder is gone but git may still have it registered, which blocks deleting the branch.
+  git -C "$MAIN_ROOT" worktree prune
+elif [[ "$FORCE" -eq 1 ]]; then
   git -C "$MAIN_ROOT" worktree remove --force "$WORKTREE_DIR"
 else
   git -C "$MAIN_ROOT" worktree remove "$WORKTREE_DIR"

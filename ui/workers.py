@@ -419,6 +419,15 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
             return {"message": f"Worker '{worker}' is already running", "session": existing.to_dict()}
         if worker in SESSIONS and existing is None:
             raise HTTPException(status_code=409, detail=f"Worker '{worker}' is already starting")
+        # spawn.sh refuses these too, but only after this call has already reported success
+        if (
+            os.path.exists(os.path.join(REPO_ROOT, ".worktrees", worker))
+            or run_git("show-ref", "--verify", "--quiet", f"refs/heads/worker/{worker}").returncode == 0
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Worker '{worker}' already has a branch or worktree. Merge it, clean it up, or pick a new name",
+            )
         running_count = sum(1 for s in SESSIONS.values() if s is not None and s.status == "running")
         if MAX_CONCURRENT_WORKERS > 0 and running_count >= MAX_CONCURRENT_WORKERS:
             raise HTTPException(
@@ -473,6 +482,10 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
     if not isinstance(worker, str) or not WORKER_RE.match(worker):
         return 400, {"error": "Invalid worker name"}
     branch = f"worker/{worker}"
+    with SESSIONS_LOCK:
+        live = SESSIONS.get(worker)
+        if worker in SESSIONS and (live is None or live.status == "running"):
+            return 409, {"error": f"Worker '{worker}' is still running. Wait for it to finish or stop it before merging"}
     if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
         return 404, {"error": f"Branch {branch} not found"}
     cur = run_git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
@@ -494,7 +507,7 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
                 timeout=15,
             )
 
-    touched_out = run_git("diff", "--name-only", f"HEAD..{branch}").stdout.splitlines()
+    touched_out = run_git("diff", "--name-only", f"HEAD...{branch}").stdout.splitlines()
     touched_files = [ln.strip() for ln in touched_out if ln.strip()]
     res = run_git("merge", "--no-edit", branch)
     if res.returncode != 0:
@@ -514,7 +527,8 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
             check=False,
             timeout=20,
         )
-    run_git("branch", "-d", branch)
+    run_git("worktree", "prune")
+    deleted = run_git("branch", "-d", branch)
     with SESSIONS_LOCK:
         prev_sess = SESSIONS.pop(worker, None)
 
@@ -554,7 +568,10 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
             "files": rel_files,
             "finished_at": time.time(),
         })
-    return 200, {"message": f"Merged {branch} into main and cleaned up worktree and branch", "files": rel_files}
+    msg = f"Merged {branch} into main and cleaned up worktree and branch"
+    if deleted.returncode != 0:
+        msg = f"Merged {branch} into main, but could not delete the branch: {deleted.stderr.strip()}"
+    return 200, {"message": msg, "files": rel_files}
 
 
 def delete_session_and_resources(sid: str) -> dict[str, Any]:
