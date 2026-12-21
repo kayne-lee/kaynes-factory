@@ -167,10 +167,12 @@ cat > "$PROFILE" <<EOF
   (subpath "$HOME_REAL/.config/opencode")
   (literal "$HOME_REAL/.gitconfig"))
 
-; 3. Restrict outbound network to local Ollama (11434), HTTP/HTTPS, and DNS
+; 3. Restrict network to localhost (Ollama + OpenCode standalone private server), HTTP/HTTPS, and DNS
 (deny network-outbound)
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
 (allow network-outbound
-  (remote ip "localhost:11434")
+  (remote ip "localhost:*")
   (remote tcp "*:80")
   (remote tcp "*:443")
   (remote udp "*:53")
