@@ -1,0 +1,21 @@
+# Sandboxed worktrees & local agent scratch
+.worktrees/
+.superpowers/
+
+# Secrets & environment files (never commit to public repo)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.p8
+id_rsa*
+id_ed25519*
+
+# OS & tool noise
+.DS_Store
+node_modules/
+__pycache__/
+.venv/
+*.pyc
