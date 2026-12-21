@@ -1,38 +1,83 @@
-#!/usr/bin/env python3
-"""Local-only web studio for Kayne's Factory (Python stdlib, zero dependencies)."""
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "fastapi>=0.115.0",
+#   "uvicorn[standard]>=0.32.0",
+#   "httpx>=0.27.0",
+# ]
+# ///
+"""Local-only command center server for Kayne's Factory (FastAPI + PTY + Ollama)."""
 
 import argparse
+import asyncio
+from contextlib import asynccontextmanager
+import fcntl
 import hmac
 import json
 import os
+import pty
 import re
 import secrets
+import signal
+import struct
 import subprocess
-import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import termios
+import threading
+import time
+from collections import deque
+from typing import Any
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
 UI_DIR = os.path.join(REPO_ROOT, "ui")
 ALLOWED_ROOMS = ("ideas", "research", "experiments", "projects")
 WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
+FORBIDDEN_FILE_RE = re.compile(
+    r"(^|/)\.env(\.|$)|\.pem$|\.key$|\.p12$|\.p8$|(^|/)id_(rsa|ed25519)",
+    re.IGNORECASE,
+)
 MAX_FILE_BYTES = 512 * 1024
+MAX_CHAT_MESSAGES = 100
+MAX_CHAT_BYTES = 128 * 1024
+OLLAMA_URL = "http://127.0.0.1:11434"
 
 
-def run_git(*args):
+def run_git(*args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", REPO_ROOT, *args],
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout,
     )
 
 
-def list_room_files(room):
+def tokens_match(provided: str, expected: str) -> bool:
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+async def read_json_object(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+    return body
+
+
+def list_room_files(room: str) -> list[str]:
     room_dir = os.path.join(REPO_ROOT, room)
     if not os.path.isdir(room_dir):
         return []
     room_real = os.path.realpath(room_dir)
-    files = []
+    files: list[str] = []
     for root, dirs, filenames in os.walk(room_dir):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for name in sorted(filenames):
@@ -44,14 +89,202 @@ def list_room_files(room):
             real = os.path.realpath(full)
             if not real.startswith(room_real + os.sep) or not os.path.isfile(real):
                 continue
-            rel = os.path.relpath(full, room_dir)
-            files.append(rel.replace(os.sep, "/"))
+            files.append(os.path.relpath(full, room_dir).replace(os.sep, "/"))
     return files
 
 
-def list_workers():
+def load_models() -> list[dict[str, str]]:
+    cfg_path = os.path.join(REPO_ROOT, "opencode.json")
+    try:
+        with open(cfg_path, encoding="utf-8") as f:
+            cfg = json.load(f)
+        ollama_models = cfg.get("provider", {}).get("ollama", {}).get("models", {})
+        return [
+            {"id": f"ollama/{mid}", "ollama_name": mid, "name": meta.get("name", mid)}
+            for mid, meta in ollama_models.items()
+        ]
+    except Exception:
+        return []
+
+
+def read_tasks() -> str:
+    tasks_path = os.path.join(REPO_ROOT, "swarm", "TASKS.md")
+    try:
+        with open(tasks_path, "rb") as f:
+            return f.read(MAX_FILE_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def safe_room_path(room: str, rel: str, must_exist: bool = True) -> str:
+    if room not in ALLOWED_ROOMS or not rel or "\x00" in rel:
+        raise HTTPException(status_code=400, detail="Invalid room or path")
+    room_real = os.path.realpath(os.path.join(REPO_ROOT, room))
+    joined = os.path.join(room_real, rel)
+    if os.path.islink(joined):
+        raise HTTPException(status_code=403, detail="Symlinks are not allowed")
+    target_real = os.path.realpath(joined)
+    if not target_real.startswith(room_real + os.sep):
+        raise HTTPException(status_code=403, detail="Path escapes room")
+    rel_canonical = os.path.relpath(target_real, room_real).replace(os.sep, "/")
+    if FORBIDDEN_FILE_RE.search(rel) or FORBIDDEN_FILE_RE.search(rel_canonical):
+        raise HTTPException(status_code=403, detail="Forbidden filename in public repo")
+    if os.path.isdir(target_real):
+        raise HTTPException(status_code=400, detail="Path is a directory")
+    if must_exist and not os.path.isfile(target_real):
+        raise HTTPException(status_code=404, detail="File not found")
+    return target_real
+
+
+class WorkerSession:
+    """Manages one sandboxed PTY worker process and its live terminal buffer."""
+
+    def __init__(self, name: str, mode: str, model: str, proc: subprocess.Popen[bytes], fd: int):
+        self.name = name
+        self.mode = mode
+        self.model = model
+        self.proc = proc
+        self.fd = fd
+        self.started_at = time.time()
+        self.status = "running"
+        self.exit_code: int | None = None
+        self.last_line = "Starting sandboxed worker..."
+        self.buffer: deque[bytes] = deque(maxlen=256)
+        self.subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[bytes | None]]] = set()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._thread.start()
+
+    def _notify_subs(self, payload: bytes | None) -> None:
+        with self._lock:
+            subs = list(self.subscribers)
+        dead: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[bytes | None]]] = []
+        for item in subs:
+            loop, q = item
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, payload)
+            except RuntimeError:
+                dead.append(item)
+        if dead:
+            with self._lock:
+                for item in dead:
+                    self.subscribers.discard(item)
+
+    def _read_loop(self) -> None:
+        try:
+            while True:
+                with self._lock:
+                    fd = self.fd
+                if fd < 0:
+                    break
+                data = os.read(fd, 4096)
+                if not data:
+                    break
+                text = ANSI_RE.sub("", data.decode("utf-8", errors="replace"))
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                with self._lock:
+                    self.buffer.append(data)
+                    if lines:
+                        self.last_line = lines[-1][:140]
+                self._notify_subs(data)
+        except OSError:
+            pass
+        finally:
+            code = self.proc.wait()
+            with self._lock:
+                self.exit_code = code
+                self.status = "exited"
+                fd = self.fd
+                self.fd = -1
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._notify_subs(None)
+
+    def write(self, data: str) -> None:
+        with self._lock:
+            if self.status != "running" or self.fd < 0:
+                return
+            fd = self.fd
+        try:
+            os.write(fd, data.encode("utf-8"))
+        except OSError:
+            pass
+
+    def resize(self, cols: int, rows: int) -> None:
+        cols = max(20, min(cols, 400))
+        rows = max(5, min(rows, 200))
+        with self._lock:
+            if self.status != "running" or self.fd < 0:
+                return
+            fd = self.fd
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        except OSError:
+            pass
+
+    def stop(self, wait_timeout: float = 2.0) -> None:
+        with self._lock:
+            if self.status != "running":
+                return
+            pid = self.proc.pid
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=wait_timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+
+    def subscribe(self, loop: asyncio.AbstractEventLoop) -> tuple[bytes, asyncio.Queue[bytes | None]]:
+        q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        with self._lock:
+            snapshot = b"".join(self.buffer)
+            if self.status == "running":
+                self.subscribers.add((loop, q))
+            else:
+                q.put_nowait(None)
+        return snapshot, q
+
+    def unsubscribe(self, loop: asyncio.AbstractEventLoop, q: asyncio.Queue[bytes | None]) -> None:
+        with self._lock:
+            self.subscribers.discard((loop, q))
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "name": self.name,
+                "mode": self.mode,
+                "model": self.model,
+                "status": self.status,
+                "exit_code": self.exit_code,
+                "elapsed_sec": int(time.time() - self.started_at),
+                "last_line": self.last_line,
+            }
+
+
+SESSIONS: dict[str, WorkerSession | None] = {}
+SESSIONS_LOCK = threading.Lock()
+
+
+def list_workers() -> list[dict[str, Any]]:
     res = run_git("for-each-ref", "--format=%(refname:short)|%(objectname:short)|%(subject)", "refs/heads/worker")
-    workers = []
+    workers: list[dict[str, Any]] = []
+    with SESSIONS_LOCK:
+        live = {k: v.to_dict() for k, v in SESSIONS.items() if v is not None}
+
     for line in res.stdout.splitlines():
         if not line.strip():
             continue
@@ -65,14 +298,13 @@ def list_workers():
         wt_path = os.path.join(REPO_ROOT, ".worktrees", name)
         active = os.path.isdir(wt_path)
         dirty = False
+        changed_files = 0
         if active:
-            st = subprocess.run(
-                ["git", "-C", wt_path, "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            dirty = st.returncode == 0 and bool(st.stdout.strip())
+            st = subprocess.run(["git", "-C", wt_path, "status", "--porcelain"], capture_output=True, text=True, check=False, timeout=10)
+            if st.returncode == 0:
+                lines = [l for l in st.stdout.splitlines() if l.strip()]
+                dirty = bool(lines)
+                changed_files = len(lines)
         workers.append({
             "name": name,
             "branch": branch,
@@ -80,225 +312,420 @@ def list_workers():
             "subject": parts[2] if len(parts) > 2 else "",
             "active_worktree": active,
             "dirty": dirty,
+            "changed_files": changed_files,
+            "session": live.get(name),
         })
     return workers
 
 
-def load_models():
-    cfg_path = os.path.join(REPO_ROOT, "opencode.json")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     try:
-        with open(cfg_path, encoding="utf-8") as f:
-            cfg = json.load(f)
-        ollama_models = cfg.get("provider", {}).get("ollama", {}).get("models", {})
-        return [
-            {"id": f"ollama/{mid}", "name": meta.get("name", mid)}
-            for mid, meta in ollama_models.items()
-        ]
-    except Exception:
-        return []
+        yield
+    finally:
+        with SESSIONS_LOCK:
+            active = [s for s in SESSIONS.values() if s is not None]
+            SESSIONS.clear()
+        for sess in active:
+            sess.stop(wait_timeout=1.5)
 
 
-def read_tasks():
-    tasks_path = os.path.join(REPO_ROOT, "swarm", "TASKS.md")
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app.state.allowed_hosts = set()
+app.state.allowed_origins = set()
+app.state.csrf_token = secrets.token_urlsafe(32)
+
+
+@app.middleware("http")
+async def security_middleware(request: Request, call_next):
+    host = (request.headers.get("host") or "").strip().lower()
+    if host not in app.state.allowed_hosts:
+        return JSONResponse({"error": "Forbidden host"}, status_code=403)
+
+    if request.method == "POST":
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin and origin not in app.state.allowed_origins:
+            return JSONResponse({"error": "Forbidden origin"}, status_code=403)
+        fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            return JSONResponse({"error": "Forbidden cross-site request"}, status_code=403)
+        ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
+        token = request.headers.get("x-factory-token") or ""
+        if not tokens_match(token, app.state.csrf_token):
+            return JSONResponse({"error": "Missing or invalid studio token"}, status_code=403)
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+        "frame-ancestors 'none'"
+    )
+    return response
+
+
+@app.get("/", response_class=HTMLResponse)
+def get_index():
+    index_path = os.path.join(UI_DIR, "index.html")
+    with open(index_path, encoding="utf-8") as f:
+        html = f.read().replace("__FACTORY_TOKEN__", app.state.csrf_token)
+    return HTMLResponse(html)
+
+
+@app.get("/api/state")
+def get_state():
+    with SESSIONS_LOCK:
+        live = [s.to_dict() for s in SESSIONS.values() if s is not None]
+    return {
+        "repo": os.path.basename(REPO_ROOT),
+        "rooms": {r: list_room_files(r) for r in ALLOWED_ROOMS},
+        "workers": list_workers(),
+        "live_sessions": live,
+        "tasks": read_tasks(),
+        "models": load_models(),
+    }
+
+
+@app.get("/api/file")
+def get_file(room: str = "", path: str = ""):
+    target = safe_room_path(room, path, must_exist=True)
     try:
-        with open(tasks_path, "rb") as f:
-            return f.read(MAX_FILE_BYTES).decode("utf-8", errors="replace")
+        with open(target, "rb") as f:
+            raw = f.read(MAX_FILE_BYTES + 1)
     except OSError:
-        return ""
+        raise HTTPException(status_code=500, detail="Unable to read file")
+    truncated = len(raw) > MAX_FILE_BYTES
+    content = raw[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
+    return {"room": room, "path": path, "content": content, "truncated": truncated}
 
 
-class FactoryHandler(BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
+@app.post("/api/file")
+async def save_file(request: Request):
+    body = await read_json_object(request)
+    room = body.get("room")
+    rel = body.get("path")
+    content = body.get("content")
+    if not isinstance(room, str) or not isinstance(rel, str) or not isinstance(content, str):
+        raise HTTPException(status_code=400, detail="room, path, and content must be strings")
+    rel = rel.lstrip("/")
+    if len(content.encode("utf-8")) > MAX_FILE_BYTES:
+        raise HTTPException(status_code=413, detail="File too large")
+    target = safe_room_path(room, rel, must_exist=False)
+
+    def _write():
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    await asyncio.to_thread(_write)
+    return {"message": f"Saved {room}/{rel}", "room": room, "path": rel}
+
+
+@app.get("/api/diff")
+def get_diff(worker: str = ""):
+    if not WORKER_RE.match(worker):
+        raise HTTPException(status_code=400, detail="Invalid worker name")
+    branch = f"worker/{worker}"
+    if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+        raise HTTPException(status_code=404, detail=f"Branch {branch} not found")
+    diff = run_git("diff", "--no-color", f"main..{branch}").stdout[:MAX_FILE_BYTES]
+    log = run_git("log", "--oneline", f"main..{branch}").stdout[:MAX_FILE_BYTES]
+    return {"worker": worker, "branch": branch, "log": log, "diff": diff}
+
+
+@app.post("/api/workers/spawn")
+async def spawn_worker(request: Request):
+    body = await read_json_object(request)
+    worker = body.get("worker")
+    mode = body.get("mode", "light")
+    model = body.get("model", "")
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
+        raise HTTPException(status_code=400, detail="Invalid worker name")
+    if not isinstance(mode, str) or mode not in ("light", "overnight"):
+        raise HTTPException(status_code=400, detail="Mode must be light or overnight")
+    if not isinstance(model, str):
+        raise HTTPException(status_code=400, detail="Invalid model")
+
+    valid_models = {m["id"] for m in load_models()}
+    if not model:
+        model = (
+            "ollama/huihui_ai/qwen3.5-abliterated:9b"
+            if mode == "light"
+            else "ollama/huihui_ai/qwen3-coder-abliterated:30b"
+        )
+    elif model not in valid_models:
+        raise HTTPException(status_code=400, detail="Unknown model")
+
+    with SESSIONS_LOCK:
+        existing = SESSIONS.get(worker)
+        if existing is not None and existing.status == "running":
+            return {"message": f"Worker '{worker}' is already running", "session": existing.to_dict()}
+        if worker in SESSIONS and existing is None:
+            raise HTTPException(status_code=409, detail=f"Worker '{worker}' is already starting")
+        SESSIONS[worker] = None  # Reserve slot to prevent concurrent spawn TOCTOU
+
+    spawn_script = os.path.join(REPO_ROOT, "swarm", "spawn.sh")
+    argv = [spawn_script, worker, "--native", "--mode", mode, "--model", model]
+
+    master_fd = -1
+    slave_fd = -1
+    try:
+        master_fd, slave_fd = pty.openpty()
+        proc = subprocess.Popen(
+            argv,
+            cwd=REPO_ROOT,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            start_new_session=True,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+        session = WorkerSession(worker, mode, model, proc, master_fd)
+        master_fd = -1
+        with SESSIONS_LOCK:
+            SESSIONS[worker] = session
+        return {"message": f"Spawned sandboxed worker '{worker}'", "session": session.to_dict()}
+    except OSError as exc:
+        with SESSIONS_LOCK:
+            SESSIONS.pop(worker, None)
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        if master_fd >= 0:
+            os.close(master_fd)
+        raise HTTPException(status_code=500, detail=f"Failed to spawn worker: {exc}")
+
+
+@app.post("/api/workers/stop")
+async def stop_worker(request: Request):
+    body = await read_json_object(request)
+    worker = body.get("worker")
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
+        raise HTTPException(status_code=400, detail="Invalid worker name")
+    with SESSIONS_LOCK:
+        session = SESSIONS.get(worker)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"No live session for '{worker}'")
+    await asyncio.to_thread(session.stop)
+    return {"message": f"Stopped worker '{worker}'"}
+
+
+@app.post("/api/cleanup")
+async def cleanup_worker(request: Request):
+    body = await read_json_object(request)
+    worker = body.get("worker")
+    force = body.get("force", False)
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
+        raise HTTPException(status_code=400, detail="Invalid worker name")
+    if not isinstance(force, bool):
+        raise HTTPException(status_code=400, detail="force must be a boolean")
+
+    wt_path = os.path.join(REPO_ROOT, ".worktrees", worker)
+    if not force and os.path.isdir(wt_path):
+        st = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "-C", wt_path, "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if st.stdout.strip():
+            raise HTTPException(status_code=409, detail="Worktree has uncommitted changes (pass force=true to discard)")
+
+    with SESSIONS_LOCK:
+        session = SESSIONS.get(worker)
+    if session is not None and session.status == "running":
+        await asyncio.to_thread(session.stop)
+
+    cmd = [os.path.join(REPO_ROOT, "swarm", "cleanup.sh"), worker]
+    if force:
+        cmd.append("--force")
+    res = await asyncio.to_thread(
+        subprocess.run, cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False, timeout=30
+    )
+    if res.returncode != 0:
+        raise HTTPException(status_code=409, detail=res.stderr.strip() or res.stdout.strip())
+    with SESSIONS_LOCK:
+        SESSIONS.pop(worker, None)
+    return {"message": res.stdout.strip()}
+
+
+@app.post("/api/merge")
+async def merge_worker(request: Request):
+    body = await read_json_object(request)
+    worker = body.get("worker")
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
+        raise HTTPException(status_code=400, detail="Invalid worker name")
+    branch = f"worker/{worker}"
+
+    def _merge() -> tuple[int, str]:
+        if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+            return 404, f"Branch {branch} not found"
+        cur = run_git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        if cur != "main":
+            return 409, f"Checkout main first (currently on {cur})"
+        if run_git("status", "--porcelain").stdout.strip():
+            return 409, "Main working tree has uncommitted changes"
+        res = run_git("merge", "--no-edit", branch)
+        if res.returncode != 0:
+            if run_git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+                run_git("merge", "--abort")
+            return 409, res.stderr.strip() or res.stdout.strip()
+        return 200, f"Merged {branch} into main"
+
+    code, msg = await asyncio.to_thread(_merge)
+    if code != 200:
+        raise HTTPException(status_code=code, detail=msg)
+    return {"message": msg}
+
+
+@app.post("/api/chat")
+async def chat_stream(request: Request):
+    body = await read_json_object(request)
+    model_id = body.get("model", "ollama/huihui_ai/qwen3.5-abliterated:9b")
+    if not isinstance(model_id, str):
+        raise HTTPException(status_code=400, detail="Invalid model")
+
+    models = {m["id"]: m["ollama_name"] for m in load_models()}
+    if model_id not in models:
+        raise HTTPException(status_code=400, detail="Unknown local model")
+    ollama_model = models[model_id]
+
+    raw_messages = body.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages or len(raw_messages) > MAX_CHAT_MESSAGES:
+        raise HTTPException(status_code=400, detail="messages must be a non-empty list (max 100)")
+
+    clean_messages: list[dict[str, str]] = []
+    total_bytes = 0
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail="Each message must be an object")
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            raise HTTPException(status_code=400, detail="Messages must have role user|assistant and string content")
+        total_bytes += len(content.encode("utf-8"))
+        if total_bytes > MAX_CHAT_BYTES:
+            raise HTTPException(status_code=413, detail="Chat history too large")
+        clean_messages.append({"role": role, "content": content})
+
+    system_parts = [
+        "You are an assistant inside Kayne's Factory, a local-first workspace with rooms: ideas/, research/, experiments/, and projects/. Be concise, direct, and practical."
+    ]
+    ctx = body.get("context")
+    if ctx is not None:
+        if not isinstance(ctx, dict) or not isinstance(ctx.get("room"), str) or not isinstance(ctx.get("path"), str):
+            raise HTTPException(status_code=400, detail="Invalid context object")
+        c_room = ctx["room"]
+        c_path = ctx["path"].lstrip("/")
+        target = safe_room_path(c_room, c_path, must_exist=True)
+        with open(target, "rb") as f:
+            file_text = f.read(32 * 1024).decode("utf-8", errors="replace")
+        system_parts.append(f"Active workspace file ({c_room}/{c_path}):\n\n{file_text}")
+
+    payload = {
+        "model": ollama_model,
+        "messages": [{"role": "system", "content": "\n\n".join(system_parts)}, *clean_messages],
+        "stream": True,
+    }
+
+    async def gen():
+        try:
+            timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as resp:
+                    if resp.status_code != 200:
+                        err = await resp.aread()
+                        yield json.dumps({"error": f"Ollama error ({resp.status_code}): {err.decode('utf-8', 'replace')}"}) + "\n"
+                        return
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        yield line + "\n"
+        except httpx.HTTPError as exc:
+            yield json.dumps({"error": f"Cannot reach local Ollama at {OLLAMA_URL}: {exc}"}) + "\n"
+
+    return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+
+@app.websocket("/ws/terminal/{worker}")
+async def ws_terminal(websocket: WebSocket, worker: str):
+    host = (websocket.headers.get("host") or "").strip().lower()
+    origin = (websocket.headers.get("origin") or "").strip().lower()
+    token = websocket.query_params.get("token", "")
+    if (
+        host not in app.state.allowed_hosts
+        or (origin and origin not in app.state.allowed_origins)
+        or not tokens_match(token, app.state.csrf_token)
+        or not WORKER_RE.match(worker)
+    ):
+        await websocket.close(code=1008)
         return
 
-    def send_security_headers(self):
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+    with SESSIONS_LOCK:
+        session = SESSIONS.get(worker)
+    if session is None:
+        await websocket.close(code=1008)
+        return
 
-    def check_host(self):
-        host = (self.headers.get("Host") or "").strip().lower()
-        if host not in self.server.allowed_hosts:
-            self.send_json(403, {"error": "Forbidden host"})
-            return False
-        return True
+    await websocket.accept()
+    loop = asyncio.get_running_loop()
+    snapshot, queue = session.subscribe(loop)
+    if snapshot:
+        await websocket.send_text(json.dumps({"type": "output", "data": snapshot.decode("utf-8", errors="replace")}))
 
-    def send_json(self, status, payload):
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_security_headers()
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+    async def pump_out():
+        while True:
+            chunk = await queue.get()
+            if chunk is None:
+                await websocket.send_text(json.dumps({"type": "exit", "code": session.exit_code}))
+                break
+            await websocket.send_text(json.dumps({"type": "output", "data": chunk.decode("utf-8", errors="replace")}))
 
-    def send_bytes(self, data, content_type):
-        self.send_response(200)
-        self.send_security_headers()
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
-
-    def do_GET(self):
-        if not self.check_host():
-            return
-
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-        qs = urllib.parse.parse_qs(parsed.query)
-
-        if path == "/":
-            index_path = os.path.join(UI_DIR, "index.html")
+    out_task = asyncio.create_task(pump_out())
+    try:
+        while True:
+            raw = await websocket.receive_text()
             try:
-                with open(index_path, encoding="utf-8") as f:
-                    html = f.read().replace("__FACTORY_TOKEN__", self.server.csrf_token)
-            except OSError:
-                return self.send_json(500, {"error": "UI template missing"})
-            return self.send_bytes(html.encode("utf-8"), "text/html; charset=utf-8")
-
-        if path == "/static/painting.jpg":
-            img_path = os.path.join(UI_DIR, "static", "painting.jpg")
-            try:
-                with open(img_path, "rb") as f:
-                    return self.send_bytes(f.read(), "image/jpeg")
-            except OSError:
-                return self.send_json(404, {"error": "Painting not found"})
-
-        if path == "/api/state":
-            return self.send_json(200, {
-                "repo": os.path.basename(REPO_ROOT),
-                "rooms": {r: list_room_files(r) for r in ALLOWED_ROOMS},
-                "workers": list_workers(),
-                "tasks": read_tasks(),
-                "models": load_models(),
-            })
-
-        if path == "/api/file":
-            room = qs.get("room", [""])[0]
-            rel = qs.get("path", [""])[0]
-            if room not in ALLOWED_ROOMS or not rel or "\x00" in rel:
-                return self.send_json(400, {"error": "Invalid room or path"})
-            room_real = os.path.realpath(os.path.join(REPO_ROOT, room))
-            target_real = os.path.realpath(os.path.join(room_real, rel))
-            if not target_real.startswith(room_real + os.sep):
-                return self.send_json(403, {"error": "Path escapes room"})
-            if not os.path.isfile(target_real):
-                return self.send_json(404, {"error": "File not found"})
-            try:
-                with open(target_real, "rb") as f:
-                    content = f.read(MAX_FILE_BYTES).decode("utf-8", errors="replace")
-            except OSError:
-                return self.send_json(500, {"error": "Unable to read file"})
-            return self.send_json(200, {"room": room, "path": rel, "content": content})
-
-        if path == "/api/diff":
-            worker = qs.get("worker", [""])[0]
-            if not WORKER_RE.match(worker):
-                return self.send_json(400, {"error": "Invalid worker name"})
-            branch = f"worker/{worker}"
-            chk = run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
-            if chk.returncode != 0:
-                return self.send_json(404, {"error": f"Branch {branch} not found"})
-            diff = run_git("diff", "--no-color", f"main..{branch}").stdout[:MAX_FILE_BYTES]
-            log = run_git("log", "--oneline", f"main..{branch}").stdout[:MAX_FILE_BYTES]
-            return self.send_json(200, {"worker": worker, "branch": branch, "log": log, "diff": diff})
-
-        return self.send_json(404, {"error": "Not found"})
-
-    def do_POST(self):
-        if not self.check_host():
-            return
-
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/cleanup", "/api/merge"):
-            return self.send_json(404, {"error": "Not found"})
-
-        origin = (self.headers.get("Origin") or "").strip().lower()
-        if origin and origin not in self.server.allowed_origins:
-            return self.send_json(403, {"error": "Forbidden origin"})
-
-        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if fetch_site and fetch_site not in ("same-origin", "none"):
-            return self.send_json(403, {"error": "Forbidden cross-site request"})
-
-        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-        if ctype != "application/json":
-            return self.send_json(415, {"error": "Content-Type must be application/json"})
-
-        token = self.headers.get("X-Factory-Token") or ""
-        if not hmac.compare_digest(token, self.server.csrf_token):
-            return self.send_json(403, {"error": "Missing or invalid studio token"})
-
-        try:
-            length = int(self.headers.get("Content-Length") or "0")
-        except ValueError:
-            return self.send_json(400, {"error": "Invalid Content-Length"})
-        if length < 0:
-            return self.send_json(400, {"error": "Negative Content-Length"})
-        if length > 64 * 1024:
-            return self.send_json(413, {"error": "Payload too large"})
-
-        try:
-            raw = self.rfile.read(length).decode("utf-8")
-            body = json.loads(raw or "{}")
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return self.send_json(400, {"error": "Invalid JSON"})
-        if not isinstance(body, dict):
-            return self.send_json(400, {"error": "JSON body must be an object"})
-
-        if parsed.path == "/api/cleanup":
-            worker = str(body.get("worker", ""))
-            force = bool(body.get("force", False))
-            if not WORKER_RE.match(worker):
-                return self.send_json(400, {"error": "Invalid worker name"})
-            cmd = [os.path.join(REPO_ROOT, "swarm", "cleanup.sh"), worker]
-            if force:
-                cmd.append("--force")
-            try:
-                res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
-            except OSError as exc:
-                return self.send_json(500, {"error": str(exc)})
-            if res.returncode != 0:
-                return self.send_json(409, {"error": res.stderr.strip() or res.stdout.strip()})
-            return self.send_json(200, {"message": res.stdout.strip()})
-
-        if parsed.path == "/api/merge":
-            worker = str(body.get("worker", ""))
-            if not WORKER_RE.match(worker):
-                return self.send_json(400, {"error": "Invalid worker name"})
-            branch = f"worker/{worker}"
-            if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
-                return self.send_json(404, {"error": f"Branch {branch} not found"})
-            cur = run_git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-            if cur != "main":
-                return self.send_json(409, {"error": f"Checkout main first (currently on {cur})"})
-            if run_git("status", "--porcelain").stdout.strip():
-                return self.send_json(409, {"error": "Main working tree has uncommitted changes"})
-            res = run_git("merge", "--no-edit", branch)
-            if res.returncode != 0:
-                if run_git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
-                    run_git("merge", "--abort")
-                return self.send_json(409, {"error": res.stderr.strip() or res.stdout.strip()})
-            return self.send_json(200, {"message": f"Merged {branch} into main"})
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            mtype = msg.get("type")
+            if mtype == "input" and isinstance(msg.get("data"), str):
+                session.write(msg["data"])
+            elif mtype == "resize":
+                try:
+                    cols = int(msg.get("cols", 100))
+                    rows = int(msg.get("rows", 30))
+                except (TypeError, ValueError):
+                    continue
+                session.resize(cols, rows)
+    except (WebSocketDisconnect, Exception):
+        pass
+    finally:
+        out_task.cancel()
+        session.unsubscribe(loop, queue)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Kayne's Factory local web studio")
+    parser = argparse.ArgumentParser(description="Kayne's Factory command center")
     parser.add_argument("--port", type=int, default=8787)
     args = parser.parse_args()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), FactoryHandler)
-    server.allowed_hosts = {f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
-    server.allowed_origins = {f"http://127.0.0.1:{args.port}", f"http://localhost:{args.port}"}
-    server.csrf_token = secrets.token_urlsafe(32)
-    print(f"Kayne's Factory Studio running at http://127.0.0.1:{args.port}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    app.state.allowed_hosts = {f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
+    app.state.allowed_origins = {f"http://127.0.0.1:{args.port}", f"http://localhost:{args.port}"}
+    print(f"Kayne's Factory Command Center running at http://127.0.0.1:{args.port}", flush=True)
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":
