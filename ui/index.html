@@ -869,6 +869,14 @@
       <aside class="sidebar">
         <div class="side-group">
           <div class="side-head">
+            <span>Sessions</span>
+            <button type="button" id="new-session-btn" class="btn ghost sm">+ New</button>
+          </div>
+          <div id="sessions-list"></div>
+        </div>
+
+        <div class="side-group">
+          <div class="side-head">
             <span>Rooms</span>
             <button type="button" id="new-item-btn" class="btn ghost sm">+ Item</button>
           </div>
@@ -1052,40 +1060,129 @@
     let activeWorker = null;
     let drawerWorker = null;
     const CHAT_STORAGE_KEY = "kaynes_factory_chat_v1";
+    const SESSIONS_STORAGE_KEY = "kaynes_factory_sessions_v1";
+    let sessions = [];
+    let currentSessionId = null;
     let chatHistory = [];
     let chatStreaming = false;
     let chatAbort = null;
     let autoScrollChat = true;
     let expandedRooms = { ideas: true, research: true, experiments: true, projects: true };
 
+    function makeSession(title = "New coordinator", messages = []) {
+      return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages };
+    }
+
+    function currentSession() {
+      return sessions.find(s => s.id === currentSessionId) || sessions[0];
+    }
+
     function persistChat() {
       try {
-        localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(chatHistory.slice(-60)));
+        const s = currentSession();
+        if (s) {
+          s.messages = chatHistory.slice(-60);
+          if (s.title === "New coordinator" && chatHistory.length) {
+            const firstUser = chatHistory.find(m => m.role === "user");
+            if (firstUser) s.title = firstUser.content.trim().slice(0, 28) || "Coordinator";
+          }
+        }
+        localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions }));
       } catch {}
+      renderSessions();
+    }
+
+    function renderChatMessages() {
+      const scroller = document.getElementById("chat-messages");
+      scroller.querySelectorAll(".msg").forEach(m => m.remove());
+      const empty = document.getElementById("chat-empty");
+      if (!chatHistory.length) {
+        empty.classList.remove("hidden");
+        return;
+      }
+      empty.classList.add("hidden");
+      for (const m of chatHistory) {
+        if (m.role === "user") {
+          appendChatBubble("user", m.content);
+        } else {
+          const slot = appendChatBubble("assistant", m.content);
+          slot.dot.classList.remove("pulsing");
+          slot.statusText.textContent = "Saved";
+          slot.rawText = m.content;
+          renderMarkdownInto(slot.body, m.content);
+          if (m.content) slot.saveBtn.classList.remove("hidden");
+        }
+      }
+    }
+
+    function switchSession(id) {
+      if (chatStreaming) {
+        notify("Stop the active Coordinator before switching sessions");
+        return;
+      }
+      const target = sessions.find(s => s.id === id);
+      if (!target) return;
+      currentSessionId = target.id;
+      chatHistory = [...(target.messages || [])];
+      persistChat();
+      renderChatMessages();
+      switchPane("chat");
+    }
+
+    function renderSessions() {
+      const list = document.getElementById("sessions-list");
+      if (!list) return;
+      list.innerHTML = "";
+      for (const s of sessions) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "worker-item" + (s.id === currentSessionId ? " active" : "");
+        const title = document.createElement("span");
+        title.className = "file-name";
+        title.style.fontFamily = "var(--font-sans)";
+        title.textContent = s.title;
+        const dot = document.createElement("span");
+        const isRunningHere = (chatStreaming && s.id === currentSessionId) || state.active_coordinator === s.id;
+        dot.className = "dot" + (isRunningHere ? " pulsing" : "");
+        btn.append(title, dot);
+        btn.onclick = () => switchSession(s.id);
+        list.appendChild(btn);
+      }
     }
 
     function restoreChat() {
       try {
-        const raw = localStorage.getItem(CHAT_STORAGE_KEY);
-        if (!raw) return;
-        const saved = JSON.parse(raw);
-        if (!Array.isArray(saved) || !saved.length) return;
-        chatHistory = saved.filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string");
-        if (!chatHistory.length) return;
-        document.getElementById("chat-empty").classList.add("hidden");
-        for (const m of chatHistory) {
-          if (m.role === "user") {
-            appendChatBubble("user", m.content);
-          } else {
-            const slot = appendChatBubble("assistant", m.content);
-            slot.dot.classList.remove("pulsing");
-            slot.statusText.textContent = "Saved";
-            slot.rawText = m.content;
-            renderMarkdownInto(slot.body, m.content);
-            if (m.content) slot.saveBtn.classList.remove("hidden");
+        const raw = localStorage.getItem(SESSIONS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed.sessions) && parsed.sessions.length) {
+            sessions = parsed.sessions;
+            currentSessionId = parsed.currentSessionId || sessions[0].id;
           }
         }
-      } catch {}
+        if (!sessions.length) {
+          // Migrate legacy single-chat history if present
+          let legacy = [];
+          const oldRaw = localStorage.getItem(CHAT_STORAGE_KEY);
+          if (oldRaw) {
+            const old = JSON.parse(oldRaw);
+            if (Array.isArray(old)) {
+              legacy = old.filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string");
+            }
+          }
+          const s = makeSession(legacy.length ? legacy[0].content.trim().slice(0, 28) : "Coordinator 1", legacy);
+          sessions = [s];
+          currentSessionId = s.id;
+        }
+      } catch {
+        const s = makeSession("Coordinator 1", []);
+        sessions = [s];
+        currentSessionId = s.id;
+      }
+      const cur = currentSession();
+      chatHistory = [...(cur.messages || [])];
+      renderSessions();
+      renderChatMessages();
     }
 
     const chatScroller = document.getElementById("chat-messages");
@@ -1238,6 +1335,7 @@
         sel.value = prev;
       }
 
+      renderSessions();
       renderSidebar();
       renderSwarmGraph();
       renderAgentCards();
@@ -1702,6 +1800,10 @@
         chatAbort.abort();
         return;
       }
+      if (state.active_coordinator && state.active_coordinator !== currentSessionId) {
+        notify("Another Coordinator session is already running");
+        return;
+      }
       const input = document.getElementById("chat-input");
       const text = input.value.trim();
       if (!text || chatStreaming) return;
@@ -1731,6 +1833,7 @@
           headers: { "Content-Type": "application/json", "X-Factory-Token": TOKEN },
           signal: chatAbort.signal,
           body: JSON.stringify({
+            session_id: currentSessionId,
             model: document.getElementById("model-select").value,
             messages: chatHistory,
             context: activeFile
@@ -1993,13 +2096,26 @@
       }
     };
 
+    document.getElementById("new-session-btn").onclick = () => {
+      if (chatStreaming) {
+        notify("Stop the active Coordinator before starting a new session");
+        return;
+      }
+      const s = makeSession("New coordinator", []);
+      sessions.unshift(s);
+      currentSessionId = s.id;
+      chatHistory = [];
+      persistChat();
+      renderChatMessages();
+      switchPane("chat");
+      document.getElementById("chat-input").focus();
+    };
+
     document.getElementById("clear-chat-btn").onclick = () => {
       if (chatStreaming && chatAbort) chatAbort.abort();
       chatHistory = [];
-      try { localStorage.removeItem(CHAT_STORAGE_KEY); } catch {}
-      const scroller = document.getElementById("chat-messages");
-      scroller.querySelectorAll(".msg").forEach(m => m.remove());
-      document.getElementById("chat-empty").classList.remove("hidden");
+      persistChat();
+      renderChatMessages();
     };
     document.getElementById("chat-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
