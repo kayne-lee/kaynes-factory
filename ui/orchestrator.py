@@ -54,7 +54,7 @@ ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_workers",
-            "description": "List all swarm workers, their running/exited status, changed file counts, and latest output.",
+            "description": "List this session's workers with their running/exited status, exit code, uncommitted file count, and a short summary.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -237,7 +237,7 @@ def _status_line(tool: str, t_args: dict[str, Any], res: dict[str, Any], chat_mo
         return f"Spawned worker `{nm}` ({md} mode)."
     if tool == "wait_for_workers":
         ws = res.get("workers") or []
-        running = [w["name"] for w in ws if (w.get("session") or {}).get("status") == "running"]
+        running = [w["name"] for w in ws if w["status"] == "running"]
         if running:
             return f"Workers update: {len(running)} still running ({', '.join(running)})."
         return "All active workers have finished."
@@ -270,7 +270,7 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
             record_session_worker(session_id, w_name)
             return res
         if name == "list_workers":
-            return {"workers": wk.list_workers()}
+            return {"workers": wk.worker_briefs(session_id)}
         if name == "list_files":
             return {"files": list_session_files(session_id)}
         if name in ("read_file", "read_room_file"):
@@ -299,17 +299,12 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
         if name == "wait_for_workers":
             timeout_s = max(5, min(int(args.get("timeout_sec", 90) or 90), 120))
             deadline = time.time() + timeout_s
-            with wk.SESSIONS_LOCK:
-                initial_running = {k for k, s in wk.SESSIONS.items() if s is not None and s.status == "running"}
+            initial_running = wk.running_workers(session_id)
             if not initial_running:
-                return {"status": "no_running_workers", "workers": wk.list_workers()}
-            while time.time() < deadline:
+                return {"status": "no_running_workers", "workers": wk.worker_briefs(session_id)}
+            while time.time() < deadline and wk.running_workers(session_id) >= initial_running:
                 time.sleep(2)
-                with wk.SESSIONS_LOCK:
-                    now_running = {k for k, s in wk.SESSIONS.items() if s is not None and s.status == "running"}
-                if len(now_running) < len(initial_running):
-                    break
-            return {"status": "updated", "workers": wk.list_workers()}
+            return {"status": "updated", "workers": wk.worker_briefs(session_id)}
         if name == "merge_worker":
             w_name = str(args.get("name", "")).strip().lower()
             _code, payload = wk.merge_worker_branch(w_name, session_id=session_id, auto_commit_dirty=True)

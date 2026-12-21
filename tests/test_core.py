@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -441,6 +442,44 @@ class UiServer(Base):
         self.assertGreater(len(urls), 7)
         for url in urls:
             self.assertEqual(self.get(url).status_code, 200, url)
+
+
+def fake_worker(name, sid, status="exited", exit_code=0):
+    """A WorkerSession with full buffers and no process behind it."""
+    s = workers.WorkerSession.__new__(workers.WorkerSession)
+    s.__dict__.update(
+        name=name, session_id=sid, mode="light", model="m", task="t" * 2000, status=status, exit_code=exit_code,
+        started_at=0, finished_at=5, last_event="event", last_line="line", events=["e" * 160] * 60,
+        output_lines=["o" * 200] * 200, reasoning_lines=["r" * 200] * 300, recent_lines=["l" * 240] * 400,
+        fd=-1, _lock=threading.Lock(), stop=lambda wait_timeout=0: setattr(s, "status", "exited"))
+    workers.SESSIONS[name] = s
+    return s
+
+
+class SessionWorkers(Base):
+    def test_model_gets_short_records_for_its_own_session(self):
+        for i in range(8):
+            fake_worker(f"mine{i}", "s-1", exit_code=i)
+        fake_worker("other", "s-2")
+        add_worker("before-restart")
+        sessions.record_session_worker("s-1", "before-restart")
+        sessions.record_session_worker("s-1", "other")  # an old worker of this session had the same name
+        for tool in ("list_workers", "wait_for_workers"):
+            res = orchestrator._execute_tool(tool, {}, "s-1", "light")
+            self.assertEqual({w["name"] for w in res["workers"]}, {f"mine{i}" for i in range(8)} | {"before-restart"})
+            self.assertLess(len(json.dumps(res)), 6000)
+        self.assertEqual(res["workers"][4]["exit_code"], 3)
+
+    def test_wait_ignores_other_sessions(self):
+        fake_worker("other", "s-2", status="running")
+        res = orchestrator._execute_tool("wait_for_workers", {}, "s-1", "light")
+        self.assertEqual(res["status"], "no_running_workers")
+
+    def test_stop_all_leaves_a_reused_name_alone(self):
+        other = fake_worker("same", "s-2", status="running")
+        sessions.record_session_worker("s-1", "same")
+        self.assertEqual(workers.stop_all_for_session("s-1")["stopped_workers"], [])
+        self.assertEqual(other.status, "running")
 
 
 if __name__ == "__main__":

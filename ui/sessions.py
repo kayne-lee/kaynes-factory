@@ -134,6 +134,11 @@ def _write_session_unlocked(sid: str, data: dict[str, Any]) -> None:
     atomic_write(target, json.dumps(data, indent=2))
 
 
+def recorded_workers(sid: str) -> list[str]:
+    with SESSION_FILE_LOCK:
+        return [w for w in (_read_session_unlocked(sid).get("workers") or []) if isinstance(w, str)]
+
+
 def record_session_worker(sid: str, worker: str) -> None:
     if not isinstance(sid, str) or not SESSION_ID_RE.match(sid) or not WORKER_RE.match(worker):
         return

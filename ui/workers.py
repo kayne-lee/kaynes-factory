@@ -39,6 +39,7 @@ from sessions import (
     SESSION_FILE_LOCK,
     record_completed_worker,
     record_session_worker,
+    recorded_workers,
 )
 
 SESSIONS: dict[str, "WorkerSession | None"] = {}
@@ -401,6 +402,44 @@ def list_workers() -> list[dict[str, Any]]:
     return workers
 
 
+def session_worker_names(sid: str) -> set[str]:
+    """Names of the workers that belong to a session, including ones from before a server restart."""
+    owned = set(recorded_workers(sid))
+    with SESSIONS_LOCK:
+        for name, sess in SESSIONS.items():
+            if sess is not None and sess.session_id:
+                (owned.add if sess.session_id == sid else owned.discard)(name)
+    return owned
+
+
+def running_workers(sid: str) -> set[str]:
+    owned = session_worker_names(sid)
+    with SESSIONS_LOCK:
+        return {n for n, s in SESSIONS.items() if n in owned and s is not None and s.status == "running"}
+
+
+def worker_briefs(sid: str) -> list[dict[str, Any]]:
+    """Short records for the Orchestrator's context window. The UI uses list_workers() for the full data."""
+    owned = session_worker_names(sid)
+    branches = {w["name"]: w for w in list_workers() if w["name"] in owned}
+    with SESSIONS_LOCK:
+        live = {n: s.to_dict() for n, s in SESSIONS.items() if n in owned and s is not None}
+    names = sorted(branches.keys() | live.keys())
+    briefs = []
+    for name in names:
+        sess = live.get(name) or {}
+        text = sess.get("final_output") or sess.get("last_event") or branches.get(name, {}).get("subject", "")
+        briefs.append({
+            "name": name,
+            "status": sess.get("status", "exited"),
+            "exit_code": sess.get("exit_code"),
+            "elapsed_sec": sess.get("elapsed_sec", 0),
+            "changed_files": branches.get(name, {}).get("changed_files", 0),
+            "summary": text[-max(40, min(400, 4000 // len(names))):],
+        })
+    return briefs
+
+
 def start_worker_session(worker: str, mode: str = "light", model: str = "", task: str = "", session_id: str = "") -> dict[str, Any]:
     if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
@@ -640,22 +679,9 @@ def stop_all_for_session(sid: str) -> dict[str, Any]:
         if ev is not None:
             ev.set()
 
-    owned_names: set[str] = set()
-    target = os.path.join(session_dir(sid), "session.json")
-    if os.path.isfile(target) and not os.path.islink(target):
-        try:
-            with open(target, encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                owned_names.update(str(w) for w in (data.get("workers") or []) if isinstance(w, str))
-        except Exception:
-            pass
-
-    to_stop: list[WorkerSession] = []
+    names = running_workers(sid)
     with SESSIONS_LOCK:
-        for w_name, sess in SESSIONS.items():
-            if sess is not None and sess.status == "running" and (sess.session_id == sid or w_name in owned_names):
-                to_stop.append(sess)
+        to_stop = [s for n, s in SESSIONS.items() if n in names and s is not None]
 
     stopped: list[str] = []
     for sess in to_stop:
