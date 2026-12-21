@@ -12,7 +12,7 @@ fi
 
 cd "$REPO_ROOT"
 
-TEST_WORKERS=(probe probe2 probe3 sbxtest)
+TEST_WORKERS=(probe probe2 probe3 sbxtest modelight modeover)
 cleanup_test_artifacts() {
   for w in "${TEST_WORKERS[@]}"; do
     if [[ -d "$REPO_ROOT/.worktrees/$w" ]]; then
@@ -112,5 +112,21 @@ if [[ -d "$REPO_ROOT/.worktrees/probe" ]]; then
   exit 1
 fi
 git show-ref --verify --quiet refs/heads/worker/probe
+
+# 8. --mode light vs --mode overnight select expected defaults and reject unknown modes
+if bash "$SPAWN" "modelight" --mode bogus --native --exec "true" >/dev/null 2>&1; then
+  echo "FAIL: invalid --mode 'bogus' was accepted"
+  exit 1
+fi
+LIGHT_MODEL="$(bash "$SPAWN" "modelight" --mode light --native --exec 'printf "%s" "$FACTORY_MODEL"')"
+if [[ "$LIGHT_MODEL" != "ollama/huihui_ai/qwen3.5-abliterated:9b" ]]; then
+  echo "FAIL: --mode light model mismatch: got '$LIGHT_MODEL'"
+  exit 1
+fi
+OVER_MODEL="$(bash "$SPAWN" "modeover" --mode overnight --native --exec 'printf "%s" "$FACTORY_MODEL"')"
+if [[ "$OVER_MODEL" != "ollama/huihui_ai/qwen3-coder-abliterated:30b" ]]; then
+  echo "FAIL: --mode overnight model mismatch: got '$OVER_MODEL'"
+  exit 1
+fi
 
 echo "PASS: all sandbox and swarm spawner tests passed"
