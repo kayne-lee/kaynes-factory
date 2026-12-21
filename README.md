@@ -31,7 +31,13 @@ A sandboxed public "agent house" for running local AI agent swarms (OpenCode + O
    ./swarm/spawn.sh exp-1 --mode overnight
    ```
 
-3. **Review and merge worker output:**
+3. **Optional local web studio (painting theme, localhost only):**
+   ```bash
+   ./swarm/ui.sh
+   # Opens at http://127.0.0.1:8787 (0 MB RAM when not running)
+   ```
+
+4. **Review and merge worker output:**
    ```bash
    git diff main..worker/coder-1
    git merge worker/coder-1
