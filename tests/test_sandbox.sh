@@ -12,7 +12,7 @@ fi
 
 cd "$REPO_ROOT"
 
-TEST_WORKERS=(probe probe2 probe3 sbxtest modelight modeover)
+TEST_WORKERS=(probe probe2 probe3 sbxtest modelight modeover modedef modeovr)
 cleanup_test_artifacts() {
   for w in "${TEST_WORKERS[@]}"; do
     if [[ -d "$REPO_ROOT/.worktrees/$w" ]]; then
@@ -113,19 +113,33 @@ if [[ -d "$REPO_ROOT/.worktrees/probe" ]]; then
 fi
 git show-ref --verify --quiet refs/heads/worker/probe
 
-# 8. --mode light vs --mode overnight select expected defaults and reject unknown modes
+# 8. --mode defaults, light vs overnight, --model override, and sbx handling
 if bash "$SPAWN" "modelight" --mode bogus --native --exec "true" >/dev/null 2>&1; then
   echo "FAIL: invalid --mode 'bogus' was accepted"
   exit 1
 fi
-LIGHT_MODEL="$(bash "$SPAWN" "modelight" --mode light --native --exec 'printf "%s" "$FACTORY_MODEL"')"
-if [[ "$LIGHT_MODEL" != "ollama/huihui_ai/qwen3.5-abliterated:9b" ]]; then
-  echo "FAIL: --mode light model mismatch: got '$LIGHT_MODEL'"
+DEF_OUT="$(bash "$SPAWN" "modedef" --native --exec 'printf "%s|%s" "$FACTORY_MODE" "$FACTORY_MODEL"')"
+if [[ "$DEF_OUT" != "light|ollama/huihui_ai/qwen3.5-abliterated:9b" ]]; then
+  echo "FAIL: default mode/model mismatch: got '$DEF_OUT'"
   exit 1
 fi
-OVER_MODEL="$(bash "$SPAWN" "modeover" --mode overnight --native --exec 'printf "%s" "$FACTORY_MODEL"')"
-if [[ "$OVER_MODEL" != "ollama/huihui_ai/qwen3-coder-abliterated:30b" ]]; then
-  echo "FAIL: --mode overnight model mismatch: got '$OVER_MODEL'"
+LIGHT_OUT="$(bash "$SPAWN" "modelight" --mode light --native --exec 'printf "%s|%s" "$FACTORY_MODE" "$FACTORY_MODEL"')"
+if [[ "$LIGHT_OUT" != "light|ollama/huihui_ai/qwen3.5-abliterated:9b" ]]; then
+  echo "FAIL: --mode light mismatch: got '$LIGHT_OUT'"
+  exit 1
+fi
+OVER_OUT="$(bash "$SPAWN" "modeover" --mode overnight --native --exec 'printf "%s|%s" "$FACTORY_MODE" "$FACTORY_MODEL"')"
+if [[ "$OVER_OUT" != "overnight|ollama/huihui_ai/qwen3-coder-abliterated:30b" ]]; then
+  echo "FAIL: --mode overnight mismatch: got '$OVER_OUT'"
+  exit 1
+fi
+OVR_OUT="$(bash "$SPAWN" "modeovr" --mode overnight --model ollama/huihui_ai/gemma-4-abliterated:26b --native --exec 'printf "%s|%s" "$FACTORY_MODE" "$FACTORY_MODEL"')"
+if [[ "$OVR_OUT" != "overnight|ollama/huihui_ai/gemma-4-abliterated:26b" ]]; then
+  echo "FAIL: --model override mismatch: got '$OVR_OUT'"
+  exit 1
+fi
+if bash "$SPAWN" "sbxtest" --model ollama/huihui_ai/gemma-4-abliterated:26b >/dev/null 2>&1; then
+  echo "FAIL: sbx mode accepted --model without --native"
   exit 1
 fi
 

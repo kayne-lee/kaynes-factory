@@ -18,16 +18,16 @@ A sandboxed public "agent house" for running local AI agent swarms (OpenCode + O
 
 2. **Spawn an isolated swarm worker** (creates `.worktrees/<name>` on branch `worker/<name>`):
    ```bash
-   # Light mode (default): 9B model (6.6 GB) + nice -n 10 so foreground apps stay fast
+   # Light mode (default): 9B model (6.6 GB) + nice -n 10 (lowers client/tool CPU priority)
    ./swarm/spawn.sh research-1 --native --mode light
 
-   # Overnight / away mode: 30B model (18 GB) + caffeinate -i so your Mac stays awake
+   # Overnight / away mode: 30B model (18 GB) + caffeinate -i (prevents idle sleep)
    ./swarm/spawn.sh coder-1 --native --mode overnight
 
    # Override model in either mode (e.g. Gemma 4 26B overnight)
    ./swarm/spawn.sh idea-1 --native --mode overnight --model ollama/huihui_ai/gemma-4-abliterated:26b
 
-   # Docker Sandboxes (sbx) microVM (requires `brew install docker/tap/sbx && sbx login`)
+   # Docker Sandboxes (sbx) microVM (--mode applies host nice/caffeinate; pick model via /models inside OpenCode)
    ./swarm/spawn.sh exp-1 --mode overnight
    ```
 

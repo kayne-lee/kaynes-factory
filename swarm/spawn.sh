@@ -23,7 +23,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --model)
-      [[ $# -lt 2 ]] && usage
+      [[ $# -lt 2 || -z "$2" ]] && { echo "ERROR: --model requires a non-empty value" >&2; exit 1; }
       MODEL="$2"
       shift 2
       ;;
@@ -58,8 +58,6 @@ case "$MODE" in
     exit 1
     ;;
 esac
-MODEL="${MODEL:-$DEFAULT_MODEL}"
-
 if ! LC_ALL=C bash -c '[[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]' _ "$WORKER"; then
   echo "ERROR: worker name must match ^[a-z0-9][a-z0-9_-]{0,31}$ (got '$WORKER')" >&2
   exit 1
@@ -70,6 +68,10 @@ if [[ "$NATIVE" -eq 0 ]]; then
     echo "ERROR: --exec is only supported with --native." >&2
     exit 1
   fi
+  if [[ -n "$MODEL" ]]; then
+    echo "ERROR: --model is only forwarded in --native mode (in sbx, pick the model inside OpenCode with /models)." >&2
+    exit 1
+  fi
   if ! command -v sbx >/dev/null 2>&1; then
     echo "ERROR: Docker Sandboxes ('sbx') not found." >&2
     echo "Install it with: brew trust docker/tap && brew install docker/tap/sbx && sbx login" >&2
@@ -77,6 +79,8 @@ if [[ "$NATIVE" -eq 0 ]]; then
     exit 1
   fi
 fi
+
+MODEL="${MODEL:-$DEFAULT_MODEL}"
 
 COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
 MAIN_ROOT="$(dirname "$COMMON_DIR")"
@@ -93,9 +97,15 @@ mkdir -p "$MAIN_ROOT/.worktrees"
 git -C "$MAIN_ROOT" worktree add -q "$WORKTREE_DIR" -b "$BRANCH"
 
 if [[ "$NATIVE" -eq 0 ]]; then
-  echo "Launching worker '$WORKER' in Docker sbx microVM ($WORKTREE_DIR)..."
+  SBX_CMD=(sbx run --name "$WORKER" sbx/opencode:latest "$WORKTREE_DIR")
+  if [[ "$MODE" == "light" ]]; then
+    SBX_CMD=(nice -n 10 "${SBX_CMD[@]}")
+  elif [[ "$MODE" == "overnight" ]] && command -v caffeinate >/dev/null 2>&1; then
+    SBX_CMD=(caffeinate -i "${SBX_CMD[@]}")
+  fi
+  echo "Launching worker '$WORKER' in Docker sbx microVM ($WORKTREE_DIR, mode: $MODE)..."
   cd "$WORKTREE_DIR"
-  exec sbx run --name "$WORKER" sbx/opencode:latest "$WORKTREE_DIR"
+  exec "${SBX_CMD[@]}"
 fi
 
 # --native: macOS Seatbelt (sandbox-exec) zero-RAM jail
