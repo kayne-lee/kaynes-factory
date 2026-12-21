@@ -9,6 +9,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -399,6 +400,30 @@ class VaultPrivacy(Base):
         git("remote", "set-url", "origin", "git@github.com:someone/renamed.git")
         with mock.patch.object(config, "FRAMEWORK_ROOT", fork):
             self.assert_refused("public framework repo")
+
+
+class UiServer(Base):
+    def get(self, path):
+        async def call():
+            transport = httpx.ASGITransport(app=server.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:1") as client:
+                return await client.get(path)
+
+        with mock.patch.object(server.app.state, "allowed_hosts", {"127.0.0.1:1"}):
+            return asyncio.run(call())
+
+    def test_page_loads_nothing_from_other_hosts(self):
+        page = self.get("/")
+        csp = page.headers["content-security-policy"]
+        self.assertNotIn("https:", csp)
+        self.assertIn("script-src 'self';", csp)
+        self.assertIsNone(re.search(r"<script(?![^>]*\bsrc=)|\son\w+=", page.text), "inline script")
+        urls = re.findall(r'(?:src|href)="([^"]+)"', page.text)
+        with open(os.path.join(ROOT, "ui/static/styles.css"), encoding="utf-8") as f:
+            urls += [f"/static/{u}" for u in re.findall(r'url\("([^"]+)"\)', f.read())]
+        self.assertGreater(len(urls), 7)
+        for url in urls:
+            self.assertEqual(self.get(url).status_code, 200, url)
 
 
 if __name__ == "__main__":
