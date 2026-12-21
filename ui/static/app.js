@@ -1172,22 +1172,38 @@ async function loadDrawerDiff(worker) {
 // File Drawer
 async function openFileDrawer(path) {
   closeAgentDrawer();
-  drawerFile = { path };
+  const file = drawerFile = { path };
   fileEditing = false;
+  const preview = document.getElementById("file-preview");
+  const note = document.getElementById("file-note");
+  // Saving overwrites the whole file, so editing stays off until all of it has loaded.
+  document.getElementById("file-edit-toggle").disabled = true;
+  document.getElementById("file-editor").value = "";
+  preview.textContent = "Loading...";
+  note.classList.add("hidden");
   document.getElementById("file-drawer-title").textContent = path;
   document.getElementById("file-edit-toggle").textContent = "Edit";
   document.getElementById("file-save-btn").classList.add("hidden");
   document.getElementById("file-editor").classList.add("hidden");
-  document.getElementById("file-preview").classList.remove("hidden");
+  preview.classList.remove("hidden");
   document.getElementById("file-drawer").classList.add("open");
+  let problem = "";
   try {
     const res = await fetch(`/api/file?session_id=${encodeURIComponent(currentSessionId || "")}&path=${encodeURIComponent(path)}`);
     const data = await res.json();
-    document.getElementById("file-editor").value = data.content || "";
-    renderMarkdownInto(document.getElementById("file-preview"), data.content || data.detail || "");
-  } catch {
-    document.getElementById("file-preview").textContent = "Unable to read file.";
+    if (drawerFile !== file) return;
+    if (!res.ok) throw new Error(data.detail);
+    document.getElementById("file-editor").value = data.content;
+    renderMarkdownInto(preview, data.content);
+    if (data.truncated) problem = "Editing is off: this file is too large, so only the first part is shown.";
+  } catch (err) {
+    if (drawerFile !== file) return;
+    preview.textContent = err.message || "Unable to read file.";
+    problem = "Editing is off: this file did not load.";
   }
+  document.getElementById("file-edit-toggle").disabled = Boolean(problem);
+  note.textContent = problem;
+  note.classList.toggle("hidden", !problem);
 }
 
 function closeFileDrawer() {
