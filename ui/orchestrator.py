@@ -1,9 +1,10 @@
-"""Orchestrator tool schema, execution, streaming auto-continue loop, and session compaction."""
+"""Orchestrator tool schema, execution, start-of-session intake questions, streaming auto-continue loop, and compaction."""
 
 import asyncio
 import importlib.util
 import json
 import os
+import re
 import threading
 import time
 from typing import Any
@@ -14,15 +15,18 @@ from fastapi.responses import StreamingResponse
 
 from config import (
     DEFAULT_LIGHT_MODEL,
+    DEFAULT_OLLAMA_MODEL,
     FRAMEWORK_ROOT,
     MAX_CHAT_BYTES,
     MAX_CHAT_MESSAGES,
     MAX_FILE_BYTES,
     OLLAMA_URL,
+    SESSION_ID_RE,
+    list_session_files,
     load_models,
-    safe_room_path,
+    safe_session_file_path,
 )
-from sessions import append_board_entry, read_board_text, record_session_ownership
+from sessions import append_board_entry, read_board_text, record_session_worker
 import workers as wk
 
 ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
@@ -53,31 +57,35 @@ ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "read_room_file",
-            "description": "Read a file from one of the workspace rooms (ideas, research, experiments, projects).",
+            "name": "list_files",
+            "description": "List all files saved inside this session's workspace.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file from this session's workspace.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "room": {"type": "string", "enum": ["ideas", "research", "experiments", "projects"]},
-                    "path": {"type": "string"},
-                },
-                "required": ["room", "path"],
+                "properties": {"path": {"type": "string", "description": "Relative file path inside this session (e.g. tracker.md)."}},
+                "required": ["path"],
             },
         },
     },
     {
         "type": "function",
         "function": {
-            "name": "write_room_file",
-            "description": "Write or update a Markdown or text file inside one of the workspace rooms.",
+            "name": "write_file",
+            "description": "Write or update a Markdown, code, or text file inside this session's workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "room": {"type": "string", "enum": ["ideas", "research", "experiments", "projects"]},
-                    "path": {"type": "string"},
+                    "path": {"type": "string", "description": "Relative file path inside this session (e.g. final-report.md)."},
                     "content": {"type": "string"},
                 },
-                "required": ["room", "path", "content"],
+                "required": ["path", "content"],
             },
         },
     },
@@ -139,6 +147,83 @@ ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _default_intake_questions() -> list[dict[str, Any]]:
+    return [
+        {
+            "question": "What concrete deliverable do you want at the end of this run?",
+            "options": ["Ranked Markdown report", "Working code prototype", "Structured comparison & next steps"],
+        },
+        {
+            "question": "What depth and scope should the Orchestrator target?",
+            "options": ["Fast overview (1 wave)", "Thorough multi-wave deep dive", "Exhaustive with red-team critique"],
+        },
+        {
+            "question": "Are there any constraints or areas to exclude?",
+            "options": ["No restrictions", "Avoid hype / generic AI wrappers", "Focus only on practical low-cost options"],
+        },
+    ]
+
+
+async def generate_intake_questions(body: dict[str, Any]) -> dict[str, Any]:
+    sid = str(body.get("session_id", "")).strip()
+    prompt = str(body.get("prompt", "")).strip()
+    model_id = str(body.get("model", DEFAULT_LIGHT_MODEL))
+    if not SESSION_ID_RE.match(sid):
+        raise HTTPException(status_code=400, detail="Invalid session_id")
+    if not prompt:
+        raise HTTPException(status_code=400, detail="Prompt is required")
+
+    models = {m["id"]: m["ollama_name"] for m in load_models()}
+    ollama_model = models.get(model_id, DEFAULT_OLLAMA_MODEL)
+    questions: list[dict[str, Any]] = []
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{OLLAMA_URL}/api/chat",
+                json={
+                    "model": ollama_model,
+                    "stream": False,
+                    "think": False,
+                    "format": "json",
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are the Intake Specialist for an autonomous multi-agent Orchestrator. "
+                                "Before the Orchestrator launches subagents, gather maximum clarity by asking 2 to 4 crisp, high-leverage clarifying questions "
+                                "about scope, constraints, target audience, success criteria, or exclusions that are NOT already answered in the user's prompt. "
+                                "Return STRICT JSON with this exact shape: "
+                                '{"questions": [{"question": "short specific question?", "options": ["concise option 1", "concise option 2", "concise option 3"]}]} '
+                                "Keep each question under 110 characters and each option under 45 characters."
+                            ),
+                        },
+                        {"role": "user", "content": prompt[:3000]},
+                    ],
+                    "options": {"num_ctx": 4096, "num_predict": 512},
+                },
+            )
+            if resp.status_code == 200:
+                raw = ((resp.json().get("message") or {}).get("content") or "").strip()
+                m = re.search(r"\{.*\}", raw, re.S)
+                parsed = json.loads(m.group(0) if m else raw)
+                raw_qs = parsed.get("questions") if isinstance(parsed, dict) else []
+                if isinstance(raw_qs, list):
+                    for item in raw_qs[:4]:
+                        if not isinstance(item, dict):
+                            continue
+                        q_text = str(item.get("question", "")).strip()[:160]
+                        opts = [str(o).strip()[:60] for o in (item.get("options") or []) if str(o).strip()][:4]
+                        if q_text and len(opts) >= 2:
+                            questions.append({"question": q_text, "options": opts})
+    except Exception:
+        questions = []
+
+    if not questions:
+        questions = _default_intake_questions()
+    return {"session_id": sid, "questions": questions}
+
+
 def _status_line(tool: str, t_args: dict[str, Any], res: dict[str, Any], chat_mode: str) -> str | None:
     if res.get("error"):
         return f"Tool {tool} failed: {res['error']}"
@@ -154,8 +239,8 @@ def _status_line(tool: str, t_args: dict[str, Any], res: dict[str, Any], chat_mo
         return "All active workers have finished."
     if tool == "merge_worker":
         return f"Merged `{t_args.get('name', 'worker')}` into main and cleaned up its branch."
-    if tool == "write_room_file":
-        return f"Saved `{t_args.get('room', '')}/{str(t_args.get('path', '')).lstrip('/')}`."
+    if tool == "write_file":
+        return f"Saved `{str(t_args.get('path', '')).lstrip('/')}`."
     if tool == "post_board":
         return "Posted a progress update to the Board."
     if tool == "web_search":
@@ -173,27 +258,31 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
                 w_mode = chat_mode
             if not w_task:
                 return {"error": "task is required"}
-            res = wk.start_worker_session(w_name, w_mode, "", w_task, session_id=session_id)
-            record_session_ownership(session_id, worker=w_name)
+            full_task = (
+                f"{w_task}\n\n"
+                f"Save all output files inside `sessions/{session_id}/files/` in this git worktree, then git add and git commit."
+            )
+            res = wk.start_worker_session(w_name, w_mode, "", full_task, session_id=session_id)
+            record_session_worker(session_id, w_name)
             return res
         if name == "list_workers":
             return {"workers": wk.list_workers()}
-        if name == "read_room_file":
-            target = safe_room_path(str(args.get("room", "")), str(args.get("path", "")).lstrip("/"), must_exist=True)
+        if name == "list_files":
+            return {"files": list_session_files(session_id)}
+        if name == "read_file":
+            target = safe_session_file_path(session_id, str(args.get("path", "")), must_exist=True)
             with open(target, "rb") as f:
                 return {"content": f.read(32 * 1024).decode("utf-8", errors="replace")}
-        if name == "write_room_file":
-            r = str(args.get("room", ""))
+        if name == "write_file":
             p = str(args.get("path", "")).lstrip("/")
             c = str(args.get("content", ""))
             if len(c.encode("utf-8")) > MAX_FILE_BYTES:
                 return {"error": "File too large"}
-            target = safe_room_path(r, p, must_exist=False)
+            target = safe_session_file_path(session_id, p, must_exist=False)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "w", encoding="utf-8") as f:
                 f.write(c)
-            record_session_ownership(session_id, artifacts=[f"{r}/{p}"])
-            return {"message": f"Wrote {r}/{p}"}
+            return {"message": f"Wrote {p}"}
         if name == "web_search":
             spec = importlib.util.spec_from_file_location("factory_worker", os.path.join(FRAMEWORK_ROOT, "swarm", "worker.py"))
             mod = importlib.util.module_from_spec(spec)
@@ -254,7 +343,7 @@ async def compact_chat_messages(body: dict[str, Any]) -> dict[str, Any]:
                     "messages": [
                         {
                             "role": "system",
-                            "content": "Compact this chat session into a concise Markdown summary capturing the user's goal, decisions made, files created, and current swarm status so the conversation can continue seamlessly.",
+                            "content": "Compact this chat session into a concise Markdown summary capturing the user's goal, intake answers, decisions made, files created, and current swarm status so the conversation can continue seamlessly.",
                         },
                         {"role": "user", "content": transcript[:24000]},
                     ],
@@ -275,9 +364,10 @@ async def compact_chat_messages(body: dict[str, Any]) -> dict[str, Any]:
 
 def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingResponse:
     session_id = body.get("session_id", "default")
-    if not isinstance(session_id, str) or not session_id.strip():
+    if not isinstance(session_id, str) or not session_id.strip() or not SESSION_ID_RE.match(session_id.strip()):
         session_id = "default"
-    session_id = session_id.strip()[:64]
+    else:
+        session_id = session_id.strip()
 
     model_id = body.get("model", DEFAULT_LIGHT_MODEL)
     chat_mode = body.get("mode", "light")
@@ -310,10 +400,12 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
         clean_messages.append({"role": role, "content": content})
 
     system_parts = [
-        f"You are the Orchestrator inside Kayne's Factory (active mode: {chat_mode}), a local-first research and ideation workspace with rooms: ideas/, research/, experiments/, and projects/. "
-        "You have real tools: spawn_worker (launches sandboxed subagents in isolated git worktrees, max 4 concurrent on this 24GB Mac), "
-        "wait_for_workers (waits until a running subagent finishes), merge_worker (merges a finished subagent branch into main and cleans its worktree and branch), "
-        "list_workers, read_room_file, write_room_file, read_board, post_board, and web_search. "
+        f"You are the Orchestrator inside Kayne's Factory (session: {session_id}, active mode: {chat_mode}), a local-first autonomous multi-agent workspace. "
+        "All files for this session live directly in your session workspace via list_files, read_file(path), and write_file(path, content). "
+        "You also have: spawn_worker (launches sandboxed subagents in isolated git worktrees, max 4 concurrent on this 24GB Mac), "
+        "wait_for_workers, merge_worker (merges a finished subagent branch into main and cleans its worktree and branch), "
+        "list_workers, read_board, post_board, and web_search. "
+        "INTAKE COMPLETE: Clarifying questions were already gathered from the user upfront. Do NOT ask more clarifying questions—execute autonomously right away. "
         "INCREMENTAL UPDATES: After every wave or milestone, ALWAYS send a concise, plain-English progress update message to the user summarizing what just finished, key findings, and what you are launching next. "
         "KEEP GOING UNTIL DONE: After spawning subagents, wait for them, merge their work, review their outputs, and automatically proceed to the next wave until the entire goal is finished. "
         "ERROR RECOVERY: If any tool returns an error or any subagent exits with a non-zero exit_code, do NOT stop. Inspect the error, merge any partial checkpointed work if useful, respawn or adjust the task, and keep going. "
@@ -321,14 +413,13 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
     ]
     ctx = body.get("context")
     if ctx is not None:
-        if not isinstance(ctx, dict) or not isinstance(ctx.get("room"), str) or not isinstance(ctx.get("path"), str):
+        if not isinstance(ctx, dict) or not isinstance(ctx.get("path"), str):
             raise HTTPException(status_code=400, detail="Invalid context object")
-        c_room = ctx["room"]
         c_path = ctx["path"].lstrip("/")
-        target = safe_room_path(c_room, c_path, must_exist=True)
+        target = safe_session_file_path(session_id, c_path, must_exist=True)
         with open(target, "rb") as f:
             file_text = f.read(32 * 1024).decode("utf-8", errors="replace")
-        system_parts.append(f"Active workspace file ({c_room}/{c_path}):\n\n{file_text}")
+        system_parts.append(f"Attached session file ({c_path}):\n\n{file_text}")
 
     convo: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}, *clean_messages]
 

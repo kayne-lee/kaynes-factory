@@ -26,31 +26,28 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from config import (
-    ALLOWED_ROOMS,
     DEFAULT_LIGHT_MODEL,
     DEFAULT_OLLAMA_MODEL,
     FRAMEWORK_ROOT,
     MAX_FILE_BYTES,
     REPO_ROOT,
-    SESSION_ID_RE,
     UI_DIR,
     WORKER_RE,
     is_private_vault,
-    list_room_files,
+    list_session_files,
     load_models,
     read_json_object,
     run_git,
-    safe_room_path,
+    safe_session_file_path,
     tokens_match,
 )
-from orchestrator import build_chat_stream, compact_chat_messages
+from orchestrator import build_chat_stream, compact_chat_messages, generate_intake_questions
 from sessions import (
     append_board_entry,
     compact_board_sync,
     generate_session_title,
     list_disk_sessions,
     read_board_text,
-    record_session_ownership,
     save_disk_session,
     sync_private_vault,
 )
@@ -123,14 +120,14 @@ def get_index():
 
 
 @app.get("/api/state")
-def get_state():
+def get_state(session_id: str = ""):
     with wk.SESSIONS_LOCK:
         live = [s.to_dict() for s in wk.SESSIONS.values() if s is not None]
     with wk.ORCHESTRATOR_LOCK:
         active_orch = wk.ACTIVE_ORCHESTRATOR
     return {
         "repo": os.path.basename(REPO_ROOT),
-        "rooms": {r: list_room_files(r) for r in ALLOWED_ROOMS},
+        "files": list_session_files(session_id),
         "workers": wk.list_workers(),
         "live_sessions": live,
         "active_coordinator": active_orch,
@@ -140,8 +137,8 @@ def get_state():
 
 
 @app.get("/api/file")
-def get_file(room: str = "", path: str = ""):
-    target = safe_room_path(room, path, must_exist=True)
+def get_file(session_id: str = "", path: str = ""):
+    target = safe_session_file_path(session_id, path, must_exist=True)
     try:
         with open(target, "rb") as f:
             raw = f.read(MAX_FILE_BYTES + 1)
@@ -149,21 +146,21 @@ def get_file(room: str = "", path: str = ""):
         raise HTTPException(status_code=500, detail="Unable to read file")
     truncated = len(raw) > MAX_FILE_BYTES
     content = raw[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
-    return {"room": room, "path": path, "content": content, "truncated": truncated}
+    return {"session_id": session_id, "path": path, "content": content, "truncated": truncated}
 
 
 @app.post("/api/file")
 async def save_file(request: Request):
     body = await read_json_object(request)
-    room = body.get("room")
+    sid = body.get("session_id")
     rel = body.get("path")
     content = body.get("content")
-    if not isinstance(room, str) or not isinstance(rel, str) or not isinstance(content, str):
-        raise HTTPException(status_code=400, detail="room, path, and content must be strings")
+    if not isinstance(sid, str) or not isinstance(rel, str) or not isinstance(content, str):
+        raise HTTPException(status_code=400, detail="session_id, path, and content must be strings")
     rel = rel.lstrip("/")
     if len(content.encode("utf-8")) > MAX_FILE_BYTES:
         raise HTTPException(status_code=413, detail="File too large")
-    target = safe_room_path(room, rel, must_exist=False)
+    target = safe_session_file_path(sid, rel, must_exist=False)
 
     def _write():
         os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -171,10 +168,7 @@ async def save_file(request: Request):
             f.write(content)
 
     await asyncio.to_thread(_write)
-    sid = body.get("session_id")
-    if isinstance(sid, str) and SESSION_ID_RE.match(sid):
-        await asyncio.to_thread(record_session_ownership, sid, None, [f"{room}/{rel}"])
-    return {"message": f"Saved {room}/{rel}", "room": room, "path": rel}
+    return {"message": f"Saved {rel}", "session_id": sid, "path": rel}
 
 
 @app.get("/api/sessions")
@@ -254,6 +248,12 @@ async def compact_board_api(request: Request):
     ollama_model = models.get(model_id, DEFAULT_OLLAMA_MODEL)
     compacted = await asyncio.to_thread(compact_board_sync, ollama_model, sid)
     return {"message": "Board compacted", "content": compacted, "lines": len(compacted.splitlines())}
+
+
+@app.post("/api/chat/intake")
+async def intake_questions_api(request: Request):
+    body = await read_json_object(request)
+    return await generate_intake_questions(body)
 
 
 @app.post("/api/chat/compact")

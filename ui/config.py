@@ -1,4 +1,4 @@
-"""Shared constants, workspace path helpers, and request utilities for Kayne's Factory."""
+"""Shared constants, per-session workspace path helpers, and request utilities for Kayne's Factory."""
 
 import hmac
 import json
@@ -12,7 +12,6 @@ from fastapi import HTTPException, Request
 FRAMEWORK_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
 REPO_ROOT = os.path.realpath(os.environ.get("FACTORY_WORKSPACE") or FRAMEWORK_ROOT)
 UI_DIR = os.path.join(FRAMEWORK_ROOT, "ui")
-ALLOWED_ROOMS = ("ideas", "research", "experiments", "projects")
 
 WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
@@ -70,13 +69,29 @@ def is_private_vault() -> bool:
     return True
 
 
-def list_room_files(room: str) -> list[str]:
-    room_dir = os.path.join(REPO_ROOT, room)
-    if not os.path.isdir(room_dir):
+def sessions_root() -> str:
+    return os.path.join(REPO_ROOT, "sessions")
+
+
+def session_dir(session_id: str) -> str:
+    if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    return os.path.join(sessions_root(), session_id)
+
+
+def session_files_dir(session_id: str) -> str:
+    return os.path.join(session_dir(session_id), "files")
+
+
+def list_session_files(session_id: str) -> list[str]:
+    if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
         return []
-    room_real = os.path.realpath(room_dir)
+    fdir = session_files_dir(session_id)
+    if not os.path.isdir(fdir):
+        return []
+    fdir_real = os.path.realpath(fdir)
     files: list[str] = []
-    for root, dirs, filenames in os.walk(room_dir):
+    for root, dirs, filenames in os.walk(fdir):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for name in sorted(filenames):
             if name.startswith("."):
@@ -85,10 +100,42 @@ def list_room_files(room: str) -> list[str]:
             if os.path.islink(full):
                 continue
             real = os.path.realpath(full)
-            if not real.startswith(room_real + os.sep) or not os.path.isfile(real):
+            if not real.startswith(fdir_real + os.sep) or not os.path.isfile(real):
                 continue
-            files.append(os.path.relpath(full, room_dir).replace(os.sep, "/"))
+            files.append(os.path.relpath(full, fdir).replace(os.sep, "/"))
     return files
+
+
+def safe_session_file_path(session_id: str, rel: str, must_exist: bool = True) -> str:
+    if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        raise HTTPException(status_code=400, detail="Invalid file path")
+    rel = rel.lstrip("/")
+    prefix = f"sessions/{session_id}/files/"
+    if rel.startswith(prefix):
+        rel = rel[len(prefix) :]
+    elif rel.startswith("files/"):
+        rel = rel[len("files/") :]
+    if not rel:
+        raise HTTPException(status_code=400, detail="Invalid file path")
+
+    fdir = session_files_dir(session_id)
+    fdir_real = os.path.realpath(fdir)
+    joined = os.path.join(fdir_real, rel)
+    if os.path.islink(joined):
+        raise HTTPException(status_code=403, detail="Symlinks are not allowed")
+    target_real = os.path.realpath(joined)
+    if not target_real.startswith(fdir_real + os.sep):
+        raise HTTPException(status_code=403, detail="Path escapes session workspace")
+    rel_canonical = os.path.relpath(target_real, fdir_real).replace(os.sep, "/")
+    if FORBIDDEN_FILE_RE.search(rel) or FORBIDDEN_FILE_RE.search(rel_canonical):
+        raise HTTPException(status_code=403, detail="Forbidden filename")
+    if os.path.isdir(target_real):
+        raise HTTPException(status_code=400, detail="Path is a directory")
+    if must_exist and not os.path.isfile(target_real):
+        raise HTTPException(status_code=404, detail="File not found")
+    return target_real
 
 
 def load_models() -> list[dict[str, str]]:
@@ -106,28 +153,3 @@ def load_models() -> list[dict[str, str]]:
             except Exception:
                 continue
     return []
-
-
-def safe_room_path(room: str, rel: str, must_exist: bool = True) -> str:
-    if room not in ALLOWED_ROOMS or not rel or "\x00" in rel:
-        raise HTTPException(status_code=400, detail="Invalid room or path")
-    rel = rel.lstrip("/")
-    if rel.startswith(f"{room}/"):
-        rel = rel[len(room) + 1 :]
-    if not rel:
-        raise HTTPException(status_code=400, detail="Invalid room or path")
-    room_real = os.path.realpath(os.path.join(REPO_ROOT, room))
-    joined = os.path.join(room_real, rel)
-    if os.path.islink(joined):
-        raise HTTPException(status_code=403, detail="Symlinks are not allowed")
-    target_real = os.path.realpath(joined)
-    if not target_real.startswith(room_real + os.sep):
-        raise HTTPException(status_code=403, detail="Path escapes room")
-    rel_canonical = os.path.relpath(target_real, room_real).replace(os.sep, "/")
-    if FORBIDDEN_FILE_RE.search(rel) or FORBIDDEN_FILE_RE.search(rel_canonical):
-        raise HTTPException(status_code=403, detail="Forbidden filename in public repo")
-    if os.path.isdir(target_real):
-        raise HTTPException(status_code=400, detail="Path is a directory")
-    if must_exist and not os.path.isfile(target_real):
-        raise HTTPException(status_code=404, detail="File not found")
-    return target_real

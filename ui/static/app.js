@@ -6,7 +6,7 @@ const MODE_DEFAULTS = {
   overnight: "ollama/huihui_ai/qwen3-coder-abliterated:30b"
 };
 
-let state = { rooms: {}, workers: [], live_sessions: [], models: [], active_coordinator: null };
+let state = { files: [], workers: [], live_sessions: [], models: [], active_coordinator: null };
 let mode = "light";
 let activeInsp = "swarm";
 let sessions = [];
@@ -14,6 +14,7 @@ let currentSessionId = null;
 let chatHistory = [];
 let attachedFile = null;
 let chatStreaming = false;
+let intakePending = false;
 let chatAbort = null;
 let autoScrollChat = true;
 let autoResumeCount = 0;
@@ -23,7 +24,6 @@ let drawerView = "info";
 let drawerFile = null;
 let fileEditing = false;
 let openMenuSessionId = null;
-let filesFilter = "session";
 
 let term = null;
 let fitAddon = null;
@@ -86,7 +86,7 @@ function switchInsp(insp) {
 
 // Sessions (1 session = 1 Coordinator)
 function makeSession(title = "New orchestrator", messages = []) {
-  return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages, workers: [], artifacts: [], completed_workers: [] };
+  return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages, workers: [], completed_workers: [], intake_done: messages.length > 0 };
 }
 
 function currentSession() {
@@ -168,11 +168,11 @@ function persistChat(syncToGithub = false) {
       }
     }
     document.getElementById("session-crumb").textContent = s.title;
-    apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages })
+    apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages, intake_done: Boolean(s.intake_done) })
       .then(res => {
         if (res?.session) {
           s.workers = res.session.workers || s.workers || [];
-          s.artifacts = res.session.artifacts || s.artifacts || [];
+          s.completed_workers = res.session.completed_workers || s.completed_workers || [];
           renderFilesList();
         }
         if (syncToGithub) {
@@ -251,14 +251,16 @@ function switchSession(id) {
   if (chatStreaming) { notify("Stop the active Orchestrator before switching sessions"); return; }
   const target = sessions.find(s => s.id === id);
   if (!target) return;
+  intakePending = false;
+  attachedFile = null;
+  document.getElementById("context-pill").textContent = "No file attached";
   closeAgentDrawer();
+  closeFileDrawer();
   currentSessionId = target.id;
   chatHistory = [...(target.messages || [])];
   persistChat();
   renderChatMessages();
-  renderAgentCards();
-  renderFilesList();
-  updateRunBanner();
+  fetchState();
   if (activeInsp === "board") loadBoard();
 }
 
@@ -314,7 +316,7 @@ async function restoreChat() {
 
 function renderChatMessages() {
   const col = document.getElementById("chat-col");
-  col.querySelectorAll(".msg").forEach(m => m.remove());
+  col.querySelectorAll(".msg, .intake-card").forEach(m => m.remove());
   const empty = document.getElementById("chat-empty");
   if (!chatHistory.length) { empty.classList.remove("hidden"); return; }
   empty.classList.add("hidden");
@@ -396,10 +398,135 @@ function appendChatBubble(role, text) {
   return body;
 }
 
-async function sendChat(overrideText = null, isAutoResume = false) {
+async function startIntakeFlow(initialPrompt) {
+  const cur = currentSession();
+  if (!cur || intakePending || chatStreaming) return;
+  intakePending = true;
+  document.getElementById("chat-empty").classList.add("hidden");
+  const col = document.getElementById("chat-col");
+
+  const previewUser = appendChatBubble("user", initialPrompt);
+  const card = document.createElement("div");
+  card.className = "intake-card";
+  card.innerHTML = `<div class="intake-head"><span class="intake-title">Clarifying questions before starting</span><span class="intake-sub">Gathering details...</span></div>`;
+  col.appendChild(card);
+  maybeScrollChat();
+
+  let questions = [];
+  try {
+    const res = await apiPost("/api/chat/intake", {
+      session_id: cur.id,
+      prompt: initialPrompt,
+      model: document.getElementById("model-select").value
+    });
+    questions = Array.isArray(res.questions) ? res.questions : [];
+  } catch {
+    questions = [];
+  }
+
+  if (!questions.length) {
+    card.remove();
+    previewUser.parentElement.remove();
+    cur.intake_done = true;
+    intakePending = false;
+    sendChat(initialPrompt, false, true);
+    return;
+  }
+
+  card.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "intake-head";
+  const titleEl = document.createElement("span");
+  titleEl.className = "intake-title";
+  titleEl.textContent = "Clarifying questions before starting";
+  const subEl = document.createElement("span");
+  subEl.className = "intake-sub";
+  subEl.textContent = "Asked once at the start of each session";
+  head.append(titleEl, subEl);
+  card.appendChild(head);
+
+  const answers = questions.map(() => ({ selected: "", custom: "" }));
+  questions.forEach((q, idx) => {
+    const qBox = document.createElement("div");
+    qBox.className = "intake-q";
+    const lbl = document.createElement("div");
+    lbl.className = "intake-q-label";
+    lbl.textContent = `${idx + 1}. ${q.question}`;
+    const optsRow = document.createElement("div");
+    optsRow.className = "intake-opts";
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.className = "intake-input";
+    inp.placeholder = "Or type a custom answer...";
+
+    const optBtns = [];
+    for (const opt of (q.options || [])) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "intake-opt";
+      b.textContent = opt;
+      b.onclick = () => {
+        const already = answers[idx].selected === opt;
+        answers[idx].selected = already ? "" : opt;
+        optBtns.forEach(x => x.classList.toggle("selected", x.textContent === answers[idx].selected));
+        if (answers[idx].selected) { inp.value = ""; answers[idx].custom = ""; }
+      };
+      optBtns.push(b);
+      optsRow.appendChild(b);
+    }
+    inp.addEventListener("input", () => {
+      answers[idx].custom = inp.value.trim();
+      if (answers[idx].custom) {
+        answers[idx].selected = "";
+        optBtns.forEach(x => x.classList.remove("selected"));
+      }
+    });
+    qBox.append(lbl, optsRow, inp);
+    card.appendChild(qBox);
+  });
+
+  const foot = document.createElement("div");
+  foot.className = "intake-foot";
+  const skipBtn = document.createElement("button");
+  skipBtn.type = "button";
+  skipBtn.className = "btn ghost sm";
+  skipBtn.textContent = "Skip and run";
+  const goBtn = document.createElement("button");
+  goBtn.type = "button";
+  goBtn.className = "btn primary sm";
+  goBtn.textContent = "Submit and start Orchestrator";
+
+  const launch = (withAnswers) => {
+    card.remove();
+    previewUser.parentElement.remove();
+    cur.intake_done = true;
+    intakePending = false;
+    let finalPrompt = initialPrompt;
+    if (withAnswers) {
+      const lines = [];
+      questions.forEach((q, idx) => {
+        const val = answers[idx].custom || answers[idx].selected;
+        if (val) lines.push(`- ${q.question} -> ${val}`);
+      });
+      if (lines.length) {
+        finalPrompt = `${initialPrompt}\n\nClarifications:\n${lines.join("\n")}`;
+      }
+    }
+    sendChat(finalPrompt, false, true);
+  };
+
+  skipBtn.onclick = () => launch(false);
+  goBtn.onclick = () => launch(true);
+  foot.append(skipBtn, goBtn);
+  card.appendChild(foot);
+  maybeScrollChat();
+}
+
+async function sendChat(overrideText = null, isAutoResume = false, skipIntake = false) {
   const hasOverride = typeof overrideText === "string";
   const sendBtn = document.getElementById("send-chat-btn");
   if (chatStreaming && chatAbort && !hasOverride) { chatAbort.abort(); return; }
+  if (intakePending) { notify("Answer or skip the clarifying questions first"); return; }
   if (state.active_coordinator && state.active_coordinator !== currentSessionId) {
     notify("Another Orchestrator session is already running");
     return;
@@ -407,6 +534,15 @@ async function sendChat(overrideText = null, isAutoResume = false) {
   const input = document.getElementById("chat-input");
   const text = hasOverride ? overrideText : input.value.trim();
   if (!text || chatStreaming) return;
+
+  const cur = currentSession();
+  if (!skipIntake && !isAutoResume && cur && !cur.intake_done && chatHistory.length === 0) {
+    input.value = "";
+    startIntakeFlow(text);
+    return;
+  }
+  if (cur) cur.intake_done = true;
+
   if (!isAutoResume) {
     input.value = "";
     autoResumeCount = 0;
@@ -482,10 +618,9 @@ async function sendChat(overrideText = null, isAutoResume = false) {
         chip.textContent = target ? `${parsed.tool_call.name}: ${target}` : parsed.tool_call.name;
         if (parsed.tool_call.name === "spawn_worker" && target) {
           chip.onclick = () => openAgentDrawer(target);
-        } else if ((parsed.tool_call.name === "write_room_file" || parsed.tool_call.name === "read_room_file") && parsed.tool_call.args?.room && parsed.tool_call.args?.path) {
-          const r = parsed.tool_call.args.room;
-          const p = parsed.tool_call.args.path.replace(new RegExp(`^${r}/`), "");
-          chip.onclick = () => openFileDrawer(r, p);
+        } else if ((parsed.tool_call.name === "write_file" || parsed.tool_call.name === "read_file") && parsed.tool_call.args?.path) {
+          const p = parsed.tool_call.args.path.replace(/^\/+/, "");
+          chip.onclick = () => openFileDrawer(p);
         }
         slot.toolCount += 1;
         slot.activitySummary.textContent = `Activity (${slot.toolCount} ${slot.toolCount === 1 ? "action" : "actions"})`;
@@ -623,7 +758,8 @@ async function sendChat(overrideText = null, isAutoResume = false) {
 // State polling & Right Inspector
 async function fetchState() {
   try {
-    const res = await fetch("/api/state");
+    const q = currentSessionId ? `?session_id=${encodeURIComponent(currentSessionId)}` : "";
+    const res = await fetch(`/api/state${q}`);
     if (!res.ok) return;
     state = await res.json();
   } catch { return; }
@@ -649,8 +785,8 @@ async function fetchState() {
           const disk = byId.get(s.id);
           if (disk) {
             s.workers = disk.workers || [];
-            s.artifacts = disk.artifacts || [];
             s.completed_workers = disk.completed_workers || [];
+            s.intake_done = Boolean(disk.intake_done);
           }
         }
       }
@@ -818,56 +954,28 @@ function renderAgentCards() {
 function renderFilesList() {
   const box = document.getElementById("files-list");
   box.innerHTML = "";
-  const all = [];
-  for (const room of ["ideas", "research", "experiments", "projects"]) {
-    for (const path of (state.rooms[room] || [])) all.push({ room, path, key: `${room}/${path}` });
-  }
-  const cur = currentSession();
-  const owned = new Set((cur && cur.artifacts) || []);
-
-  const filterBar = document.createElement("div");
-  filterBar.style.display = "flex";
-  filterBar.style.gap = "6px";
-  const btnSess = document.createElement("button");
-  btnSess.type = "button";
-  btnSess.className = "btn sm" + (filesFilter === "session" ? "" : " ghost");
-  btnSess.textContent = `This session (${owned.size})`;
-  btnSess.onclick = () => { filesFilter = "session"; renderFilesList(); };
-  const btnAll = document.createElement("button");
-  btnAll.type = "button";
-  btnAll.className = "btn sm" + (filesFilter === "all" ? "" : " ghost");
-  btnAll.textContent = `All vault (${all.length})`;
-  btnAll.onclick = () => { filesFilter = "all"; renderFilesList(); };
-  filterBar.append(btnSess, btnAll);
-  box.appendChild(filterBar);
-
-  const shown = filesFilter === "session" ? all.filter(f => owned.has(f.key)) : all;
-  if (!shown.length) {
+  const files = Array.isArray(state.files) ? state.files : [];
+  if (!files.length) {
     const p = document.createElement("div");
     p.style.color = "var(--ink-3)";
     p.style.fontSize = "12.5px";
-    p.textContent = filesFilter === "session"
-      ? "Files created or merged by this session appear here."
-      : "Files created by the Orchestrator or its subagents appear here.";
+    p.textContent = "Files created or merged by this session appear here.";
     box.appendChild(p);
     return;
   }
-  for (const f of shown) {
+  for (const path of files) {
     const card = document.createElement("button");
     card.type = "button";
     card.className = "file-card";
-    card.onclick = () => openFileDrawer(f.room, f.path);
+    card.onclick = () => openFileDrawer(path);
     const top = document.createElement("div");
     top.className = "agent-row";
     const name = document.createElement("span");
     name.className = "truncate";
     name.style.fontFamily = "var(--font-mono)";
     name.style.fontSize = "12px";
-    name.textContent = f.path;
-    const tag = document.createElement("span");
-    tag.className = "room-tag";
-    tag.textContent = f.room;
-    top.append(name, tag);
+    name.textContent = path;
+    top.appendChild(name);
     card.appendChild(top);
     box.appendChild(card);
   }
@@ -1061,18 +1169,18 @@ async function loadDrawerDiff(worker) {
 }
 
 // File Drawer
-async function openFileDrawer(room, path) {
+async function openFileDrawer(path) {
   closeAgentDrawer();
-  drawerFile = { room, path };
+  drawerFile = { path };
   fileEditing = false;
-  document.getElementById("file-drawer-title").textContent = `${room}/${path}`;
+  document.getElementById("file-drawer-title").textContent = path;
   document.getElementById("file-edit-toggle").textContent = "Edit";
   document.getElementById("file-save-btn").classList.add("hidden");
   document.getElementById("file-editor").classList.add("hidden");
   document.getElementById("file-preview").classList.remove("hidden");
   document.getElementById("file-drawer").classList.add("open");
   try {
-    const res = await fetch(`/api/file?room=${encodeURIComponent(room)}&path=${encodeURIComponent(path)}`);
+    const res = await fetch(`/api/file?session_id=${encodeURIComponent(currentSessionId || "")}&path=${encodeURIComponent(path)}`);
     const data = await res.json();
     document.getElementById("file-editor").value = data.content || "";
     renderMarkdownInto(document.getElementById("file-preview"), data.content || data.detail || "");
@@ -1098,15 +1206,18 @@ document.getElementById("chat-input").addEventListener("keydown", (e) => {
 
 document.getElementById("new-session-btn").onclick = () => {
   if (chatStreaming) { notify("Stop the active Orchestrator before starting a new session"); return; }
+  intakePending = false;
+  attachedFile = null;
+  document.getElementById("context-pill").textContent = "No file attached";
+  closeAgentDrawer();
+  closeFileDrawer();
   const s = makeSession("New orchestrator", []);
   sessions.unshift(s);
   currentSessionId = s.id;
   chatHistory = [];
   persistChat();
   renderChatMessages();
-  renderAgentCards();
-  renderFilesList();
-  updateRunBanner();
+  fetchState();
   if (activeInsp === "board") loadBoard();
   document.getElementById("chat-input").focus();
 };
@@ -1184,9 +1295,9 @@ document.getElementById("drawer-close").onclick = closeAgentDrawer;
 document.getElementById("file-drawer-close").onclick = closeFileDrawer;
 document.getElementById("file-attach-btn").onclick = () => {
   if (!drawerFile) return;
-  attachedFile = { ...drawerFile };
-  document.getElementById("context-pill").textContent = `Attached: ${drawerFile.room}/${drawerFile.path}`;
-  notify(`Attached ${drawerFile.room}/${drawerFile.path} to Chat`);
+  attachedFile = { path: drawerFile.path };
+  document.getElementById("context-pill").textContent = `Attached: ${drawerFile.path}`;
+  notify(`Attached ${drawerFile.path} to Chat`);
 };
 document.getElementById("file-edit-toggle").onclick = () => {
   fileEditing = !fileEditing;
@@ -1199,7 +1310,7 @@ document.getElementById("file-edit-toggle").onclick = () => {
 document.getElementById("file-save-btn").onclick = async () => {
   if (!drawerFile) return;
   try {
-    const d = await apiPost("/api/file", { room: drawerFile.room, path: drawerFile.path, content: document.getElementById("file-editor").value, session_id: currentSessionId });
+    const d = await apiPost("/api/file", { session_id: currentSessionId, path: drawerFile.path, content: document.getElementById("file-editor").value });
     notify(d.message || "Saved");
     fetchState();
   } catch (err) { notify(err.message); }

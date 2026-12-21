@@ -1,9 +1,10 @@
-"""Disk-backed Orchestrator sessions, per-session boards, ownership, and private GitHub sync."""
+"""Self-contained per-session storage (sessions/<id>/session.json, board.md, files/) and private GitHub sync."""
 
 import datetime
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from typing import Any
@@ -12,7 +13,6 @@ import httpx
 from fastapi import HTTPException
 
 from config import (
-    ALLOWED_ROOMS,
     BOARD_MAX_LINES,
     DEFAULT_OLLAMA_MODEL,
     MAX_FILE_BYTES,
@@ -23,6 +23,8 @@ from config import (
     is_private_vault,
     load_models,
     run_git,
+    session_dir,
+    sessions_root,
 )
 
 SESSION_FILE_LOCK = threading.Lock()
@@ -30,8 +32,35 @@ BOARD_LOCK = threading.Lock()
 SYNC_LOCK = threading.Lock()
 
 
-def sessions_dir() -> str:
-    return os.path.join(REPO_ROOT, "sessions")
+def _session_json_path(sid: str) -> str:
+    return os.path.join(session_dir(sid), "session.json")
+
+
+def _migrate_legacy_sessions_unlocked() -> None:
+    """One-time migration of legacy flat sessions/<id>.json + <id>.board.md into sessions/<id>/."""
+    sroot = sessions_root()
+    if not os.path.isdir(sroot):
+        return
+    for name in list(os.listdir(sroot)):
+        if not name.endswith(".json"):
+            continue
+        sid = name[:-5]
+        if not SESSION_ID_RE.match(sid):
+            continue
+        old_json = os.path.join(sroot, name)
+        if os.path.islink(old_json) or not os.path.isfile(old_json):
+            continue
+        sdir = os.path.join(sroot, sid)
+        os.makedirs(sdir, exist_ok=True)
+        new_json = os.path.join(sdir, "session.json")
+        if not os.path.exists(new_json):
+            shutil.move(old_json, new_json)
+        else:
+            os.remove(old_json)
+        old_board = os.path.join(sroot, f"{sid}.board.md")
+        new_board = os.path.join(sdir, "board.md")
+        if os.path.isfile(old_board) and not os.path.islink(old_board) and not os.path.exists(new_board):
+            shutil.move(old_board, new_board)
 
 
 def heuristic_title(prompt: str) -> str:
@@ -49,36 +78,38 @@ def heuristic_title(prompt: str) -> str:
 
 
 def list_disk_sessions() -> list[dict[str, Any]]:
-    sdir = sessions_dir()
-    if not os.path.isdir(sdir):
-        return []
-    out: list[dict[str, Any]] = []
-    for name in sorted(os.listdir(sdir)):
-        if not name.endswith(".json"):
-            continue
-        full = os.path.join(sdir, name)
-        if os.path.islink(full) or not os.path.isfile(full):
-            continue
-        try:
-            with open(full, encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict) and isinstance(data.get("id"), str):
-                out.append(data)
-        except Exception:
-            continue
-    out.sort(key=lambda s: float(s.get("updated_at", 0)), reverse=True)
-    return out
+    with SESSION_FILE_LOCK:
+        _migrate_legacy_sessions_unlocked()
+        sroot = sessions_root()
+        if not os.path.isdir(sroot):
+            return []
+        out: list[dict[str, Any]] = []
+        for entry in sorted(os.listdir(sroot)):
+            if not SESSION_ID_RE.match(entry):
+                continue
+            full = os.path.join(sroot, entry, "session.json")
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            try:
+                with open(full, encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("id"), str):
+                    out.append(data)
+            except Exception:
+                continue
+        out.sort(key=lambda s: float(s.get("updated_at", 0)), reverse=True)
+        return out
 
 
 def _read_session_unlocked(sid: str) -> dict[str, Any]:
-    target = os.path.join(sessions_dir(), f"{sid}.json")
+    target = _session_json_path(sid)
     data: dict[str, Any] = {
         "id": sid,
         "title": "Orchestrator",
         "updated_at": time.time(),
+        "intake_done": False,
         "messages": [],
         "workers": [],
-        "artifacts": [],
         "completed_workers": [],
     }
     if os.path.isfile(target) and not os.path.islink(target):
@@ -93,28 +124,22 @@ def _read_session_unlocked(sid: str) -> dict[str, Any]:
 
 
 def _write_session_unlocked(sid: str, data: dict[str, Any]) -> None:
-    sdir = sessions_dir()
+    sdir = session_dir(sid)
     os.makedirs(sdir, exist_ok=True)
-    target = os.path.join(sdir, f"{sid}.json")
+    target = os.path.join(sdir, "session.json")
     with open(target, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
 
-def record_session_ownership(sid: str, worker: str | None = None, artifacts: list[str] | None = None) -> None:
-    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+def record_session_worker(sid: str, worker: str) -> None:
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid) or not WORKER_RE.match(worker):
         return
     with SESSION_FILE_LOCK:
         data = _read_session_unlocked(sid)
         w_list = [str(w) for w in (data.get("workers") or []) if isinstance(w, str)]
-        a_list = [str(a) for a in (data.get("artifacts") or []) if isinstance(a, str)]
-        if worker and WORKER_RE.match(worker) and worker not in w_list:
+        if worker not in w_list:
             w_list.append(worker)
-        for art in (artifacts or []):
-            clean = art.lstrip("/")
-            if "/" in clean and clean.split("/", 1)[0] in ALLOWED_ROOMS and clean not in a_list:
-                a_list.append(clean)
         data["workers"] = w_list
-        data["artifacts"] = a_list
         data["updated_at"] = time.time()
         _write_session_unlocked(sid, data)
 
@@ -156,21 +181,18 @@ def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
     with SESSION_FILE_LOCK:
         prev = _read_session_unlocked(sid)
         workers = [str(w) for w in (prev.get("workers") or []) if isinstance(w, str)]
-        artifacts = [str(a) for a in (prev.get("artifacts") or []) if isinstance(a, str)]
         completed = [c for c in (prev.get("completed_workers") or []) if isinstance(c, dict)]
         for w in (session.get("workers") or []):
             if isinstance(w, str) and WORKER_RE.match(w) and w not in workers:
                 workers.append(w)
-        for a in (session.get("artifacts") or []):
-            if isinstance(a, str) and "/" in a and a.split("/", 1)[0] in ALLOWED_ROOMS and a not in artifacts:
-                artifacts.append(a)
+        intake_done = bool(session.get("intake_done", prev.get("intake_done", False))) or bool(clean_msgs)
         record = {
             "id": sid,
             "title": title,
             "updated_at": time.time(),
+            "intake_done": intake_done,
             "messages": clean_msgs,
             "workers": workers,
-            "artifacts": artifacts,
             "completed_workers": completed[-40:],
         }
         _write_session_unlocked(sid, record)
@@ -211,7 +233,7 @@ async def generate_session_title(sid: str, prompt: str, model_id: str) -> str:
         except Exception:
             pass
     with SESSION_FILE_LOCK:
-        target = os.path.join(sessions_dir(), f"{sid}.json")
+        target = _session_json_path(sid)
         if os.path.isfile(target) and not os.path.islink(target):
             data = _read_session_unlocked(sid)
             data["title"] = title
@@ -228,7 +250,7 @@ def sync_private_vault(reason: str = "update sessions") -> dict[str, Any]:
     with SYNC_LOCK:
         paths = [
             p
-            for p in ("sessions", "BOARD.md", "ideas", "research", "experiments", "projects")
+            for p in ("sessions", "BOARD.md")
             if os.path.exists(os.path.join(REPO_ROOT, p)) or run_git("ls-files", "--", p).stdout.strip()
         ]
         if not paths:
@@ -248,9 +270,9 @@ def sync_private_vault(reason: str = "update sessions") -> dict[str, Any]:
 
 def board_path(session_id: str = "") -> str:
     if isinstance(session_id, str) and SESSION_ID_RE.match(session_id):
-        sdir = sessions_dir()
+        sdir = session_dir(session_id)
         os.makedirs(sdir, exist_ok=True)
-        return os.path.join(sdir, f"{session_id}.board.md")
+        return os.path.join(sdir, "board.md")
     return os.path.join(REPO_ROOT, "BOARD.md")
 
 
