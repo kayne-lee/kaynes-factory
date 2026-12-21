@@ -2,22 +2,23 @@ const STAGES = {
   intake: {
     activeDot: false,
     center: `
-      <div class="demo-msg-user">Research realistic B2B startup ideas grounded in YC RFS and messy manual workflows across healthcare, freight, trades, and insurance.</div>
+      <div class="demo-msg-user">Research multi-agent swarm topologies (hub-and-spoke, wave pipelines, and peer mesh) for local 9B to 30B models on 24 GB Apple Silicon. Benchmark token overhead, failure modes, and merge reliability.</div>
       <div class="demo-intake">
         <div class="demo-intake-title">Clarifying questions before starting</div>
         <div class="demo-q">
           1. What concrete deliverable do you want at the end?
           <div class="demo-pills">
-            <span class="demo-pill picked">Top-5 ranked memo + 7-day plan</span>
-            <span class="demo-pill">Working code prototype</span>
-            <span class="demo-pill">Market map only</span>
+            <span class="demo-pill picked">Architecture memo + benchmark table</span>
+            <span class="demo-pill">Working Python harness</span>
+            <span class="demo-pill">Literature survey only</span>
           </div>
         </div>
         <div class="demo-q">
-          2. Which verticals should scouts prioritize?
+          2. Which failure modes should subagents stress-test first?
           <div class="demo-pills">
-            <span class="demo-pill picked">Focus on specific verticals</span>
-            <span class="demo-pill">Broad horizontal tools</span>
+            <span class="demo-pill picked">Context bloat and circular chatter</span>
+            <span class="demo-pill">Git merge conflicts</span>
+            <span class="demo-pill">Tool-call hallucinations</span>
           </div>
         </div>
       </div>
@@ -31,10 +32,10 @@ const STAGES = {
     activeDot: true,
     center: `
       <div class="demo-feed">
-        <div class="demo-feed-row"><span class="signal-dot"></span><span>Saved <code>yc-swarm-tracker.md</code>.</span></div>
-        <div class="demo-feed-row"><span class="signal-dot"></span><span>Spawned worker <code>scout-health</code> (light mode).</span></div>
-        <div class="demo-feed-row"><span class="signal-dot"></span><span>Spawned worker <code>scout-freight</code> (light mode).</span></div>
-        <div class="demo-feed-row"><span class="signal-dot"></span><span>Spawned worker <code>scout-trades</code> (light mode).</span></div>
+        <div class="demo-feed-row"><span class="signal-dot"></span><span>Saved <code>swarm-topology-plan.md</code>.</span></div>
+        <div class="demo-feed-row"><span class="signal-dot"></span><span>Spawned worker <code>topo-hub</code> (overnight mode).</span></div>
+        <div class="demo-feed-row"><span class="signal-dot"></span><span>Spawned worker <code>topo-wave</code> (overnight mode).</span></div>
+        <div class="demo-feed-row"><span class="signal-dot"></span><span>Spawned worker <code>topo-mesh</code> (overnight mode).</span></div>
         <div class="demo-feed-row"><span class="signal-dot"></span><span>Waiting for 3 running subagents to finish...</span></div>
       </div>
       <div class="demo-banner">
@@ -45,16 +46,16 @@ const STAGES = {
     right: `
       <div class="demo-sec-label">Running (3)</div>
       <div class="demo-agent">
-        <div class="demo-agent-top"><span>scout-health</span><span class="demo-agent-sub">light 48s</span></div>
-        <div class="demo-agent-line">Searching web: "ASC prior auth manual"</div>
+        <div class="demo-agent-top"><span>topo-hub</span><span class="demo-agent-sub">overnight 54s</span></div>
+        <div class="demo-agent-line">Searching web: "orchestrator worker LLM latency"</div>
       </div>
       <div class="demo-agent">
-        <div class="demo-agent-top"><span>scout-freight</span><span class="demo-agent-sub">light 48s</span></div>
-        <div class="demo-agent-line">Writing research/yc-freight.md</div>
+        <div class="demo-agent-top"><span>topo-wave</span><span class="demo-agent-sub">overnight 52s</span></div>
+        <div class="demo-agent-line">Writing wave-pipeline-eval.md</div>
       </div>
       <div class="demo-agent">
-        <div class="demo-agent-top"><span>scout-trades</span><span class="demo-agent-sub">light 46s</span></div>
-        <div class="demo-agent-line">Reading page: ycombinator.com/rfs</div>
+        <div class="demo-agent-top"><span>topo-mesh</span><span class="demo-agent-sub">overnight 49s</span></div>
+        <div class="demo-agent-line">Benchmarking peer chatter token overhead</div>
       </div>
     `
   },
@@ -62,27 +63,27 @@ const STAGES = {
     activeDot: false,
     center: `
       <div class="demo-feed">
-        <div class="demo-feed-row"><span class="signal-dot"></span><span>Merged <code>scout-health</code>, <code>scout-freight</code>, <code>scout-trades</code> into main.</span></div>
-        <div class="demo-feed-row"><span class="signal-dot"></span><span>Saved <code>final-top-5.md</code> to session workspace.</span></div>
+        <div class="demo-feed-row"><span class="signal-dot"></span><span>Merged <code>topo-hub</code>, <code>topo-wave</code>, <code>topo-mesh</code> into main.</span></div>
+        <div class="demo-feed-row"><span class="signal-dot"></span><span>Saved <code>swarm-topology-benchmark.md</code> to session workspace.</span></div>
         <div class="demo-feed-row"><span class="signal-dot"></span><span>Synced to private GitHub repo and unloaded Ollama RAM.</span></div>
       </div>
       <div style="color:var(--ink);font-size:13px;">
-        <strong>Top wedge ready:</strong> Mid-market ASC referral and chart reconciliation engine. Full ranked Top 5 memo and 7-day customer interview script saved in <code>final-top-5.md</code>.
+        <strong>Key finding:</strong> Wave pipelines with a shared board cut token overhead by 62% vs peer-to-peer meshes on single-GPU Apple Silicon while eliminating circular loops. Full memo saved in <code>swarm-topology-benchmark.md</code>.
       </div>
     `,
     right: `
       <div class="demo-sec-label">Completed (3)</div>
       <div class="demo-agent">
-        <div class="demo-agent-top"><span>scout-health</span><span class="demo-agent-sub">merged 92s</span></div>
-        <div class="demo-agent-line">Wrote research/yc-health.md</div>
+        <div class="demo-agent-top"><span>topo-hub</span><span class="demo-agent-sub">merged 94s</span></div>
+        <div class="demo-agent-line">Wrote hub-spoke-bench.md</div>
       </div>
       <div class="demo-agent">
-        <div class="demo-agent-top"><span>scout-freight</span><span class="demo-agent-sub">merged 85s</span></div>
-        <div class="demo-agent-line">Wrote research/yc-freight.md</div>
+        <div class="demo-agent-top"><span>topo-wave</span><span class="demo-agent-sub">merged 88s</span></div>
+        <div class="demo-agent-line">Wrote wave-pipeline-eval.md</div>
       </div>
       <div class="demo-agent">
-        <div class="demo-agent-top"><span>scout-trades</span><span class="demo-agent-sub">merged 78s</span></div>
-        <div class="demo-agent-line">Wrote research/yc-trades.md</div>
+        <div class="demo-agent-top"><span>topo-mesh</span><span class="demo-agent-sub">merged 102s</span></div>
+        <div class="demo-agent-line">Wrote peer-mesh-failure-modes.md</div>
       </div>
     `
   }
