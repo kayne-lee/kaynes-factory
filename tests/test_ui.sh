@@ -145,6 +145,19 @@ SESS_OK="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: app
 SESS_GET="$(curl -sS "http://127.0.0.1:$PORT/api/sessions")"
 echo "$SESS_GET" | grep -q "Test Coord" || { echo "FAIL: saved session not returned by GET /api/sessions"; exit 1; }
 
+# Save a file owned by s-test1, auto-title it, then delete the session and verify artifact + session are both deleted
+OWNED_FILE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"room":"ideas","path":"owned-by-test.md","content":"# hi","session_id":"s-test1"}' "http://127.0.0.1:$PORT/api/file")"
+[[ "$OWNED_FILE" == "200" ]] || { echo "FAIL: POST /api/file with session_id returned $OWNED_FILE"; exit 1; }
+[[ -f "$REPO_ROOT/ideas/owned-by-test.md" ]] || { echo "FAIL: owned file not created"; exit 1; }
+
+TITLE_RES="$(curl -sS -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"session_id":"s-test1","prompt":"You are the Coordinator of a YC freight logistics startup research swarm"}' "http://127.0.0.1:$PORT/api/sessions/title")"
+echo "$TITLE_RES" | grep -q '"title"' || { echo "FAIL: /api/sessions/title did not return title: $TITLE_RES"; exit 1; }
+
+DEL_OK="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"id":"s-test1"}' "http://127.0.0.1:$PORT/api/sessions/delete")"
+[[ "$DEL_OK" == "200" ]] || { echo "FAIL: POST /api/sessions/delete returned $DEL_OK"; exit 1; }
+[[ ! -f "$REPO_ROOT/ideas/owned-by-test.md" ]] || { echo "FAIL: owned artifact was not deleted with session"; exit 1; }
+[[ ! -f "$REPO_ROOT/sessions/s-test1.json" ]] || { echo "FAIL: session file was not deleted"; exit 1; }
+
 SYNC_PUB="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"reason":"test"}' "http://127.0.0.1:$PORT/api/sessions/sync")"
 [[ "$SYNC_PUB" == "403" ]] || { echo "FAIL: public repo sync guard returned $SYNC_PUB (expected 403)"; exit 1; }
 

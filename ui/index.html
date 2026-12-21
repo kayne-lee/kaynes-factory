@@ -189,25 +189,92 @@
 
     .sessions-list { display: flex; flex-direction: column; gap: 3px; }
 
+    .session-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+      border-radius: 8px;
+      border: 1px solid transparent;
+    }
+
+    .session-row:hover { background: var(--elev); }
+    .session-row.active { background: var(--elev); border-color: var(--border); }
+
     .session-item {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 8px 10px;
-      border-radius: 8px;
-      border: 1px solid transparent;
+      padding: 8px 6px 8px 10px;
+      border: 0;
       background: transparent;
       color: var(--ink-2);
       font: inherit;
       font-size: 13px;
       cursor: pointer;
       text-align: left;
-      width: 100%;
+      flex: 1;
+      min-width: 0;
     }
 
-    .session-item:hover { background: var(--elev); color: var(--ink); }
-    .session-item.active { background: var(--elev); border-color: var(--border); color: var(--ink); }
+    .session-row:hover .session-item, .session-row.active .session-item { color: var(--ink); }
+
+    .session-menu-btn {
+      flex-shrink: 0;
+      width: 24px;
+      height: 24px;
+      margin-right: 4px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--ink-3);
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+      opacity: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .session-row:hover .session-menu-btn,
+    .session-row.active .session-menu-btn,
+    .session-menu-btn:focus-visible { opacity: 1; }
+    .session-menu-btn:hover { background: var(--hover); color: var(--ink); }
+
+    .session-popover {
+      position: absolute;
+      top: 34px;
+      right: 4px;
+      z-index: 40;
+      min-width: 132px;
+      background: rgba(18, 20, 27, 0.96);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 4px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .session-popover button {
+      border: 0;
+      background: transparent;
+      color: var(--ink);
+      font: inherit;
+      font-size: 12.5px;
+      text-align: left;
+      padding: 6px 9px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .session-popover button:hover { background: var(--hover); }
+    .session-popover button.danger { color: #fca5a5; }
+    .session-popover button.danger:hover { background: rgba(239, 68, 68, 0.16); }
 
     .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -759,6 +826,8 @@
     let drawerView = "info";
     let drawerFile = null;
     let fileEditing = false;
+    let openMenuSessionId = null;
+    let filesFilter = "session";
 
     let term = null;
     let fitAddon = null;
@@ -821,24 +890,95 @@
 
     // Sessions (1 session = 1 Coordinator)
     function makeSession(title = "New coordinator", messages = []) {
-      return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages };
+      return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages, workers: [], artifacts: [] };
     }
 
     function currentSession() {
       return sessions.find(s => s.id === currentSessionId) || sessions[0];
     }
 
+    function requestAutoTitle(sessionId, promptText) {
+      apiPost("/api/sessions/title", {
+        session_id: sessionId,
+        prompt: promptText,
+        model: document.getElementById("model-select").value
+      }).then(data => {
+        if (!data || !data.title) return;
+        const target = sessions.find(x => x.id === sessionId);
+        if (!target) return;
+        target.title = data.title;
+        if (currentSessionId === sessionId) {
+          document.getElementById("session-crumb").textContent = target.title;
+        }
+        try { localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions })); } catch {}
+        renderSessions();
+      }).catch(() => {});
+    }
+
+    async function deleteSessionById(id) {
+      const target = sessions.find(s => s.id === id);
+      if (!target) return;
+      if (chatStreaming && id === currentSessionId) {
+        notify("Stop the active Coordinator before deleting this session");
+        return;
+      }
+      if (!confirm(`Delete "${target.title}" along with its chat history, workers, and session files?`)) return;
+      try {
+        const res = await apiPost("/api/sessions/delete", { id });
+        sessions = sessions.filter(s => s.id !== id);
+        if (!sessions.length) {
+          const fresh = makeSession("New coordinator", []);
+          sessions = [fresh];
+          currentSessionId = fresh.id;
+        } else if (currentSessionId === id) {
+          currentSessionId = sessions[0].id;
+        }
+        const cur = currentSession();
+        chatHistory = [...(cur.messages || [])];
+        document.getElementById("session-crumb").textContent = cur.title;
+        try { localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions })); } catch {}
+        renderSessions();
+        renderChatMessages();
+        fetchState();
+        const extra = (res.removed_artifacts?.length || 0) + (res.removed_workers?.length || 0);
+        notify(extra ? `Deleted session and ${extra} tied items` : "Deleted session");
+      } catch (err) {
+        notify(err.message);
+      }
+    }
+
+    function renameSessionById(id) {
+      const target = sessions.find(s => s.id === id);
+      if (!target) return;
+      const next = prompt("Rename session", target.title);
+      if (!next || !next.trim()) return;
+      target.title = next.trim().slice(0, 60);
+      if (currentSessionId === id) document.getElementById("session-crumb").textContent = target.title;
+      apiPost("/api/sessions", { id: target.id, title: target.title, messages: target.messages || [] }).catch(() => {});
+      try { localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions })); } catch {}
+      renderSessions();
+    }
+
     function persistChat(syncToGithub = false) {
       const s = currentSession();
       if (s) {
         s.messages = chatHistory.slice(-60);
-        if ((s.title === "New coordinator" || s.title === "Coordinator 1") && chatHistory.length) {
+        const needsAutoTitle = (s.title === "New coordinator" || s.title === "Coordinator 1") && chatHistory.length;
+        if (needsAutoTitle) {
           const firstUser = chatHistory.find(m => m.role === "user");
-          if (firstUser) s.title = firstUser.content.trim().slice(0, 30) || "Coordinator";
+          if (firstUser) {
+            s.title = firstUser.content.trim().slice(0, 30) || "Coordinator";
+            requestAutoTitle(s.id, firstUser.content);
+          }
         }
         document.getElementById("session-crumb").textContent = s.title;
         apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages })
-          .then(() => {
+          .then(res => {
+            if (res?.session) {
+              s.workers = res.session.workers || s.workers || [];
+              s.artifacts = res.session.artifacts || s.artifacts || [];
+              renderFilesList();
+            }
             if (syncToGithub) {
               return apiPost("/api/sessions/sync", { reason: s.title }).catch(() => {});
             }
@@ -855,9 +995,12 @@
       const list = document.getElementById("sessions-list");
       list.innerHTML = "";
       for (const s of sessions) {
+        const row = document.createElement("div");
+        row.className = "session-row" + (s.id === currentSessionId ? " active" : "");
+
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "session-item" + (s.id === currentSessionId ? " active" : "");
+        btn.className = "session-item";
         const title = document.createElement("span");
         title.className = "truncate";
         title.textContent = s.title;
@@ -868,8 +1011,43 @@
           dot.className = "dot pulsing";
           btn.appendChild(dot);
         }
-        btn.onclick = () => switchSession(s.id);
-        list.appendChild(btn);
+        btn.onclick = () => { openMenuSessionId = null; switchSession(s.id); };
+
+        const menuBtn = document.createElement("button");
+        menuBtn.type = "button";
+        menuBtn.className = "session-menu-btn";
+        menuBtn.title = "Session options";
+        menuBtn.setAttribute("aria-label", `Options for ${s.title}`);
+        menuBtn.textContent = "...";
+        menuBtn.onclick = (e) => {
+          e.stopPropagation();
+          openMenuSessionId = openMenuSessionId === s.id ? null : s.id;
+          renderSessions();
+        };
+
+        row.append(btn, menuBtn);
+
+        if (openMenuSessionId === s.id) {
+          const pop = document.createElement("div");
+          pop.className = "session-popover";
+          pop.onclick = (e) => e.stopPropagation();
+
+          const renBtn = document.createElement("button");
+          renBtn.type = "button";
+          renBtn.textContent = "Rename";
+          renBtn.onclick = () => { openMenuSessionId = null; renderSessions(); renameSessionById(s.id); };
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "danger";
+          delBtn.textContent = "Delete";
+          delBtn.onclick = () => { openMenuSessionId = null; renderSessions(); deleteSessionById(s.id); };
+
+          pop.append(renBtn, delBtn);
+          row.appendChild(pop);
+        }
+
+        list.appendChild(row);
       }
     }
 
@@ -1258,6 +1436,23 @@
         if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) sel.value = MODE_DEFAULTS[mode];
       }
 
+      try {
+        const sRes = await fetch("/api/sessions");
+        if (sRes.ok) {
+          const sData = await sRes.json();
+          if (Array.isArray(sData.sessions)) {
+            const byId = new Map(sData.sessions.map(x => [x.id, x]));
+            for (const s of sessions) {
+              const disk = byId.get(s.id);
+              if (disk) {
+                s.workers = disk.workers || [];
+                s.artifacts = disk.artifacts || [];
+              }
+            }
+          }
+        }
+      } catch {}
+
       renderSessions();
       renderSwarmGraph();
       renderAgentCards();
@@ -1378,17 +1573,39 @@
       box.innerHTML = "";
       const all = [];
       for (const room of ["ideas", "research", "experiments", "projects"]) {
-        for (const path of (state.rooms[room] || [])) all.push({ room, path });
+        for (const path of (state.rooms[room] || [])) all.push({ room, path, key: `${room}/${path}` });
       }
-      if (!all.length) {
+      const cur = currentSession();
+      const owned = new Set((cur && cur.artifacts) || []);
+
+      const filterBar = document.createElement("div");
+      filterBar.style.display = "flex";
+      filterBar.style.gap = "6px";
+      const btnSess = document.createElement("button");
+      btnSess.type = "button";
+      btnSess.className = "btn sm" + (filesFilter === "session" ? "" : " ghost");
+      btnSess.textContent = `This session (${owned.size})`;
+      btnSess.onclick = () => { filesFilter = "session"; renderFilesList(); };
+      const btnAll = document.createElement("button");
+      btnAll.type = "button";
+      btnAll.className = "btn sm" + (filesFilter === "all" ? "" : " ghost");
+      btnAll.textContent = `All vault (${all.length})`;
+      btnAll.onclick = () => { filesFilter = "all"; renderFilesList(); };
+      filterBar.append(btnSess, btnAll);
+      box.appendChild(filterBar);
+
+      const shown = filesFilter === "session" ? all.filter(f => owned.has(f.key)) : all;
+      if (!shown.length) {
         const p = document.createElement("div");
         p.style.color = "var(--ink-3)";
         p.style.fontSize = "12.5px";
-        p.textContent = "Files created by the Coordinator or its subagents appear here.";
+        p.textContent = filesFilter === "session"
+          ? "Files created or merged by this session appear here."
+          : "Files created by the Coordinator or its subagents appear here.";
         box.appendChild(p);
         return;
       }
-      for (const f of all) {
+      for (const f of shown) {
         const card = document.createElement("button");
         card.type = "button";
         card.className = "file-card";
@@ -1679,11 +1896,15 @@
     document.getElementById("file-save-btn").onclick = async () => {
       if (!drawerFile) return;
       try {
-        const d = await apiPost("/api/file", { room: drawerFile.room, path: drawerFile.path, content: document.getElementById("file-editor").value });
+        const d = await apiPost("/api/file", { room: drawerFile.room, path: drawerFile.path, content: document.getElementById("file-editor").value, session_id: currentSessionId });
         notify(d.message || "Saved");
         fetchState();
       } catch (err) { notify(err.message); }
     };
+
+    document.addEventListener("click", () => {
+      if (openMenuSessionId) { openMenuSessionId = null; renderSessions(); }
+    });
 
     restoreChat();
     fetchState();

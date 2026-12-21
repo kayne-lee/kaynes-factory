@@ -93,6 +93,53 @@ def list_disk_sessions() -> list[dict[str, Any]]:
     return out
 
 
+SESSION_FILE_LOCK = threading.Lock()
+
+
+def _heuristic_title(prompt: str) -> str:
+    text = re.sub(r"\s+", " ", (prompt or "").strip())
+    text = re.sub(
+        r"^(you are (the )?(coordinator|an? [^.,:]+)[.,:\s]*|act as [^.,:]+[.,:\s]*|please\s+)",
+        "",
+        text,
+        flags=re.I,
+    ).strip()
+    words = [w for w in re.split(r"[\s/`*_#]+", text) if w]
+    title = " ".join(words[:5]).strip(" .,:;-\"'")
+    return (title[:44] if title else "Coordinator")
+
+
+def record_session_ownership(sid: str, worker: str | None = None, artifacts: list[str] | None = None) -> None:
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        return
+    with SESSION_FILE_LOCK:
+        sdir = sessions_dir()
+        os.makedirs(sdir, exist_ok=True)
+        target = os.path.join(sdir, f"{sid}.json")
+        data: dict[str, Any] = {"id": sid, "title": "Coordinator", "updated_at": time.time(), "messages": [], "workers": [], "artifacts": []}
+        if os.path.isfile(target) and not os.path.islink(target):
+            try:
+                with open(target, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data.update(loaded)
+            except Exception:
+                pass
+        w_list = [str(w) for w in (data.get("workers") or []) if isinstance(w, str)]
+        a_list = [str(a) for a in (data.get("artifacts") or []) if isinstance(a, str)]
+        if worker and WORKER_RE.match(worker) and worker not in w_list:
+            w_list.append(worker)
+        for art in (artifacts or []):
+            clean = art.lstrip("/")
+            if "/" in clean and clean.split("/", 1)[0] in ALLOWED_ROOMS and clean not in a_list:
+                a_list.append(clean)
+        data["workers"] = w_list
+        data["artifacts"] = a_list
+        data["updated_at"] = time.time()
+        with open(target, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+
+
 def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
     sid = session.get("id")
     if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
@@ -108,28 +155,117 @@ def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
             if isinstance(m.get("updates"), list):
                 entry["updates"] = [str(u)[:300] for u in m["updates"][-50:]]
             clean_msgs.append(entry)
-    record = {
-        "id": sid,
-        "title": title,
-        "updated_at": time.time(),
-        "messages": clean_msgs,
-    }
-    sdir = sessions_dir()
-    os.makedirs(sdir, exist_ok=True)
-    target = os.path.join(sdir, f"{sid}.json")
-    with open(target, "w", encoding="utf-8") as f:
-        json.dump(record, f, indent=2)
+    with SESSION_FILE_LOCK:
+        sdir = sessions_dir()
+        os.makedirs(sdir, exist_ok=True)
+        target = os.path.join(sdir, f"{sid}.json")
+        existing_workers: list[str] = []
+        existing_artifacts: list[str] = []
+        if os.path.isfile(target) and not os.path.islink(target):
+            try:
+                with open(target, encoding="utf-8") as f:
+                    prev = json.load(f)
+                if isinstance(prev, dict):
+                    existing_workers = [str(w) for w in (prev.get("workers") or []) if isinstance(w, str)]
+                    existing_artifacts = [str(a) for a in (prev.get("artifacts") or []) if isinstance(a, str)]
+            except Exception:
+                pass
+        for w in (session.get("workers") or []):
+            if isinstance(w, str) and WORKER_RE.match(w) and w not in existing_workers:
+                existing_workers.append(w)
+        for a in (session.get("artifacts") or []):
+            if isinstance(a, str) and "/" in a and a.split("/", 1)[0] in ALLOWED_ROOMS and a not in existing_artifacts:
+                existing_artifacts.append(a)
+        record = {
+            "id": sid,
+            "title": title,
+            "updated_at": time.time(),
+            "messages": clean_msgs,
+            "workers": existing_workers,
+            "artifacts": existing_artifacts,
+        }
+        with open(target, "w", encoding="utf-8") as f:
+            json.dump(record, f, indent=2)
     return record
+
+
+def delete_disk_session(sid: str) -> dict[str, Any]:
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    with COORDINATOR_LOCK:
+        if ACTIVE_COORDINATOR == sid:
+            raise HTTPException(status_code=409, detail="Stop the active Coordinator before deleting this session")
+
+    removed_workers: list[str] = []
+    removed_artifacts: list[str] = []
+    with SESSION_FILE_LOCK:
+        target = os.path.join(sessions_dir(), f"{sid}.json")
+        workers: list[str] = []
+        artifacts: list[str] = []
+        if os.path.isfile(target) and not os.path.islink(target):
+            try:
+                with open(target, encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    workers = [str(w) for w in (data.get("workers") or []) if isinstance(w, str) and WORKER_RE.match(w)]
+                    artifacts = [str(a) for a in (data.get("artifacts") or []) if isinstance(a, str)]
+            except Exception:
+                pass
+            os.remove(target)
+
+        # Check which artifacts are still referenced by any remaining session
+        other_artifacts: set[str] = set()
+        for other in list_disk_sessions():
+            for a in (other.get("artifacts") or []):
+                if isinstance(a, str):
+                    other_artifacts.add(a)
+
+    for w in workers:
+        with SESSIONS_LOCK:
+            sess = SESSIONS.get(w)
+        if sess is not None and sess.status == "running":
+            sess.stop(wait_timeout=1.5)
+        wt_path = os.path.join(REPO_ROOT, ".worktrees", w)
+        if os.path.isdir(wt_path):
+            clean_env = os.environ.copy()
+            clean_env["FACTORY_WORKSPACE"] = REPO_ROOT
+            subprocess.run(
+                [os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), w, "--force"],
+                cwd=REPO_ROOT,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20,
+            )
+        if run_git("show-ref", "--verify", "--quiet", f"refs/heads/worker/{w}").returncode == 0:
+            run_git("branch", "-D", f"worker/{w}")
+        with SESSIONS_LOCK:
+            SESSIONS.pop(w, None)
+        removed_workers.append(w)
+
+    for art in artifacts:
+        if art in other_artifacts or "/" not in art:
+            continue
+        room, rel = art.split("/", 1)
+        try:
+            real_target = safe_room_path(room, rel, must_exist=True)
+            os.remove(real_target)
+            removed_artifacts.append(art)
+        except (HTTPException, OSError):
+            pass
+
+    return {"deleted": sid, "removed_workers": removed_workers, "removed_artifacts": removed_artifacts}
 
 
 def sync_private_vault(reason: str = "update sessions") -> dict[str, Any]:
     if not is_private_vault():
         raise HTTPException(status_code=403, detail="Auto-push disabled for public framework repo (set FACTORY_WORKSPACE to a private repo)")
     with SYNC_LOCK:
-        paths = [p for p in ("sessions", "BOARD.md", "ideas", "research", "experiments", "projects") if os.path.exists(os.path.join(REPO_ROOT, p))]
+        paths = [p for p in ("sessions", "BOARD.md", "ideas", "research", "experiments", "projects") if os.path.exists(os.path.join(REPO_ROOT, p)) or run_git("ls-files", "--", p).stdout.strip()]
         if not paths:
             return {"message": "Nothing to sync", "pushed": False}
-        run_git("add", "--", *paths)
+        run_git("add", "-A", "--", *paths)
         st = run_git("diff", "--cached", "--name-only")
         if st.stdout.strip():
             safe_reason = re.sub(r"[^a-zA-Z0-9 _.:/-]", "", reason)[:72] or "update sessions"
@@ -734,6 +870,9 @@ async def save_file(request: Request):
             f.write(content)
 
     await asyncio.to_thread(_write)
+    sid = body.get("session_id")
+    if isinstance(sid, str) and SESSION_ID_RE.match(sid):
+        await asyncio.to_thread(record_session_ownership, sid, None, [f"{room}/{rel}"])
     return {"message": f"Saved {room}/{rel}", "room": room, "path": rel}
 
 
@@ -747,6 +886,77 @@ async def save_session_api(request: Request):
     body = await read_json_object(request)
     rec = await asyncio.to_thread(save_disk_session, body)
     return {"session": rec}
+
+
+@app.post("/api/sessions/title")
+async def title_session_api(request: Request):
+    body = await read_json_object(request)
+    sid = body.get("session_id", "")
+    prompt = str(body.get("prompt", "")).strip()
+    model_id = body.get("model", "ollama/huihui_ai/qwen3.5-abliterated:9b")
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    title = _heuristic_title(prompt)
+    models = {m["id"]: m["ollama_name"] for m in load_models()}
+    ollama_model = models.get(model_id, "huihui_ai/qwen3.5-abliterated:9b")
+    if prompt:
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.post(
+                    f"{OLLAMA_URL}/api/chat",
+                    json={
+                        "model": ollama_model,
+                        "stream": False,
+                        "think": False,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": "Generate a concise 3 to 5 word title summarizing the user's goal. Return ONLY the title with no quotes, no markdown, and no trailing punctuation.",
+                            },
+                            {"role": "user", "content": prompt[:1200]},
+                        ],
+                        "options": {"num_ctx": 2048, "num_predict": 24},
+                    },
+                )
+                if resp.status_code == 200:
+                    raw_t = ((resp.json().get("message") or {}).get("content") or "").strip()
+                    first_line = raw_t.splitlines()[0] if raw_t else ""
+                    cleaned = re.sub(r"^[\"'`*#:\-\s]+|[\"'`*#.,:;!\s]+$", "", first_line).strip()
+                    if 2 <= len(cleaned) <= 48:
+                        title = cleaned
+        except Exception:
+            pass
+
+    def _update_title() -> None:
+        with SESSION_FILE_LOCK:
+            target = os.path.join(sessions_dir(), f"{sid}.json")
+            if os.path.isfile(target) and not os.path.islink(target):
+                try:
+                    with open(target, encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        data["title"] = title
+                        with open(target, "w", encoding="utf-8") as f:
+                            json.dump(data, f, indent=2)
+                except Exception:
+                    pass
+
+    await asyncio.to_thread(_update_title)
+    return {"session_id": sid, "title": title}
+
+
+@app.post("/api/sessions/delete")
+async def delete_session_api(request: Request):
+    body = await read_json_object(request)
+    sid = body.get("id")
+    res = await asyncio.to_thread(delete_disk_session, sid)
+    if is_private_vault():
+        try:
+            await asyncio.to_thread(sync_private_vault, f"delete session {sid}")
+            res["synced"] = True
+        except Exception:
+            res["synced"] = False
+    return res
 
 
 @app.post("/api/sessions/sync")
@@ -1089,7 +1299,9 @@ async def chat_stream(request: Request):
                     w_mode = chat_mode
                 if not w_task:
                     return {"error": "task is required"}
-                return start_worker_session(w_name, w_mode, "", w_task)
+                res = start_worker_session(w_name, w_mode, "", w_task)
+                record_session_ownership(session_id, worker=w_name)
+                return res
             if name == "list_workers":
                 return {"workers": list_workers()}
             if name == "read_room_file":
@@ -1106,6 +1318,7 @@ async def chat_stream(request: Request):
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with open(target, "w", encoding="utf-8") as f:
                     f.write(c)
+                record_session_ownership(session_id, artifacts=[f"{r}/{p}"])
                 return {"message": f"Wrote {r}/{p}"}
             if name == "web_search":
                 import importlib.util
@@ -1144,6 +1357,12 @@ async def chat_stream(request: Request):
                             ["git", "-C", wt_path, "-c", "commit.gpgsign=false", "commit", "-m", f"chore: save work from {w_name}"],
                             capture_output=True, text=True, check=False, timeout=15,
                         )
+                touched_out = run_git("diff", "--name-only", f"HEAD..{branch}").stdout.splitlines()
+                touched_arts = [
+                    ln.strip()
+                    for ln in touched_out
+                    if "/" in ln.strip() and ln.strip().split("/", 1)[0] in ALLOWED_ROOMS
+                ]
                 res = run_git("merge", "--no-edit", branch)
                 if res.returncode != 0:
                     if run_git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
@@ -1156,6 +1375,7 @@ async def chat_stream(request: Request):
                 run_git("branch", "-d", branch)
                 with SESSIONS_LOCK:
                     SESSIONS.pop(w_name, None)
+                record_session_ownership(session_id, worker=w_name, artifacts=touched_arts)
                 return {"message": f"Merged {branch} into main and cleaned up worktree and branch"}
             if name == "read_board":
                 return {"board": read_board_text() or "(empty)"}
