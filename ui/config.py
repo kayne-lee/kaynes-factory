@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -57,17 +58,61 @@ async def read_json_object(request: Request) -> dict[str, Any]:
     return body
 
 
-def is_private_vault() -> bool:
-    """Return True only when FACTORY_WORKSPACE points at a separate non-public repo."""
+def _repo_slug(url: str) -> list[str]:
+    return re.split(r"[/:]", url.strip().lower().rstrip("/").removesuffix(".git"))[-2:]
+
+
+def _check_visibility(url: str) -> str:
+    """Ask GitHub about one push URL. Returns "" when sync is allowed, else why it isn't."""
+    try:
+        res = subprocess.run(
+            ["gh", "repo", "view", url, "--json", "visibility"],
+            capture_output=True, text=True, check=False, timeout=10, stdin=subprocess.DEVNULL,
+        )
+        visibility = json.loads(res.stdout)["visibility"] if res.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        visibility = ""
+    if visibility == "PRIVATE":
+        return ""
+    if visibility:
+        return f"Auto-sync refused: the workspace remote is {visibility.lower()} on GitHub, not private"
+    if os.environ.get("FACTORY_ALLOW_UNVERIFIED_SYNC") == "1":
+        return ""
+    return (
+        "Auto-sync refused: could not confirm that the workspace remote is private. Install gh and run "
+        "`gh auth login`, or set FACTORY_ALLOW_UNVERIFIED_SYNC=1 if you are sure the remote is private"
+    )
+
+
+VISIBILITY_TTL = 60
+_VISIBILITY_CACHE: dict[str, tuple[float, str]] = {}
+
+
+def vault_refusal(fresh: bool = False) -> str:
+    """Return why the workspace must not be pushed, or "" when every push URL is confirmed private."""
     if REPO_ROOT == FRAMEWORK_ROOT:
-        return False
-    rem = run_git("remote", "get-url", "origin")
-    if rem.returncode != 0:
-        return False
-    url = rem.stdout.strip().lower()
-    if "kaynes-factory" in url:
-        return False
-    return True
+        return "Auto-push disabled for public framework repo (set FACTORY_WORKSPACE to a private repo)"
+    # --push --all: a remote can push somewhere other than its fetch URL.
+    rem = run_git("remote", "get-url", "--push", "--all", "origin")
+    urls = rem.stdout.split("\n")[:-1]
+    if rem.returncode != 0 or not urls:
+        return "Auto-sync refused: the workspace has no origin remote"
+    framework = run_git("-C", FRAMEWORK_ROOT, "remote", "get-url", "origin").stdout
+    for url in urls:
+        if "kaynes-factory" in url.lower() or _repo_slug(url) == _repo_slug(framework):
+            return "Auto-push disabled for public framework repo (set FACTORY_WORKSPACE to a private repo)"
+        checked, reason = _VISIBILITY_CACHE.get(url, (0.0, ""))
+        if fresh or not checked or time.monotonic() - checked > VISIBILITY_TTL:
+            reason = _check_visibility(url)
+            _VISIBILITY_CACHE[url] = (time.monotonic(), reason)
+        if reason:
+            return reason
+    return ""
+
+
+def is_private_vault() -> bool:
+    """Return True only when FACTORY_WORKSPACE points at a separate repo confirmed private (briefly cached)."""
+    return not vault_refusal()
 
 
 def atomic_write(path: str, text: str) -> None:

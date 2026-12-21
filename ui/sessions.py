@@ -22,11 +22,11 @@ from config import (
     SESSION_ID_RE,
     WORKER_RE,
     atomic_write,
-    is_private_vault,
     load_models,
     run_git,
     session_dir,
     sessions_root,
+    vault_refusal,
 )
 
 SESSION_FILE_LOCK = threading.Lock()
@@ -245,12 +245,10 @@ async def generate_session_title(sid: str, prompt: str, model_id: str) -> str:
 
 
 def sync_private_vault(reason: str = "update sessions") -> dict[str, Any]:
-    if not is_private_vault():
-        raise HTTPException(
-            status_code=403,
-            detail="Auto-push disabled for public framework repo (set FACTORY_WORKSPACE to a private repo)",
-        )
     with SYNC_LOCK:
+        refusal = vault_refusal(fresh=True)
+        if refusal:
+            raise HTTPException(status_code=403, detail=refusal)
         paths = [
             p
             for p in ("sessions", "BOARD.md")

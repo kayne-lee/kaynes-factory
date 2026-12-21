@@ -199,7 +199,7 @@ async def delete_session_api(request: Request):
     body = await read_json_object(request)
     sid = body.get("id")
     res = await asyncio.to_thread(wk.delete_session_and_resources, sid)
-    if is_private_vault():
+    if await asyncio.to_thread(is_private_vault):
         try:
             await asyncio.to_thread(sync_private_vault, f"delete session {sid}")
             res["synced"] = True
