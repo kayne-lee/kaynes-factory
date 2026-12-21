@@ -2,6 +2,7 @@
 """Lightweight headless swarm worker running inside Kayne's Factory Seatbelt jail."""
 
 import datetime
+import fcntl
 import html
 import ipaddress
 import json
@@ -244,7 +245,8 @@ def run_tool(name: str, args: dict) -> dict:
             if not BOARD_PATH or not os.path.isfile(BOARD_PATH):
                 return {"board": "(empty)"}
             with open(BOARD_PATH, "rb") as f:
-                return {"board": f.read(32 * 1024).decode("utf-8", errors="replace")}
+                f.seek(max(0, os.path.getsize(BOARD_PATH) - 32 * 1024))  # newest notes are at the end
+                return {"board": f.read().decode("utf-8", errors="replace")}
         if name == "post_board":
             if not BOARD_PATH:
                 return {"error": "Message board not configured"}
@@ -253,6 +255,7 @@ def run_tool(name: str, args: dict) -> dict:
                 return {"error": "Empty message"}
             ts = datetime.datetime.now().strftime("%H:%M")
             with open(BOARD_PATH, "a", encoding="utf-8") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)  # the server rewrites this file when compacting
                 f.write(f"- [{ts}] **{WORKER_NAME}**: {msg}\n")
             return {"ok": True}
         return {"error": f"Unknown tool: {name}"}
@@ -280,6 +283,7 @@ def checkpoint_worktree(reason: str) -> None:
         try:
             ts = datetime.datetime.now().strftime("%H:%M")
             with open(BOARD_PATH, "a", encoding="utf-8") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)  # the server rewrites this file when compacting
                 f.write(f"- [{ts}] **{WORKER_NAME}**: checkpointed ({reason})\n")
         except OSError:
             pass

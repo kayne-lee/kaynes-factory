@@ -246,8 +246,9 @@ async def compact_board_api(request: Request):
     sid = str(body.get("session_id", ""))
     models = {m["id"]: m["ollama_name"] for m in load_models()}
     ollama_model = models.get(model_id, DEFAULT_OLLAMA_MODEL)
+    before = read_board_text(sid)
     compacted = await asyncio.to_thread(compact_board_sync, ollama_model, sid)
-    return {"message": "Board compacted", "content": compacted, "lines": len(compacted.splitlines())}
+    return {"message": "Board unchanged" if compacted == before else "Board compacted", "content": compacted, "lines": len(compacted.splitlines())}
 
 
 @app.post("/api/chat/intake")
