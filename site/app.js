@@ -2,7 +2,7 @@ const STAGES = {
   intake: {
     activeDot: false,
     center: `
-      <div class="demo-msg-user">Research multi-agent swarm topologies (hub-and-spoke, wave pipelines, and peer mesh) for local 9B to 30B models on 24 GB Apple Silicon. Benchmark token overhead, failure modes, and merge reliability.</div>
+      <div class="demo-msg-user">Research multi-agent swarm topologies (hub-and-spoke, wave pipelines, and peer mesh) for local open-source models. Benchmark token overhead, failure modes, and merge reliability.</div>
       <div class="demo-intake">
         <div class="demo-intake-title">Clarifying questions before starting</div>
         <div class="demo-q">

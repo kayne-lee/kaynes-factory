@@ -34,7 +34,7 @@ ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "spawn_worker",
-            "description": "Spawn a sandboxed subagent worker in an isolated git worktree to execute a task in parallel (max 4 concurrent workers).",
+            "description": "Spawn a sandboxed subagent worker in an isolated git worktree to execute a task in parallel (scales to your local hardware).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -410,7 +410,7 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
     system_parts = [
         f"You are the Orchestrator inside Kayne's Factory (session: {session_id}, active mode: {chat_mode}), a local-first autonomous multi-agent workspace. "
         "All files for this session live directly in your session workspace via list_files, read_file(path), and write_file(path, content). "
-        "You also have: spawn_worker (launches sandboxed subagents in isolated git worktrees, max 4 concurrent on this 24GB Mac), "
+        "You also have: spawn_worker (launches sandboxed subagents in isolated git worktrees, scaling to your local hardware), "
         "wait_for_workers, merge_worker (merges a finished subagent branch into main and cleans its worktree and branch), "
         "list_workers, read_board, post_board, and web_search. "
         "INTAKE COMPLETE: Clarifying questions were already gathered from the user upfront. Do NOT ask more clarifying questions—execute autonomously right away. "
