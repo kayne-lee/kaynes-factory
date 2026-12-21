@@ -22,3 +22,6 @@ node_modules/
 __pycache__/
 .venv/
 *.pyc
+
+# Eval transcripts
+evals/logs/

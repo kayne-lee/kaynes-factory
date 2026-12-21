@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset FACTORY_WORKSPACE  # never run the tests against a real private vault
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPAWN="$REPO_ROOT/swarm/spawn.sh"

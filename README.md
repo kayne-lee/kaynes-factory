@@ -63,6 +63,16 @@ FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
 bash tests/test_pre_commit.sh
 bash tests/test_ui.sh
 bash tests/test_sandbox.sh
+bash tests/test_evals.sh
+```
+
+## Evals
+
+`evals/` compares one Factory worker with a single one-shot call to the same local model, on 20 coding tasks graded by hidden tests. It measures the worker loop, not the multi-agent Orchestrator.
+
+```bash
+python3 evals/run.py --out evals/results/qwen3.5-9b.jsonl   # takes hours on a 9B model; rerun to resume
+python3 evals/run.py --summary evals/results/qwen3.5-9b.jsonl
 ```
 
 ## License
