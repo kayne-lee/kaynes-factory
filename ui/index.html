@@ -13,15 +13,17 @@
   <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
   <style>
     :root {
-      --bg: #09090b;
-      --panel: #111113;
-      --elev: #18181b;
-      --hover: #1f1f23;
-      --border: #27272a;
-      --border-strong: #3f3f46;
+      --bg: rgba(9, 10, 14, 0.54);
+      --panel: rgba(18, 20, 26, 0.58);
+      --elev: rgba(28, 31, 40, 0.56);
+      --hover: rgba(42, 46, 58, 0.62);
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+      --glass-blur: blur(22px) saturate(140%);
       --ink: #fafafa;
-      --ink-2: #a1a1aa;
-      --ink-3: #71717a;
+      --ink-2: #b4b8c2;
+      --ink-3: #767c8a;
       --green: #22c55e;
       --amber: #f59e0b;
       --red: #ef4444;
@@ -34,7 +36,11 @@
     html, body {
       margin: 0;
       height: 100%;
-      background: var(--bg);
+      background-color: #07080c;
+      background-image:
+        radial-gradient(62% 58% at 18% 14%, rgba(96, 130, 198, 0.19) 0%, transparent 65%),
+        radial-gradient(52% 52% at 84% 22%, rgba(132, 114, 196, 0.14) 0%, transparent 62%),
+        radial-gradient(58% 55% at 52% 92%, rgba(56, 128, 138, 0.14) 0%, transparent 65%);
       color: var(--ink);
       font-family: var(--font-sans);
       font-size: 13.5px;
@@ -55,6 +61,9 @@
       justify-content: space-between;
       padding: 0 16px;
       background: var(--panel);
+      backdrop-filter: var(--glass-blur);
+      -webkit-backdrop-filter: var(--glass-blur);
+      box-shadow: var(--glass-highlight);
       border-bottom: 1px solid var(--border);
       gap: 12px;
     }
@@ -175,6 +184,8 @@
 
     .sidebar {
       background: var(--panel);
+      backdrop-filter: var(--glass-blur);
+      -webkit-backdrop-filter: var(--glass-blur);
       border-right: 1px solid var(--border);
       display: flex;
       flex-direction: column;
@@ -267,6 +278,8 @@
       min-width: 0;
       min-height: 0;
       background: var(--bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
     }
 
     .pane-tabs {
@@ -277,6 +290,8 @@
       padding: 0 14px;
       border-bottom: 1px solid var(--border);
       background: var(--panel);
+      backdrop-filter: var(--glass-blur);
+      -webkit-backdrop-filter: var(--glass-blur);
       gap: 12px;
       flex-shrink: 0;
     }
@@ -356,6 +371,9 @@
     .composer {
       border-top: 1px solid var(--border);
       background: var(--panel);
+      backdrop-filter: var(--glass-blur);
+      -webkit-backdrop-filter: var(--glass-blur);
+      box-shadow: var(--glass-highlight);
       padding: 12px 16px;
       display: flex;
       flex-direction: column;
@@ -438,6 +456,8 @@
     /* Right inspector */
     .inspector {
       background: var(--panel);
+      backdrop-filter: var(--glass-blur);
+      -webkit-backdrop-filter: var(--glass-blur);
       border-left: 1px solid var(--border);
       display: flex;
       flex-direction: column;
@@ -454,9 +474,10 @@
     }
 
     .graph-box {
-      background: var(--bg);
+      background: var(--elev);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      box-shadow: var(--glass-highlight);
+      border-radius: 10px;
       padding: 10px;
     }
 
@@ -467,9 +488,10 @@
     }
 
     .agent-card {
-      background: var(--bg);
+      background: var(--elev);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      box-shadow: var(--glass-highlight);
+      border-radius: 10px;
       padding: 10px 12px;
       display: flex;
       flex-direction: column;
@@ -535,7 +557,9 @@
     .modal-bg {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.65);
+      background: rgba(5, 7, 11, 0.56);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
       display: grid;
       place-items: center;
       z-index: 40;
@@ -544,9 +568,12 @@
     .modal {
       width: 380px;
       max-width: 92vw;
-      background: var(--panel);
+      background: rgba(20, 23, 30, 0.78);
+      backdrop-filter: blur(28px) saturate(150%);
+      -webkit-backdrop-filter: blur(28px) saturate(150%);
       border: 1px solid var(--border-strong);
-      border-radius: 10px;
+      box-shadow: var(--glass-highlight), 0 24px 60px rgba(0, 0, 0, 0.45);
+      border-radius: 12px;
       padding: 18px;
       display: flex;
       flex-direction: column;
