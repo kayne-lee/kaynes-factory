@@ -119,6 +119,10 @@ fi
 WORKER_TMP="$(mktemp -d "${TMPDIR:-/tmp}/kaynes-factory-${WORKER}.XXXXXX")"
 trap 'rm -rf "$WORKER_TMP"' EXIT INT TERM
 mkdir -p "$WORKER_TMP/xdg-data" "$WORKER_TMP/xdg-state" "$WORKER_TMP/xdg-cache"
+if [[ -d "$HOME/.cache/opencode" ]]; then
+  # APFS copy-on-write clone gives workers installed plugins (ponytail/superpowers) without exposing host opencode.db
+  cp -cR "$HOME/.cache/opencode" "$WORKER_TMP/xdg-cache/opencode" 2>/dev/null || cp -R "$HOME/.cache/opencode" "$WORKER_TMP/xdg-cache/opencode"
+fi
 
 realpath_sbpl() {
   python3 -c 'import os,sys; p=os.path.realpath(sys.argv[1]); print(p.replace("\\","\\\\").replace("\"","\\\""))' "$1"
