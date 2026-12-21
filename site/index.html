@@ -139,12 +139,16 @@
             <div class="spec-val">macOS <code>sandbox-exec</code> denies reads across <code>$HOME</code> and sibling worktrees by default, allowing writes only inside the worker's own worktree, session board, and temp directory.</div>
           </div>
           <div class="spec-row">
+            <div class="spec-key">Restricted local network</div>
+            <div class="spec-val">On localhost, swarm workers can reach only the Ollama port, so they cannot call the Command Center or other local services.</div>
+          </div>
+          <div class="spec-row">
             <div class="spec-key">Git host-RCE protection</div>
             <div class="spec-val">Kernel rules block writes to <code>.git/hooks</code>, <code>.git/config</code>, <code>HEAD</code>, <code>refs/heads/main</code>, and <code>refs/remotes</code>. Workers commit only to their own <code>worker/&lt;name&gt;</code> branch.</div>
           </div>
           <div class="spec-row">
             <div class="spec-key">Public framework, private vault</div>
-            <div class="spec-val">Set <code>FACTORY_WORKSPACE</code> to a separate private repo. Auto-sync refuses with HTTP <code>403</code> if pointed at the public <code>kaynes-factory</code> repository.</div>
+            <div class="spec-val">Set <code>FACTORY_WORKSPACE</code> to a separate private repo. Auto-sync asks GitHub first and refuses with HTTP <code>403</code> unless the repo is confirmed private.</div>
           </div>
           <div class="spec-row">
             <div class="spec-key">Localhost-only web server</div>
@@ -152,7 +156,7 @@
           </div>
           <div class="spec-row">
             <div class="spec-key">Pre-commit secret scanner</div>
-            <div class="spec-val">Blocks staged <code>.env</code> files, private keys, and API tokens before a commit can land locally or on any worker branch.</div>
+            <div class="spec-val">Blocks staged <code>.env</code> files, private keys, and API tokens before a commit can land in your vault, including on worker branches, once you install the hook there.</div>
           </div>
         </div>
       </div>
@@ -209,8 +213,8 @@
 git clone https://github.com/kayne-lee/kaynes-factory.git
 cd kaynes-factory
 
-# 2. Install the secret-scanning pre-commit hook
-./swarm/install-hooks.sh
+# 2. Install the secret-scanning pre-commit hook in your private repo
+./swarm/install-hooks.sh ~/my-private-vault
 
 # 3. Point at your own private git repo and launch
 FACTORY_WORKSPACE=~/my-private-vault ./swarm/ui.sh

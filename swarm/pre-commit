@@ -9,7 +9,7 @@ BAD_FILES="$(printf '%s\n' "$STAGED_FILES" \
   | grep -iEv '\.pub$' || true)"
 
 if [[ -n "$BAD_FILES" ]]; then
-  echo "BLOCKED: sensitive filename staged for commit (this is a public repo):" >&2
+  echo "BLOCKED: sensitive filename staged for commit:" >&2
   printf '%s\n' "$BAD_FILES" >&2
   exit 1
 fi

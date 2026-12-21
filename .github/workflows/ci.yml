@@ -26,6 +26,9 @@ jobs:
       - name: Run pre-commit secret guard tests
         run: bash tests/test_pre_commit.sh
 
+      - name: Run Seatbelt sandbox tests
+        run: bash tests/test_sandbox.sh
+
       - name: Run Command Center UI, API, and security tests
         run: bash tests/test_ui.sh
 

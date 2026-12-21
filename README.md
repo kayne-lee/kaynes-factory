@@ -11,7 +11,7 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 - **Clarify upfront, then run autonomously:** New sessions start with an interactive **Clarifying Questions** card (clickable options + custom input + `Skip and run`) so the Orchestrator gathers constraints once, then spawns parallel subagents, waits, merges branches, reads outputs, and loops across waves on its own.
 - **Session-isolated workspaces:** Every session owns one self-contained directory (`sessions/<id>/{session.json, board.md, files/}`). Deleting a session cleanly removes its chat history, tied workers/branches, board, and files.
 - **Hardened macOS Seatbelt + Git worktrees:** Every subagent runs in its own `git worktree` (`worker/<name>`) inside a `sandbox-exec` jail that blocks `$HOME` reads, `.git/hooks` / `.git/config` writes, and env leaks.
-- **Public framework, private vault:** Point `FACTORY_WORKSPACE` at your own private GitHub repo. Sessions auto-commit and push only to your private vault and refuse (`403`) to ever push private work to the public framework repo.
+- **Public framework, private vault:** Point `FACTORY_WORKSPACE` at your own private GitHub repo. Sessions auto-commit and push only when GitHub confirms the vault is private (checked with `gh`), and refuse (`403`) otherwise.
 
 ## Quick Start
 
@@ -19,6 +19,7 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 - macOS Apple Silicon (any unified memory size; scales to your hardware, with optional `FACTORY_MAX_WORKERS` cap)
 - [Ollama](https://ollama.com) with at least one tool-calling model pulled (e.g. `qwen3.5:9b` or `qwen3-coder:30b`)
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`)
+- [GitHub CLI](https://cli.github.com) logged in with `gh auth login`, for syncing to a private GitHub vault
 
 ### Run locally
 
@@ -27,8 +28,8 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 git clone https://github.com/kayne-lee/kaynes-factory.git
 cd kaynes-factory
 
-# 2. Install the secret-scanning pre-commit hook
-./swarm/install-hooks.sh
+# 2. Install the secret-scanning pre-commit hook in your private workspace repo
+./swarm/install-hooks.sh /path/to/your-private-vault
 
 # 3. Launch the Command Center pointed at your private workspace repo
 FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
@@ -53,9 +54,11 @@ FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
 ## Security Model
 
 - **Filesystem isolation:** Seatbelt denies `$HOME` reads and sibling worktrees by default, allowing writes only inside the worker's own worktree, its session board, and per-worker `TMPDIR`.
+- **Network isolation:** On localhost, `--task` and `--exec` workers can reach only the Ollama port (11434, or the port in a localhost `OLLAMA_HOST`), so they can't call the Command Center or a server they start themselves. Interactive OpenCode workers need their own local server, so they can still reach every localhost port. All workers can reach the internet on ports 80 and 443.
 - **Git RCE protection:** Writes to `.git/hooks`, `.git/config*`, `HEAD`, `refs/heads/main`, and `refs/remotes` are explicitly blocked at the kernel level.
 - **Localhost-only Web UI:** Bound strictly to `127.0.0.1`, protected with Host allowlisting (DNS rebinding), Origin + `Sec-Fetch-Site` + per-startup `X-Factory-Token` (CSRF), and strict CSP.
-- **Pre-commit secret guard:** Blocks staged `.env` files, private keys, and API tokens before any commit can land.
+- **Private-only sync:** Before every push, `gh repo view` must report the workspace remote as private. Public, internal, and framework repos are always refused. If visibility can't be checked (no `gh`, offline, not GitHub), sync is refused unless you set `FACTORY_ALLOW_UNVERIFIED_SYNC=1`.
+- **Pre-commit secret guard:** Blocks staged `.env` files, private keys, and API tokens before a commit can land in any repo where you installed it. Install it in your workspace repo, where worker output is committed; `ui.sh` warns if it is missing.
 
 ## Running Tests
 

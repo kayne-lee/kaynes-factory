@@ -153,6 +153,22 @@ if [[ -n "${FACTORY_SESSION_ID:-}" ]] && LC_ALL=C bash -c '[[ "$1" =~ ^[a-zA-Z0-
 fi
 touch "$BOARD_FILE"
 
+# Only a localhost Ollama is reachable from the jail, so take just the port from OLLAMA_HOST.
+OLLAMA_PORT=11434
+OLLAMA_RE='^(https?://)?(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])?(:([0-9]{1,5}))?(/.*)?$'
+if [[ "${OLLAMA_HOST:-}" =~ $OLLAMA_RE ]]; then
+  OLLAMA_PORT="${BASH_REMATCH[4]:-$OLLAMA_PORT}"
+else
+  echo "WARNING: OLLAMA_HOST '$OLLAMA_HOST' is not a localhost address; the sandbox may block it." >&2
+fi
+if [[ -n "$EXEC_CMD" || -n "$TASK_PROMPT" ]]; then
+  # Keeps workers away from the Command Center API and any other local server, including ones they start themselves.
+  LOCAL_PORT="$OLLAMA_PORT"
+else
+  # Interactive OpenCode talks to its own private server on a random localhost port.
+  LOCAL_PORT="*"
+fi
+
 PROFILE="$WORKER_TMP/seatbelt.sb"
 cat > "$PROFILE" <<EOF
 (version 1)
@@ -198,12 +214,12 @@ cat > "$PROFILE" <<EOF
   (subpath "$HOME_REAL/.config/opencode")
   (literal "$HOME_REAL/.gitconfig"))
 
-; 3. Restrict network to localhost (Ollama + OpenCode standalone private server), HTTP/HTTPS, and DNS
+; 3. Restrict outbound network to localhost (Ollama only, or any port for interactive OpenCode), HTTP/HTTPS, and DNS
 (deny network-outbound)
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
 (allow network-outbound
-  (remote ip "localhost:*")
+  (remote ip "localhost:$LOCAL_PORT")
   (remote tcp "*:80")
   (remote tcp "*:443")
   (remote udp "*:53")
@@ -232,6 +248,7 @@ CLEAN_ENV=(
   "GIT_CONFIG_KEY_0=commit.gpgsign"
   "GIT_CONFIG_VALUE_0=false"
   "OPENCODE_CONFIG_CONTENT=$OC_CONFIG"
+  "OLLAMA_HOST=${OLLAMA_HOST:-127.0.0.1:$OLLAMA_PORT}"
   "FACTORY_MODE=$MODE"
   "FACTORY_MODEL=$MODEL"
   "FACTORY_WORKER=$WORKER"

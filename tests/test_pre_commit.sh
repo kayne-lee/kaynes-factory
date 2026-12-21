@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset FACTORY_WORKSPACE  # never touch a real private vault
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOOK_SRC="$REPO_ROOT/swarm/pre-commit"
@@ -108,5 +109,45 @@ git add -f .env
 git commit --no-verify -q -m "seed tracked .env"
 git rm -q .env
 git commit -q -m "remove accidentally tracked .env"
+
+# 9. The framework's installer protects a separate workspace repo, and a fake token is blocked there
+VAULT="$TMP_REPO/my vault"
+git init -q -b main "$VAULT"
+git -C "$VAULT" config user.name "Test"
+git -C "$VAULT" config user.email "test@example.com"
+git -C "$VAULT" config commit.gpgsign false
+
+# ui.sh warns until the workspace has the hook (a fake uv stands in for the server)
+mkdir -p "$TMP_REPO/bin"
+printf '#!/bin/sh\necho started\n' > "$TMP_REPO/bin/uv"
+chmod +x "$TMP_REPO/bin/uv"
+start_ui() { PATH="$TMP_REPO/bin:$PATH" FACTORY_WORKSPACE="$VAULT" bash "$REPO_ROOT/swarm/ui.sh" 2>&1; }
+UI_OUT="$(start_ui)"
+if [[ "$UI_OUT" != *"no secret-scanning"* || "$UI_OUT" != *started* ]]; then
+  echo "FAIL: ui.sh did not warn about a missing hook and then start; got: $UI_OUT"
+  exit 1
+fi
+
+bash swarm/install-hooks.sh "$VAULT" >/dev/null
+bash swarm/install-hooks.sh "$VAULT" >/dev/null  # rerunning is fine
+if [[ "$(start_ui)" != "started" ]]; then
+  echo "FAIL: ui.sh warned although the hook is installed"
+  exit 1
+fi
+printf "token=%s%s\n" "ghp_" "1234567890abcdef1234567890abcdef1234" > "$VAULT/leak.txt"
+git -C "$VAULT" add leak.txt
+if git -C "$VAULT" commit -q -m "fail: token in workspace" 2>/dev/null; then
+  echo "FAIL: token commit in the workspace repo was not blocked"
+  exit 1
+fi
+
+# 10. An existing different hook is never overwritten
+rm "$VAULT/.git/hooks/pre-commit"
+printf '#!/bin/sh\necho mine\n' > "$VAULT/.git/hooks/pre-commit"
+if bash swarm/install-hooks.sh "$VAULT" >/dev/null 2>&1; then
+  echo "FAIL: installer accepted a repo that already has another pre-commit hook"
+  exit 1
+fi
+grep -q "echo mine" "$VAULT/.git/hooks/pre-commit"
 
 echo "PASS: all pre-commit secret guard tests passed"

@@ -235,6 +235,14 @@ class WorkerLoop(Base):
         time.sleep(0.2)
         self.assertFalse(self.alive("^sleep 16.1803"))
 
+    def test_ollama_host_forms(self):
+        for host, url in {
+            "": "http://127.0.0.1:11434", ":5000": "http://127.0.0.1:5000", "localhost": "http://localhost:11434",
+            "0.0.0.0:5000": "http://127.0.0.1:5000", "http://localhost:5000/": "http://localhost:5000",
+            "[::1]:5000": "http://[::1]:5000", "https://ollama.example:8443": "https://ollama.example:8443",
+        }.items():
+            self.assertEqual(worker.ollama_url(host), url)
+
     def test_long_output_keeps_the_end(self):
         res = worker.run_tool("run_shell", {"command": "seq 1 5000; echo 3 failed"})
         self.assertTrue(res["stdout"].endswith("3 failed\n"))
@@ -304,6 +312,93 @@ class WorkerLoop(Base):
         sess = workers.WorkerSession("u", "light", "m", mock.Mock(pid=2**30, wait=lambda **_: 0), r)
         sess._thread.join(5)
         self.assertTrue(sess.output_lines[-1].endswith("a\u00e9 ok"))
+
+
+class VaultPrivacy(Base):
+    """Auto-sync only pushes to a remote that a fake `gh` reports as private."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = os.path.realpath(self.enterContext(tempfile.TemporaryDirectory(prefix="vault-test-")))
+        self.remote = os.path.join(self.tmp, "vault.git")
+        git("init", "-q", "--bare", "-b", "main", self.remote)
+        git("remote", "add", "origin", self.remote)
+        write("sessions/s-1/session.json", "{}")
+        self.enterContext(mock.patch.dict(os.environ, {"PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}))
+        os.environ.pop("FACTORY_ALLOW_UNVERIFIED_SYNC", None)
+        config._VISIBILITY_CACHE.clear()
+
+    def gh(self, visibility):
+        """Install a fake gh that logs the repo it was asked about; None makes it fail."""
+        answer = f"""echo '{{"visibility":"{visibility}"}}'""" if visibility else "exit 1"
+        path = os.path.join(self.tmp, "gh")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f'#!/bin/sh\necho "$3" >> "{self.tmp}/calls"\n{answer}\n')
+        os.chmod(path, 0o755)
+
+    def calls(self):
+        with open(os.path.join(self.tmp, "calls"), encoding="utf-8") as f:
+            return f.read().split()
+
+    def pushed(self):
+        return bool(git("branch", "--list", "main", cwd=self.remote).strip())
+
+    def assert_refused(self, text):
+        with self.assertRaises(HTTPException) as ctx:
+            sessions.sync_private_vault()
+        self.assertEqual(ctx.exception.status_code, 403)
+        self.assertIn(text, ctx.exception.detail)
+        self.assertFalse(self.pushed())
+
+    def test_private_remote_syncs(self):
+        self.gh("PRIVATE")
+        self.assertTrue(config.is_private_vault())
+        self.assertTrue(sessions.sync_private_vault()["pushed"])
+        self.assertTrue(self.pushed())
+
+    def test_public_and_internal_remotes_are_refused_even_with_opt_in(self):
+        os.environ["FACTORY_ALLOW_UNVERIFIED_SYNC"] = "1"
+        for visibility in ("PUBLIC", "INTERNAL"):
+            self.gh(visibility)
+            self.assert_refused(visibility.lower())
+            self.assertFalse(config.is_private_vault())
+
+    def test_unknown_visibility_needs_opt_in(self):
+        self.gh(None)
+        self.assert_refused("FACTORY_ALLOW_UNVERIFIED_SYNC=1")
+        os.environ["FACTORY_ALLOW_UNVERIFIED_SYNC"] = "1"
+        self.assertTrue(sessions.sync_private_vault()["pushed"])
+
+    def test_missing_gh_is_unknown(self):
+        with mock.patch("config.subprocess.run", side_effect=FileNotFoundError):
+            self.assertIn("could not confirm", config._check_visibility(self.remote))
+
+    def test_polling_is_cached_but_a_push_checks_again(self):
+        self.gh("PRIVATE")
+        for _ in range(3):
+            self.assertTrue(config.is_private_vault())
+        self.assertEqual(len(self.calls()), 1)
+        self.gh("PUBLIC")  # made public since the last poll
+        self.assert_refused("public")
+
+    def test_the_push_url_is_the_one_checked(self):
+        self.gh("PRIVATE")
+        git("remote", "set-url", "--push", "origin", "https://github.com/someone/elsewhere.git")
+        self.assertTrue(config.is_private_vault())
+        self.assertEqual(self.calls(), ["https://github.com/someone/elsewhere.git"])
+
+    def test_framework_repo_is_always_refused(self):
+        self.gh("PRIVATE")
+        os.environ["FACTORY_ALLOW_UNVERIFIED_SYNC"] = "1"
+        git("remote", "set-url", "origin", "git@github.com:someone/Kaynes-Factory.git")
+        self.assert_refused("public framework repo")
+        # A renamed fork is recognised by being the framework clone's own origin.
+        fork = os.path.join(self.tmp, "clone")
+        git("init", "-q", fork)
+        git("remote", "add", "origin", "https://github.com/someone/renamed", cwd=fork)
+        git("remote", "set-url", "origin", "git@github.com:someone/renamed.git")
+        with mock.patch.object(config, "FRAMEWORK_ROOT", fork):
+            self.assert_refused("public framework repo")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-unset FACTORY_WORKSPACE  # never run the tests against a real private vault
+unset FACTORY_WORKSPACE OLLAMA_HOST  # never run the tests against a real private vault or Ollama
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPAWN="$REPO_ROOT/swarm/spawn.sh"
@@ -22,6 +22,8 @@ cleanup_test_artifacts() {
     git branch -D "worker/$w" 2>/dev/null || true
   done
   rm -f "$HOME/kaynes-factory-escape-test.txt"
+  [[ -z "${SERVERS_PID:-}" ]] || kill "$SERVERS_PID" 2>/dev/null || true
+  [[ -z "${FAKE_HOME:-}" ]] || rm -rf "$FAKE_HOME"
 }
 trap cleanup_test_artifacts EXIT
 cleanup_test_artifacts
@@ -39,7 +41,7 @@ bash "$SPAWN" "probe" --native --exec '
   printf "hello\n" > ok.txt
   test -f ok.txt
   git add ok.txt
-  git commit -q -m "worker test commit"
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "worker test commit"
 '
 test -f "$REPO_ROOT/.worktrees/probe/ok.txt"
 git show-ref --verify --quiet refs/heads/worker/probe
@@ -155,6 +157,87 @@ LEFT="$(cd "$FAKE_TMP" && echo *)"
 rm -rf "$FAKE_TMP"
 if [[ "$LEFT" != "kaynes-factory-live kaynes-factory-unknown" ]]; then
   echo "FAIL: temp folder sweep left: $LEFT"
+
+# 10. Network and hook rules, with the framework and a separate workspace inside a throwaway $HOME.
+#    stub worker.py and opencode run the same probe, so all three launch modes are checked without a model.
+FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/kaynes-factory-home.XXXXXX")"
+FW="$FAKE_HOME/framework"
+VAULT="$FAKE_HOME/vault"
+mkdir -p "$FAKE_HOME/.opencode/bin" "$FW"
+cp -R "$REPO_ROOT/swarm" "$FW/swarm"
+git init -q -b main "$FW"
+git init -q -b main "$VAULT"
+git -C "$VAULT" config user.name "Test"
+git -C "$VAULT" config user.email "test@example.com"
+git -C "$VAULT" config commit.gpgsign false
+printf '.worktrees/\nBOARD.md\n' > "$VAULT/.gitignore"
+git -C "$VAULT" add .gitignore
+git -C "$VAULT" commit -q -m init
+bash "$FW/swarm/install-hooks.sh" "$VAULT" >/dev/null
+
+python3 - "$FAKE_HOME/ports" <<'EOF' &
+import http.server, os, sys, threading
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+
+servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
+with open(sys.argv[1] + ".tmp", "w") as f:
+    f.write(" ".join(str(s.server_port) for s in servers) + "\n")
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+threading.Thread(target=servers[0].serve_forever, daemon=True).start()
+servers[1].serve_forever()
+EOF
+SERVERS_PID=$!
+disown
+for _ in $(seq 100); do [[ -f "$FAKE_HOME/ports" ]] && break; sleep 0.1; done
+read -r OLLAMA_PORT OTHER_PORT < "$FAKE_HOME/ports"
+for port in "$OLLAMA_PORT" "$OTHER_PORT"; do
+  curl -s --noproxy '*' -m 5 "http://127.0.0.1:$port/" || { echo "FAIL: test server on port $port is not up"; exit 1; }
+done
+
+reach() { echo "curl -s --noproxy '*' -m 5 http://127.0.0.1:$1/ && echo $2=open || echo $2=blocked"; }
+PROBE="$(reach "$OLLAMA_PORT" ollama); $(reach "$OTHER_PORT" other); echo host=\$OLLAMA_HOST"
+printf 'import os\nos.system("""%s""")\n' "$PROBE" > "$FW/swarm/worker.py"
+printf '#!/bin/sh\n%s\n' "$PROBE" > "$FAKE_HOME/.opencode/bin/opencode"
+chmod +x "$FAKE_HOME/.opencode/bin/opencode"
+
+fake_spawn() {
+  HOME="$FAKE_HOME" FACTORY_WORKSPACE="$VAULT" PATH="$FAKE_HOME/.opencode/bin:$PATH" bash "$FW/swarm/spawn.sh" "$@" 2>&1
+}
+expect() {
+  if [[ "$2" != *"ollama=open"* || "$2" != *"other=$3"* || "$2" != *"host=$4"* ]]; then
+    echo "FAIL: $1 worker network rules (wanted ollama=open other=$3 host=$4); got: $2"
+    exit 1
+  fi
+}
+HOST="127.0.0.1:$OLLAMA_PORT"
+expect "--exec" "$(OLLAMA_HOST="$HOST" fake_spawn netexec --native --exec "$PROBE")" blocked "$HOST"
+expect "--task" "$(OLLAMA_HOST="http://localhost:$OLLAMA_PORT" fake_spawn nettask --native --task "probe")" blocked "http://localhost:$OLLAMA_PORT"
+expect "interactive" "$(OLLAMA_HOST="$HOST" fake_spawn netopen --native)" open "$HOST"
+OUT="$(fake_spawn netdefault --native --exec "$PROBE")"
+if [[ "$OUT" != *"ollama=blocked"*"other=blocked"*"host=127.0.0.1:11434"* ]]; then
+  echo "FAIL: without OLLAMA_HOST only port 11434 may be reachable; got: $OUT"
+  exit 1
+fi
+OUT="$(OLLAMA_HOST="example.com:$OTHER_PORT" fake_spawn netremote --native --exec "$PROBE")"
+if [[ "$OUT" != *"WARNING: OLLAMA_HOST"*"other=blocked"* ]]; then
+  echo "FAIL: a remote OLLAMA_HOST must warn and open no extra localhost port; got: $OUT"
+  exit 1
+fi
+
+# 11. The workspace's hook runs inside the jail: clean commits land and a fake token is blocked
+OUT="$(fake_spawn hook --native --exec '
+  echo fine > ok.txt && git add ok.txt && git commit -q -m clean && echo CLEAN_OK
+  printf "token=%s%s\n" ghp_ 1234567890abcdef1234567890abcdef1234 > leak.txt
+  git add leak.txt; git commit -q -m leak || echo LEAK_BLOCKED
+')"
+if [[ "$OUT" != *CLEAN_OK*"BLOCKED: potential"*LEAK_BLOCKED* ]]; then
+  echo "FAIL: pre-commit hook did not work inside the sandbox; got: $OUT"
   exit 1
 fi
 
