@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Block forbidden secret filenames (excluding deletions and .env.example).
+STAGED_FILES="$(git -c core.quotePath=false diff --cached --name-only --diff-filter=d || true)"
+BAD_FILES="$(printf '%s\n' "$STAGED_FILES" \
+  | grep -iEv '(^|/)\.env\.example$' \
+  | grep -iE '(^|/)\.env(\.|$)|\.pem$|\.key$|\.p12$|\.p8$|(^|/)id_(rsa|ed25519)(\.[^.]+)?$' \
+  | grep -iEv '\.pub$' || true)"
+
+if [[ -n "$BAD_FILES" ]]; then
+  echo "BLOCKED: sensitive filename staged for commit (this is a public repo):" >&2
+  printf '%s\n' "$BAD_FILES" >&2
+  exit 1
+fi
+
+# Scan added lines in staged diff without leaking raw secret values to stderr.
+PATTERN='BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|(^|[^A-Za-z0-9_])sk-[A-Za-z0-9_-]{20,}'
+ADDED_LINES="$(git -c core.quotePath=false diff --cached -U0 --no-ext-diff --no-color \
+  | grep -E '^\+' | grep -Ev '^\+\+\+ ' || true)"
+
+if grep -Eq "$PATTERN" <<< "$ADDED_LINES"; then
+  echo "BLOCKED: potential private key or API token detected in staged diff." >&2
+  echo "Inspect your staged changes with: git diff --cached" >&2
+  exit 1
+fi
