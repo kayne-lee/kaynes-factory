@@ -368,6 +368,52 @@
       line-height: 1.6;
     }
 
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.82); }
+    }
+
+    .dot.pulsing {
+      background: var(--green);
+      animation: pulseDot 1.1s ease-in-out infinite;
+    }
+
+    details.thinking-box {
+      background: rgba(12, 14, 19, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    details.thinking-box summary {
+      cursor: pointer;
+      color: var(--ink-3);
+      font-weight: 500;
+      user-select: none;
+    }
+
+    .thinking-body {
+      margin-top: 8px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--ink-3);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+
     .composer {
       border-top: 1px solid var(--border);
       background: var(--panel);
@@ -774,6 +820,7 @@
     let activeWorker = null;
     let chatHistory = [];
     let chatStreaming = false;
+    let chatAbort = null;
     let expandedRooms = { ideas: true, research: true, experiments: true, projects: true };
 
     let term = null;
@@ -1247,21 +1294,37 @@
     }
 
     async function sendChat() {
+      const sendBtn = document.getElementById("send-chat-btn");
+      if (chatStreaming && chatAbort) {
+        chatAbort.abort();
+        return;
+      }
       const input = document.getElementById("chat-input");
       const text = input.value.trim();
       if (!text || chatStreaming) return;
       input.value = "";
       chatStreaming = true;
+      chatAbort = new AbortController();
+      sendBtn.textContent = "Stop";
+      sendBtn.classList.remove("primary");
+      sendBtn.classList.add("danger");
       document.getElementById("chat-empty").classList.add("hidden");
 
       chatHistory.push({ role: "user", content: text });
       appendChatBubble("user", text);
-      const assistantBody = appendChatBubble("assistant", "");
+      const slot = appendChatBubble("assistant", "");
+      const t0 = performance.now();
+      let phase = "Loading model";
+      const tick = setInterval(() => {
+        const secs = ((performance.now() - t0) / 1000).toFixed(1);
+        slot.statusText.textContent = `${phase} (${secs}s)`;
+      }, 150);
 
       try {
         const res = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Factory-Token": TOKEN },
+          signal: chatAbort.signal,
           body: JSON.stringify({
             model: document.getElementById("model-select").value,
             messages: chatHistory,
@@ -1270,27 +1333,45 @@
         });
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
-          assistantBody.textContent = errData.detail || errData.error || `Request failed (${res.status})`;
+          slot.body.textContent = errData.detail || errData.error || `Request failed (${res.status})`;
+          slot.dot.classList.remove("pulsing");
+          slot.statusText.textContent = "Error";
           chatHistory.pop();
           return;
         }
         const reader = res.body.getReader();
         const dec = new TextDecoder();
         let full = "";
+        let thinking = "";
         let buf = "";
         let hadError = false;
+        let evalStats = "";
         const handleLine = (ln) => {
           if (!ln.trim()) return;
           const parsed = JSON.parse(ln);
           if (parsed.error) {
             hadError = true;
             full = parsed.error;
-            assistantBody.textContent = full;
+            slot.body.textContent = full;
             return;
           }
+          if (parsed.message && parsed.message.thinking) {
+            phase = "Thinking";
+            thinking += parsed.message.thinking;
+            slot.thinkBox.classList.remove("hidden");
+            slot.thinkBody.textContent = thinking;
+            slot.thinkBody.scrollTop = slot.thinkBody.scrollHeight;
+          }
           if (parsed.message && parsed.message.content) {
+            if (!full && thinking) slot.thinkBox.open = false;
+            phase = "Streaming";
             full += parsed.message.content;
-            assistantBody.textContent = full;
+            slot.body.textContent = full;
+            slot.saveBtn.classList.remove("hidden");
+          }
+          if (parsed.done && parsed.eval_count && parsed.eval_duration) {
+            const tps = (parsed.eval_count / (parsed.eval_duration / 1e9)).toFixed(1);
+            evalStats = ` (${tps} tok/s)`;
           }
         };
         while (true) {
@@ -1308,41 +1389,86 @@
           if (hadError) break;
         }
         if (!hadError && buf.trim()) handleLine(buf);
+        const totalSecs = ((performance.now() - t0) / 1000).toFixed(1);
+        slot.dot.classList.remove("pulsing");
         if (hadError) {
+          slot.statusText.textContent = "Error";
           chatHistory.pop();
         } else {
+          slot.statusText.textContent = `Done in ${totalSecs}s${evalStats}`;
           chatHistory.push({ role: "assistant", content: full });
         }
       } catch (err) {
-        assistantBody.textContent = `Error: ${err.message}`;
-        chatHistory.pop();
+        slot.dot.classList.remove("pulsing");
+        if (err.name === "AbortError") {
+          slot.statusText.textContent = "Stopped";
+          if (slot.body.textContent) {
+            chatHistory.push({ role: "assistant", content: slot.body.textContent });
+          } else {
+            chatHistory.pop();
+          }
+        } else {
+          slot.statusText.textContent = "Error";
+          slot.body.textContent = `Error: ${err.message}`;
+          chatHistory.pop();
+        }
       } finally {
+        clearInterval(tick);
         chatStreaming = false;
+        chatAbort = null;
+        sendBtn.textContent = "Send";
+        sendBtn.classList.remove("danger");
+        sendBtn.classList.add("primary");
       }
     }
 
     function appendChatBubble(role, text) {
       const wrap = document.createElement("div");
       wrap.className = `msg ${role}`;
+      const body = document.createElement("div");
+      body.className = "msg-body";
+      body.textContent = text;
+
       if (role === "assistant") {
         const meta = document.createElement("div");
         meta.className = "msg-meta";
+        const pill = document.createElement("span");
+        pill.className = "live-pill";
+        const dot = document.createElement("span");
+        dot.className = "dot pulsing";
         const label = document.createElement("span");
         label.textContent = document.getElementById("model-select").selectedOptions[0]?.textContent || "Local model";
+        const statusText = document.createElement("span");
+        statusText.style.color = "var(--ink-3)";
+        statusText.textContent = "Loading model (0.0s)";
+        pill.append(dot, label, statusText);
+
         const saveBtn = document.createElement("button");
         saveBtn.type = "button";
-        saveBtn.className = "btn ghost sm";
+        saveBtn.className = "btn ghost sm hidden";
         saveBtn.textContent = "Save to room";
         saveBtn.onclick = () => {
           document.getElementById("item-modal").classList.remove("hidden");
           document.getElementById("item-modal").dataset.prefill = body.textContent;
         };
-        meta.append(label, saveBtn);
-        wrap.appendChild(meta);
+        meta.append(pill, saveBtn);
+
+        const thinkBox = document.createElement("details");
+        thinkBox.className = "thinking-box hidden";
+        thinkBox.open = true;
+        const summary = document.createElement("summary");
+        summary.textContent = "Reasoning";
+        const thinkBody = document.createElement("div");
+        thinkBody.className = "thinking-body";
+        thinkBox.append(summary, thinkBody);
+
+        wrap.append(meta, thinkBox, body);
+        const scroller = document.getElementById("chat-messages");
+        scroller.appendChild(wrap);
+        scroller.scrollTop = scroller.scrollHeight;
+        return { body, dot, statusText, thinkBox, thinkBody, saveBtn };
       }
-      const body = document.createElement("div");
-      body.className = "msg-body";
-      body.textContent = text;
+
       wrap.appendChild(body);
       const scroller = document.getElementById("chat-messages");
       scroller.appendChild(wrap);
