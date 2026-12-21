@@ -114,6 +114,18 @@ COORDINATOR_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the live web via DuckDuckGo (free, no API key) and return top titles, URLs, and snippets.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
 ]
 
 
@@ -753,6 +765,12 @@ async def chat_stream(request: Request):
                 with open(target, "w", encoding="utf-8") as f:
                     f.write(c)
                 return {"message": f"Wrote {r}/{p}"}
+            if name == "web_search":
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("factory_worker", os.path.join(REPO_ROOT, "swarm", "worker.py"))
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod.web_search(str(args.get("query", "")))
             return {"error": f"Unknown tool: {name}"}
         except HTTPException as exc:
             return {"error": str(exc.detail)}

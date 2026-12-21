@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Lightweight headless swarm worker running inside Kayne's Factory Seatbelt jail."""
 
+import html
+import ipaddress
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
@@ -62,7 +67,94 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the live web via DuckDuckGo (free, no API key) and return top titles, URLs, and snippets.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "Fetch a public http/https webpage and return clean plain text for research.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    },
 ]
+
+
+def _is_public_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return False
+    try:
+        for info in socket.getaddrinfo(host, None):
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def web_search(query: str) -> dict:
+    q = query.strip()
+    if not q:
+        return {"error": "Empty query"}
+    req = urllib.request.Request(
+        "https://lite.duckduckgo.com/lite/",
+        data=urllib.parse.urlencode({"q": q}).encode("utf-8"),
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        body = resp.read(256 * 1024).decode("utf-8", errors="replace")
+    results = []
+    blocks = re.findall(r'<a[^>]+href="([^"]+)"[^>]*class=[\'"]result-link[\'"][^>]*>(.*?)</a>|<a[^>]+class=[\'"]result-link[\'"][^>]+href="([^"]+)"[^>]*>(.*?)</a>', body, re.S)
+    snippets = re.findall(r'class=[\'"]result-snippet[\'"][^>]*>(.*?)</td>', body, re.S)
+    for idx, match in enumerate(blocks[:6]):
+        href = match[0] or match[2]
+        raw_title = match[1] or match[3]
+        title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+        snip = html.unescape(re.sub(r"<[^>]+>", "", snippets[idx])).strip() if idx < len(snippets) else ""
+        if "uddg=" in href:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+            href = qs.get("uddg", [href])[0]
+        if href.startswith("//"):
+            href = "https:" + href
+        results.append({"title": title, "url": href, "snippet": snip})
+    return {"query": query, "results": results}
+
+
+def fetch_url(url: str) -> dict:
+    if not _is_public_url(url):
+        return {"error": "Only public http/https URLs are allowed"}
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read(256 * 1024).decode("utf-8", errors="replace")
+    cleaned = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw)
+    cleaned = html.unescape(re.sub(r"<[^>]+>", " ", cleaned))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return {"url": url, "text": cleaned[:12000]}
 
 
 def safe_path(rel: str) -> str:
@@ -93,6 +185,10 @@ def run_tool(name: str, args: dict) -> dict:
             cmd = str(args.get("command", ""))
             res = subprocess.run(cmd, shell=True, cwd=WORKTREE_ROOT, capture_output=True, text=True, timeout=60)
             return {"exit_code": res.returncode, "stdout": res.stdout[:4000], "stderr": res.stderr[:2000]}
+        if name == "web_search":
+            return web_search(str(args.get("query", "")))
+        if name == "fetch_url":
+            return fetch_url(str(args.get("url", "")))
         return {"error": f"Unknown tool: {name}"}
     except Exception as exc:
         return {"error": str(exc)}
