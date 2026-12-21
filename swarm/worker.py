@@ -306,6 +306,7 @@ def main() -> int:
             "messages": messages,
             "tools": TOOLS,
             "stream": True,
+            "keep_alive": "2m",
             "options": {"num_ctx": 16384},
         }).encode("utf-8")
 
