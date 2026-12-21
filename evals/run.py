@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Hidden-test benchmark: one-shot model vs. the Factory worker loop, same local model.
+"""Hidden-test benchmark: the Factory worker loop vs. the same local model without it.
 
   python3 evals/run.py --check                 # self-check: reference solutions pass their hidden tests
   python3 evals/run.py --model huihui_ai/qwen3.5-abliterated:9b
   python3 evals/run.py --summary evals/results/<file>.jsonl
 
 `baseline`: one Ollama chat call, no tools; the code block in the reply becomes solution.py.
+`retry`:    the same calls with the worker's time budget: up to 6 tries, fed the errors from the
+            example printed in the prompt. Shows whether tools help beyond extra attempts.
 `factory`:  swarm/worker.py (the real Factory worker, tool loop with run_shell/write_file)
             in a fresh git repo under a Seatbelt jail that cannot read $HOME or this repo (so no
             peeking at evals/tasks.py) and can write only its own temp dir.
@@ -23,6 +25,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "evals"))
@@ -77,13 +80,17 @@ def run_jailed(tmp: str, argv: list, timeout: int) -> tuple:
         return code, out.read().decode("utf-8", errors="replace").replace(tmp, "<tmp>")
 
 
-def grade(solution_src: str, tests: str, timeout: int = 30) -> tuple:
+def write_files(folder: str, files: dict) -> None:
+    for name, text in files.items():
+        with open(os.path.join(folder, name), "w") as f:
+            f.write(text)
+
+
+def grade(solution_src: str, tests: str, timeout: int = 30, files: dict = {}) -> tuple:
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="factory-grade-"))
     try:
-        with open(os.path.join(tmp, "solution.py"), "w") as f:
-            f.write(solution_src)
-        with open(os.path.join(tmp, "test_hidden.py"), "w") as f:
-            f.write("from solution import *\n" + PRELUDE + tests + "\nprint('HIDDEN-TESTS-DONE')\n")
+        write_files(tmp, {**files, "solution.py": solution_src, "test_hidden.py":
+                          "from solution import *\n" + PRELUDE + tests + "\nprint('HIDDEN-TESTS-DONE')\n"})
         code, out = run_jailed(tmp, [PY, "-B", "test_hidden.py"], timeout)
         if code is None:
             return False, "timeout"
@@ -93,26 +100,66 @@ def grade(solution_src: str, tests: str, timeout: int = 30) -> tuple:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def run_baseline(model: str, task: dict) -> dict:
-    payload = json.dumps({
-        "model": model, "stream": False, "keep_alive": "5m", "options": {"num_ctx": 16384},
-        "messages": [{"role": "system", "content": BASELINE_SYSTEM},
-                     {"role": "user", "content": task["prompt"] + SUFFIX}],
-    }).encode()
+def ask(model: str, messages: list, timeout: float) -> tuple:
+    """One chat call. Returns (code from the reply, reply text, raw reply)."""
+    payload = json.dumps({"model": model, "stream": False, "keep_alive": "5m",
+                          "options": {"num_ctx": 16384}, "messages": messages}).encode()
     req = urllib.request.Request("http://127.0.0.1:11434/api/chat", data=payload,
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=900) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         reply = json.loads(resp.read())
     text = reply["message"]["content"]
     blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, re.S)
-    return {"solution": max(blocks, key=len) if blocks else text, "tool_calls": 0,
-            "timed_out": False, "log": json.dumps(reply, indent=1)}
+    return max(blocks, key=len) if blocks else text, text, reply
+
+
+def first_messages(task: dict) -> list:
+    existing = "".join(f"\n\n`{n}`:\n```python\n{t}```" for n, t in task.get("files", {}).items())
+    return [{"role": "system", "content": BASELINE_SYSTEM},
+            {"role": "user", "content": task["prompt"] + SUFFIX + existing}]
+
+
+def run_baseline(model: str, task: dict) -> dict:
+    code, _, reply = ask(model, first_messages(task), WORKER_TIMEOUT)
+    return {"solution": code, "tool_calls": 0, "timed_out": False, "log": json.dumps(reply, indent=1)}
+
+
+def example_test(task: dict) -> str:
+    """The examples printed in the prompt, as asserts. Nothing hidden is used."""
+    examples = re.search(r"\nExamples?: (.*)", task["prompt"])[1]
+    if "; " in examples:  # a sequence of statements ending in a comparison
+        *setup, last = examples.split("; ")
+        return "\n".join([*setup, f"assert {last}\n"])
+    found = re.findall(r"[a-zA-Z_]+\(.*?\)+(?:\.\w+\(.*?\))? (?:==|is) .+?(?=, [a-z_]+\(|$)", examples)
+    imports = "".join(f"import {n[:-3]}\n" for n in task.get("files", {}) if n != "solution.py")
+    return imports + "".join(f"assert {e}\n" for e in found)
+
+
+def run_retry(model: str, task: dict) -> dict:
+    """Same time budget as the worker, no tools: run the prompt's own example and feed errors back."""
+    deadline = time.monotonic() + WORKER_TIMEOUT
+    messages, log, code, tries, timed_out = first_messages(task), [], "", 0, False
+    while tries < 6:
+        tries += 1
+        try:
+            code, text, reply = ask(model, messages, max(1, deadline - time.monotonic()))
+        except TimeoutError:
+            timed_out = True
+            break
+        ok, err = grade(code, example_test(task), files=task.get("files", {}))
+        log.append(json.dumps(reply, indent=1) + f"\nexample {'passed' if ok else 'failed: ' + err}")
+        if ok:
+            break
+        messages = first_messages(task) + [{"role": "assistant", "content": text},
+                                           {"role": "user", "content": f"The example fails:\n{err}\nReply with the corrected solution.py."}]
+    return {"solution": code, "tool_calls": tries, "timed_out": timed_out, "log": "\n\n".join(log)}
 
 
 def run_factory(model: str, task: dict) -> dict:
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="factory-eval-"))
     try:
         subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+        write_files(tmp, task.get("files", {}))
         code, out = run_jailed(tmp, [PY, "-u", WORKER, model, task["prompt"] + SUFFIX], WORKER_TIMEOUT)
         path = os.path.join(tmp, "solution.py")
         src = open(path).read() if os.path.exists(path) else ""
@@ -121,28 +168,38 @@ def run_factory(model: str, task: dict) -> dict:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+CONDITIONS = {"baseline": run_baseline, "retry": run_retry, "factory": run_factory}
+
+
 def summarize(path: str) -> None:
     rows = [json.loads(line) for line in open(path)]
     print(f"\n{path}  ({len({r['task'] for r in rows})} tasks)")
     print(f"{'condition':<10} {'pass@1':>12} {'mean s':>8} {'mean tools':>11} {'timeouts':>9}")
-    for cond in ("baseline", "factory"):
+    for cond in CONDITIONS:
         rs = [r for r in rows if r["condition"] == cond]
         if rs:
             p = sum(r["passed"] for r in rs)
             print(f"{cond:<10} {p:>3}/{len(rs):<3}{100*p/len(rs):>5.0f}% "
                   f"{sum(r['seconds'] for r in rs)/len(rs):>8.0f} {sum(r['tool_calls'] for r in rs)/len(rs):>11.1f} "
                   f"{sum(r.get('timed_out', False) for r in rs):>9}")
+            runs = {}
+            for r in rs:
+                runs.setdefault(r.get("run", 1), []).append(r["passed"])
+            if len(runs) > 1:
+                rates = [100 * sum(v) / len(v) for v in runs.values()]
+                print(f"{'':<10} per run: {min(rates):.0f}% to {max(rates):.0f}% over {len(rates)} runs")
     by = {}
     for r in rows:
-        by.setdefault(r["task"], {})[r["condition"]] = "PASS" if r["passed"] else "fail"
+        by.setdefault(r["task"], {}).setdefault(r["condition"], []).append(r["passed"])
     for t, c in by.items():
-        print(f"  {t:<18} baseline={c.get('baseline', '-'):<5} factory={c.get('factory', '-')}")
+        print(f"  {t:<18} " + "  ".join(f"{k} {sum(v)}/{len(v)}" for k, v in c.items()))
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="huihui_ai/qwen3.5-abliterated:9b")
-    ap.add_argument("--conditions", default="baseline,factory")
+    ap.add_argument("--conditions", default="baseline,factory", help="any of baseline, retry, factory")
+    ap.add_argument("--runs", type=int, default=1, help="attempts per task and condition")
     ap.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     ap.add_argument("--out", default="")
     ap.add_argument("--check", action="store_true")
@@ -153,8 +210,16 @@ def main() -> int:
         summarize(a.summary)
         return 0
     if a.check:
-        bad = [t["id"] for t in TASKS if not grade(t["ref"], t["tests"])[0]]
-        bad += [t["id"] + " (empty solution passed)" for t in TASKS if grade("", t["tests"])[0]]
+        def problems(t: dict) -> list:
+            files = t.get("files", {})
+            checks = [("reference solution failed", grade(t["ref"], t["tests"], files=files)[0]),
+                      ("empty solution passed", not grade("", t["tests"], files=files)[0]),
+                      ("example failed", grade(t["ref"], example_test(t), files=files)[0]),
+                      ("starting code passed", not (files and grade(files["solution.py"], t["tests"], files=files)[0]))]
+            return [f"{t['id']} ({name})" for name, ok in checks if not ok]
+
+        with ThreadPoolExecutor(4) as pool:
+            bad = [p for found in pool.map(problems, TASKS) for p in found]
         if grade("raise SystemExit(0)", TASKS[0]["tests"])[0]:
             bad.append("early exit(0) passed")
         t0 = time.monotonic()
@@ -174,23 +239,23 @@ def main() -> int:
     os.makedirs(os.path.dirname(out), exist_ok=True)
     done = set()
     if os.path.exists(out):  # resume an interrupted run
-        done = {(r["task"], r["condition"]) for r in map(json.loads, open(out))}
-    for t in tasks:
+        done = {(r["task"], r["condition"], r.get("run", 1)) for r in map(json.loads, open(out))}
+    for t, run in [(t, run) for run in range(1, a.runs + 1) for t in tasks]:
         for cond in a.conditions.split(","):
-            if (t["id"], cond) in done:
+            if (t["id"], cond, run) in done:
                 continue
             t0 = time.monotonic()
             try:
-                res = (run_baseline if cond == "baseline" else run_factory)(a.model, t)
+                res = CONDITIONS[cond](a.model, t)
             except Exception as exc:  # a crashed attempt counts as a fail, not an aborted run
                 res = {"solution": "", "tool_calls": 0, "error": str(exc)}
             log_dir = os.path.join(ROOT, "evals", "logs", os.path.basename(out).removesuffix(".jsonl"))
             os.makedirs(log_dir, exist_ok=True)
-            with open(os.path.join(log_dir, f"{t['id']}-{cond}.log"), "w") as f:
+            with open(os.path.join(log_dir, f"{t['id']}-{cond}-{run}.log"), "w") as f:
                 f.write(res.get("log", "") + "\n\n=== solution.py ===\n" + res["solution"])
             seconds = round(time.monotonic() - t0, 1)
-            passed, err = grade(res["solution"], t["tests"])
-            row = {"task": t["id"], "condition": cond, "model": a.model, "passed": passed,
+            passed, err = grade(res["solution"], t["tests"], files=t.get("files", {}))
+            row = {"task": t["id"], "condition": cond, "run": run, "model": a.model, "passed": passed,
                    "seconds": seconds, "tool_calls": res["tool_calls"],
                    "timed_out": res.get("timed_out", False),
                    "error": res.get("error") or ("" if passed else err)}

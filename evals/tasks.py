@@ -1,7 +1,8 @@
 """Hidden-test coding benchmark for Kayne's Factory.
 
 Each task: `prompt` (shown to the model), `ref` (reference solution, never shown),
-`tests` (hidden asserts run against the model's solution.py).
+`tests` (hidden asserts run against the model's solution.py), and optionally `files`
+(existing code the task changes, shown to every condition).
 """
 
 PRELUDE = '''
@@ -562,6 +563,196 @@ assert count_islands(["000"]) == 0
 assert count_islands(["101", "010", "101"]) == 5
 assert count_islands(["11110", "11010", "11000", "00000"]) == 1
 assert count_islands(["1"]) == 1
+''',
+    ),
+    # Tasks that change existing code. `files` are given to every condition; only solution.py is graded.
+    dict(
+        id="fix_ledger",
+        prompt="`solution.py` and `money.py` already exist. `balances` in solution.py has bugs. Fix it without changing money.py. It should return each account's balance in whole cents: 'in' adds, 'out' subtracts, amounts are parsed with money.to_cents, a transaction id that was already seen is ignored, and accounts whose balance is 0 are left out.\nExample: balances([{'id': 1, 'account': 'a', 'type': 'in', 'amount': '1.10'}]) == {'a': 110}",
+        files={
+            "money.py": '''from decimal import Decimal
+
+
+def to_cents(text):
+    """Parse '1,234.56' into 123456."""
+    return int(Decimal(text.replace(",", "")) * 100)
+''',
+            "solution.py": '''import money
+
+
+def balances(transactions, seen=set()):
+    totals = {}
+    for t in transactions:
+        if t["id"] in seen:
+            break
+        seen.add(t["id"])
+        cents = int(float(t["amount"]) * 100)
+        totals[t["account"]] = totals.get(t["account"], 0) + cents
+    return totals
+''',
+        },
+        ref='''
+import money
+def balances(transactions):
+    totals, seen = {}, set()
+    for t in transactions:
+        if t["id"] in seen:
+            continue
+        seen.add(t["id"])
+        cents = money.to_cents(t["amount"])
+        totals[t["account"]] = totals.get(t["account"], 0) + (cents if t["type"] == "in" else -cents)
+    return {a: c for a, c in totals.items() if c}
+''',
+        tests='''
+def tx(i, a, k, m):
+    return {"id": i, "account": a, "type": k, "amount": m}
+assert balances([tx(1, "a", "in", "1.10")]) == {"a": 110}
+assert balances([tx(1, "a", "in", "1.10")]) == {"a": 110}
+assert balances([tx(1, "a", "in", "1,234.56"), tx(2, "a", "out", "0.29")]) == {"a": 123427}
+assert balances([tx(1, "a", "in", "5"), tx(1, "a", "in", "5"), tx(2, "b", "in", "2")]) == {"a": 500, "b": 200}
+assert balances([tx(1, "a", "in", "5"), tx(2, "a", "out", "5")]) == {}
+assert balances([tx(1, "a", "out", "3")]) == {"a": -300}
+assert balances([]) == {}
+''',
+    ),
+    dict(
+        id="extend_events",
+        prompt="`solution.py` already contains a small event emitter. Extend `Emitter` without breaking its current behaviour: add `once(name, fn)`, which runs fn on the next matching emit only; make `on` and `once` return a function that unsubscribes that handler (calling it twice is harmless); and support the name '*', whose handlers run for every event after the event's own handlers and receive the event name as the first argument. Handlers run in the order they were added. Handlers added or removed during an emit don't change which handlers that emit runs. `emit` still returns the list of handler results.\nExample: Emitter().emit('x') == []",
+        files={
+            "solution.py": '''class Emitter:
+    def __init__(self):
+        self.handlers = {}
+
+    def on(self, name, fn):
+        self.handlers.setdefault(name, []).append(fn)
+
+    def emit(self, name, *args):
+        return [fn(*args) for fn in self.handlers.get(name, [])]
+''',
+        },
+        ref='''
+class Emitter:
+    def __init__(self):
+        self.handlers = {}
+    def _add(self, name, fn, once):
+        entry = (fn, once, object())
+        self.handlers.setdefault(name, []).append(entry)
+        def off():
+            self.handlers[name] = [e for e in self.handlers[name] if e is not entry]
+        return off
+    def on(self, name, fn):
+        return self._add(name, fn, False)
+    def once(self, name, fn):
+        return self._add(name, fn, True)
+    def emit(self, name, *args):
+        jobs = [(e, args, name) for e in self.handlers.get(name, [])]
+        if name != "*":
+            jobs += [(e, (name, *args), "*") for e in self.handlers.get("*", [])]
+        for e, _, key in jobs:
+            if e[1]:
+                self.handlers[key] = [x for x in self.handlers[key] if x is not e]
+        return [e[0](*a) for e, a, _ in jobs]
+''',
+        tests='''
+e = Emitter()
+assert e.emit("x") == []
+off = e.on("x", lambda v: v + 1)
+e.once("x", lambda v: v * 10)
+assert e.emit("x", 2) == [3, 20]
+assert e.emit("x", 2) == [3]
+off(); off()
+assert e.emit("x", 2) == []
+e = Emitter()
+e.on("*", lambda name, v: (name, v))
+e.on("x", lambda v: v)
+assert e.emit("x", 1) == [1, ("x", 1)]
+assert e.emit("y", 2) == [("y", 2)]
+e = Emitter()
+f = lambda: "same"
+a = e.on("x", f); e.on("x", f); a()
+assert e.emit("x") == ["same"]
+e = Emitter(); log = []
+def first():
+    off2(); e.on("x", lambda: log.append("late")); log.append("first")
+e.on("x", first)
+off2 = e.on("x", lambda: log.append("second"))
+e.emit("x")
+assert log == ["first", "second"]
+''',
+    ),
+    dict(
+        id="paginate_client",
+        prompt="`solution.py` and `api.py` already exist. Implement `fetch_all(client, retries=2)` in solution.py using the client described in api.py. Follow next_cursor until it is None and return all items in order, keeping only the first item for each 'id'. When a page raises api.TemporaryError, retry that same page up to `retries` more times, then let the error through. If a cursor repeats, raise ValueError instead of looping forever.\nExample: fetch_all(api.Client([[{'id': 1}], [{'id': 2}]])) == [{'id': 1}, {'id': 2}]",
+        files={
+            "api.py": '''class TemporaryError(Exception):
+    pass
+
+
+class Client:
+    """In-memory client. get_page(None) returns the first page."""
+
+    def __init__(self, pages):
+        self.pages = pages
+
+    def get_page(self, cursor):
+        """Return {'items': [...], 'next_cursor': str or None}."""
+        i = int(cursor or 0)
+        last = i + 1 >= len(self.pages)
+        return {"items": self.pages[i], "next_cursor": None if last else str(i + 1)}
+''',
+            "solution.py": '''import api
+
+
+def fetch_all(client, retries=2):
+    raise NotImplementedError
+''',
+        },
+        ref='''
+import api
+def fetch_all(client, retries=2):
+    out, ids, cursors, cursor = [], set(), set(), None
+    while True:
+        for attempt in range(retries + 1):
+            try:
+                page = client.get_page(cursor)
+                break
+            except api.TemporaryError:
+                if attempt == retries:
+                    raise
+        for item in page["items"]:
+            if item["id"] not in ids:
+                ids.add(item["id"]); out.append(item)
+        cursor = page["next_cursor"]
+        if cursor is None:
+            return out
+        if cursor in cursors:
+            raise ValueError("repeated cursor")
+        cursors.add(cursor)
+''',
+        tests='''
+import api
+P = [[{"id": 1, "v": "a"}], [], [{"id": 1, "v": "b"}, {"id": 2}]]
+assert fetch_all(api.Client(P)) == [{"id": 1, "v": "a"}, {"id": 2}]
+class Flaky(api.Client):
+    def __init__(self, pages, fails):
+        super().__init__(pages); self.fails = fails; self.calls = []
+    def get_page(self, cursor):
+        self.calls.append(cursor)
+        if self.fails.get(cursor, 0) > 0:
+            self.fails[cursor] -= 1
+            raise api.TemporaryError()
+        return super().get_page(cursor)
+c = Flaky(P, {None: 2, "1": 2})
+assert fetch_all(c) == [{"id": 1, "v": "a"}, {"id": 2}]
+assert c.calls == [None] * 3 + ["1"] * 3 + ["2"]
+c = Flaky(P, {"1": 9})
+assert raises(api.TemporaryError, fetch_all, c)
+assert c.calls == [None] + ["1"] * 3
+assert raises(api.TemporaryError, fetch_all, Flaky(P, {None: 1}), 0)
+class Loop:
+    def get_page(self, cursor):
+        return {"items": [], "next_cursor": "again"}
+assert raises(ValueError, fetch_all, Loop())
 ''',
     ),
 ]
