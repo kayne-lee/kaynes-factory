@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  echo "Usage: $0 <worker-name> [--force]" >&2
+  exit 1
+}
+
+[[ $# -lt 1 || $# -gt 2 ]] && usage
+WORKER="$1"
+FORCE=0
+if [[ $# -eq 2 ]]; then
+  [[ "$2" == "--force" ]] || usage
+  FORCE=1
+fi
+
+if ! LC_ALL=C bash -c '[[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]' _ "$WORKER"; then
+  echo "ERROR: invalid worker name '$WORKER'" >&2
+  exit 1
+fi
+
+COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
+MAIN_ROOT="$(dirname "$COMMON_DIR")"
+WORKTREE_DIR="$MAIN_ROOT/.worktrees/$WORKER"
+BRANCH="worker/$WORKER"
+
+if [[ ! -d "$WORKTREE_DIR" ]]; then
+  echo "ERROR: worktree not found at $WORKTREE_DIR (run 'git worktree prune' if stale)" >&2
+  exit 1
+fi
+
+if [[ "$FORCE" -eq 1 ]]; then
+  git -C "$MAIN_ROOT" worktree remove --force "$WORKTREE_DIR"
+else
+  git -C "$MAIN_ROOT" worktree remove "$WORKTREE_DIR"
+fi
+
+echo "Removed worktree $WORKTREE_DIR."
+if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+  echo "Branch '$BRANCH' is preserved for review (merge with: git merge $BRANCH, or delete with: git branch -D $BRANCH)."
+fi

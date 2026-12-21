@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  echo "Usage: $0 <worker-name> [--model <model>] [--native] [--exec \"<cmd>\"]" >&2
+  exit 1
+}
+
+[[ $# -lt 1 ]] && usage
+WORKER="$1"
+shift
+
+MODEL="ollama/huihui_ai/qwen3-coder-abliterated:30b"
+NATIVE=0
+EXEC_CMD=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model)
+      [[ $# -lt 2 ]] && usage
+      MODEL="$2"
+      shift 2
+      ;;
+    --native)
+      NATIVE=1
+      shift
+      ;;
+    --exec)
+      [[ $# -lt 2 ]] && usage
+      EXEC_CMD="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      ;;
+    *)
+      echo "ERROR: unknown option '$1'" >&2
+      usage
+      ;;
+  esac
+done
+
+if ! LC_ALL=C bash -c '[[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]' _ "$WORKER"; then
+  echo "ERROR: worker name must match ^[a-z0-9][a-z0-9_-]{0,31}$ (got '$WORKER')" >&2
+  exit 1
+fi
+
+if [[ "$NATIVE" -eq 0 ]]; then
+  if [[ -n "$EXEC_CMD" ]]; then
+    echo "ERROR: --exec is only supported with --native." >&2
+    exit 1
+  fi
+  if ! command -v sbx >/dev/null 2>&1; then
+    echo "ERROR: Docker Sandboxes ('sbx') not found." >&2
+    echo "Install it with: brew trust docker/tap && brew install docker/tap/sbx && sbx login" >&2
+    echo "Or run immediately with zero extra RAM using macOS Seatbelt: $0 $WORKER --native" >&2
+    exit 1
+  fi
+fi
+
+COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
+MAIN_ROOT="$(dirname "$COMMON_DIR")"
+WORKTREE_DIR="$MAIN_ROOT/.worktrees/$WORKER"
+BRANCH="worker/$WORKER"
+
+if [[ -e "$WORKTREE_DIR" ]] || git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+  echo "ERROR: worker '$WORKER' already exists ($WORKTREE_DIR or branch $BRANCH)." >&2
+  echo "Clean it up first or pick a new worker name." >&2
+  exit 1
+fi
+
+mkdir -p "$MAIN_ROOT/.worktrees"
+git -C "$MAIN_ROOT" worktree add -q "$WORKTREE_DIR" -b "$BRANCH"
+
+if [[ "$NATIVE" -eq 0 ]]; then
+  echo "Launching worker '$WORKER' in Docker sbx microVM ($WORKTREE_DIR)..."
+  cd "$WORKTREE_DIR"
+  exec sbx run --name "$WORKER" sbx/opencode:latest "$WORKTREE_DIR"
+fi
+
+# --native: macOS Seatbelt (sandbox-exec) zero-RAM jail
+# shortcut: Seatbelt shares the macOS kernel/Mach IPC and is deprecated by Apple; use sbx microVM for untrusted code.
+WORKER_TMP="$(mktemp -d "${TMPDIR:-/tmp}/kaynes-factory-${WORKER}.XXXXXX")"
+trap 'rm -rf "$WORKER_TMP"' EXIT INT TERM
+mkdir -p "$WORKER_TMP/xdg-data" "$WORKER_TMP/xdg-state" "$WORKER_TMP/xdg-cache"
+
+realpath_sbpl() {
+  python3 -c 'import os,sys; p=os.path.realpath(sys.argv[1]); print(p.replace("\\","\\\\").replace("\"","\\\""))' "$1"
+}
+
+HOME_REAL="$(realpath_sbpl "$HOME")"
+MAIN_REAL="$(realpath_sbpl "$MAIN_ROOT")"
+WORKTREE_REAL="$(realpath_sbpl "$WORKTREE_DIR")"
+COMMON_REAL="$(realpath_sbpl "$COMMON_DIR")"
+WORKER_TMP_REAL="$(realpath_sbpl "$WORKER_TMP")"
+
+mkdir -p "$COMMON_DIR/refs/heads/worker" "$COMMON_DIR/logs/refs/heads/worker"
+
+PROFILE="$WORKER_TMP/seatbelt.sb"
+cat > "$PROFILE" <<EOF
+(version 1)
+(allow default)
+
+; 1. Deny all writes everywhere by default, then allow only worker worktree, worker tmp, and scoped git dirs
+(deny file-write*)
+(allow file-write*
+  (subpath "$WORKTREE_REAL")
+  (subpath "$WORKER_TMP_REAL")
+  (subpath "$COMMON_REAL/worktrees/$WORKER")
+  (subpath "$COMMON_REAL/objects")
+  (subpath "$COMMON_REAL/refs/heads/worker")
+  (subpath "$COMMON_REAL/logs/refs/heads/worker")
+  (literal "/dev/null")
+  (literal "/dev/tty")
+  (regex #"^/dev/ttys[0-9]+$"))
+
+; Explicitly block writing to git hooks, config, main ref, or remotes (prevents host RCE via git)
+(deny file-write*
+  (subpath "$COMMON_REAL/hooks")
+  (subpath "$COMMON_REAL/info")
+  (literal "$COMMON_REAL/HEAD")
+  (literal "$COMMON_REAL/packed-refs")
+  (subpath "$COMMON_REAL/refs/heads/main")
+  (subpath "$COMMON_REAL/refs/remotes")
+  (regex #"^$COMMON_REAL/config"))
+
+; 2. Deny reading all of \$HOME and sibling worktrees, then allow only this worktree and minimal runtime files
+(deny file-read-data
+  (subpath "$HOME_REAL")
+  (subpath "$MAIN_REAL/.worktrees"))
+(allow file-read-data
+  (subpath "$WORKTREE_REAL")
+  (subpath "$COMMON_REAL")
+  (literal "$MAIN_REAL/swarm/pre-commit")
+  (subpath "$WORKER_TMP_REAL")
+  (subpath "$HOME_REAL/.opencode")
+  (subpath "$HOME_REAL/.config/opencode")
+  (literal "$HOME_REAL/.gitconfig"))
+
+; 3. Restrict outbound network to local Ollama (11434), HTTP/HTTPS, and DNS
+(deny network-outbound)
+(allow network-outbound
+  (remote ip "localhost:11434")
+  (remote tcp "*:80")
+  (remote tcp "*:443")
+  (remote udp "*:53")
+  (remote tcp "*:53")
+  (remote unix-socket (literal "/private/var/run/mDNSResponder")))
+EOF
+
+CLEAN_ENV=(
+  "PATH=$PATH"
+  "HOME=$HOME"
+  "USER=${USER:-$(id -un)}"
+  "TERM=${TERM:-xterm-256color}"
+  "LANG=${LANG:-en_US.UTF-8}"
+  "TMPDIR=$WORKER_TMP_REAL"
+  "XDG_DATA_HOME=$WORKER_TMP_REAL/xdg-data"
+  "XDG_STATE_HOME=$WORKER_TMP_REAL/xdg-state"
+  "XDG_CACHE_HOME=$WORKER_TMP_REAL/xdg-cache"
+  "GIT_CONFIG_COUNT=1"
+  "GIT_CONFIG_KEY_0=commit.gpgsign"
+  "GIT_CONFIG_VALUE_0=false"
+)
+
+cd "$WORKTREE_DIR"
+if [[ -n "$EXEC_CMD" ]]; then
+  env -i "${CLEAN_ENV[@]}" sandbox-exec -f "$PROFILE" /bin/bash -c "$EXEC_CMD"
+else
+  OPENCODE_BIN="$(command -v opencode || echo "$HOME/.opencode/bin/opencode")"
+  if [[ ! -x "$OPENCODE_BIN" ]]; then
+    echo "ERROR: opencode binary not found or not executable at '$OPENCODE_BIN'" >&2
+    exit 1
+  fi
+  echo "Launching worker '$WORKER' in macOS Seatbelt ($WORKTREE_DIR, model: $MODEL)..."
+  env -i "${CLEAN_ENV[@]}" sandbox-exec -f "$PROFILE" "$OPENCODE_BIN" -m "$MODEL"
+fi
