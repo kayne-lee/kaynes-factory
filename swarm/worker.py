@@ -19,6 +19,7 @@ OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
 WORKTREE_ROOT = os.path.realpath(os.getcwd())
 BOARD_PATH = os.environ.get("FACTORY_BOARD", "")
 WORKER_NAME = os.environ.get("FACTORY_WORKER", "worker")
+SESSION_ID = os.environ.get("FACTORY_SESSION_ID", "")
 
 TOOLS = [
     {
@@ -201,8 +202,14 @@ def fetch_url(url: str) -> dict:
     return {"url": url, "text": cleaned[:12000]}
 
 
-def safe_path(rel: str) -> str:
+def safe_path(rel: str, for_write: bool = False) -> str:
     rel = rel.lstrip("/")
+    if SESSION_ID and re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z", SESSION_ID):
+        prefix = f"sessions/{SESSION_ID}/files/"
+        if not rel.startswith("sessions/") and not rel.startswith("."):
+            scoped = os.path.realpath(os.path.join(WORKTREE_ROOT, prefix, rel))
+            if scoped.startswith(WORKTREE_ROOT + os.sep) and (for_write or os.path.exists(scoped)):
+                return scoped
     target = os.path.realpath(os.path.join(WORKTREE_ROOT, rel))
     if target != WORKTREE_ROOT and not target.startswith(WORKTREE_ROOT + os.sep):
         raise ValueError("Path escapes worktree")
@@ -212,7 +219,7 @@ def safe_path(rel: str) -> str:
 def run_tool(name: str, args: dict) -> dict:
     try:
         if name == "write_file":
-            p = safe_path(str(args.get("path", "")))
+            p = safe_path(str(args.get("path", "")), for_write=True)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "w", encoding="utf-8") as f:
                 f.write(str(args.get("content", "")))

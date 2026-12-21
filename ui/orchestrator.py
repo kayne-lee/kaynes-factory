@@ -269,12 +269,20 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
             return {"workers": wk.list_workers()}
         if name == "list_files":
             return {"files": list_session_files(session_id)}
-        if name == "read_file":
-            target = safe_session_file_path(session_id, str(args.get("path", "")), must_exist=True)
+        if name in ("read_file", "read_room_file"):
+            raw_p = str(args.get("path", "")).lstrip("/")
+            if name == "read_room_file" and args.get("room") and not raw_p.startswith(f"{args['room']}/"):
+                raw_p = f"{args['room']}/{raw_p}"
+            try:
+                target = safe_session_file_path(session_id, raw_p, must_exist=True)
+            except HTTPException as exc:
+                return {"error": str(exc.detail), "available_files": list_session_files(session_id)}
             with open(target, "rb") as f:
                 return {"content": f.read(32 * 1024).decode("utf-8", errors="replace")}
-        if name == "write_file":
+        if name in ("write_file", "write_room_file"):
             p = str(args.get("path", "")).lstrip("/")
+            if name == "write_room_file" and args.get("room") and not p.startswith(f"{args['room']}/"):
+                p = f"{args['room']}/{p}"
             c = str(args.get("content", ""))
             if len(c.encode("utf-8")) > MAX_FILE_BYTES:
                 return {"error": "File too large"}
