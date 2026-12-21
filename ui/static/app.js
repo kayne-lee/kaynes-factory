@@ -122,19 +122,16 @@ async function deleteSessionById(id) {
   try {
     const res = await apiPost("/api/sessions/delete", { id });
     sessions = sessions.filter(s => s.id !== id);
-    if (!sessions.length) {
-      const fresh = makeSession("New orchestrator", []);
-      sessions = [fresh];
-      currentSessionId = fresh.id;
-    } else if (currentSessionId === id) {
-      currentSessionId = sessions[0].id;
+    if (currentSessionId === id) {
+      if (!sessions.length) sessions = [makeSession("New orchestrator", [])];
+      const cur = sessions[0];
+      currentSessionId = cur.id;
+      chatHistory = [...(cur.messages || [])];
+      document.getElementById("session-crumb").textContent = cur.title;
+      renderChatMessages();
     }
-    const cur = currentSession();
-    chatHistory = [...(cur.messages || [])];
-    document.getElementById("session-crumb").textContent = cur.title;
     try { localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions })); } catch {}
     renderSessions();
-    renderChatMessages();
     fetchState();
     const extra = (res.removed_artifacts?.length || 0) + (res.removed_workers?.length || 0);
     notify(extra ? `Deleted session and ${extra} tied items` : "Deleted session");
@@ -556,7 +553,15 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
   sendBtn.classList.add("danger");
   document.getElementById("chat-empty").classList.add("hidden");
 
-  chatHistory.push({ role: "user", content: text });
+  // Clearing the chat or switching sessions replaces chatHistory, so this run must not touch the new one.
+  const history = chatHistory;
+  const finish = (reply, sync = false) => {
+    if (chatHistory !== history) return;
+    if (reply) history.push(reply);
+    else history.pop();
+    persistChat(sync);
+  };
+  history.push({ role: "user", content: text });
   persistChat();
   appendChatBubble("user", text);
   const slot = appendChatBubble("assistant", "");
@@ -586,8 +591,7 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
       slot.body.textContent = errData.detail || errData.error || `Request failed (${res.status})`;
       slot.dot.classList.remove("pulsing");
       slot.statusText.textContent = "Error";
-      chatHistory.pop();
-      persistChat();
+      finish(null);
       return;
     }
     const reader = res.body.getReader();
@@ -645,8 +649,8 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
         slot.statusFeed.appendChild(row);
         // Checkpoint in-progress updates to disk so restarts never lose state
         const s = currentSession();
-        if (s) {
-          const snap = [...chatHistory, { role: "assistant", content: full, updates: slot.updates }].slice(-60);
+        if (s && chatHistory === history) {
+          const snap = [...history, { role: "assistant", content: full, updates: slot.updates }].slice(-60);
           apiPost("/api/sessions", { id: s.id, title: s.title, messages: snap }).catch(() => {});
         }
         maybeScrollChat();
@@ -693,24 +697,20 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
     slot.dot.classList.remove("pulsing");
     if (hadError) {
       slot.statusText.textContent = "Error";
-      chatHistory.pop();
-      persistChat(false);
+      finish(null);
     } else if (doneReason === "length") {
       slot.statusText.textContent = `Truncated (${totalSecs}s)${evalStats}`;
-      chatHistory.push({ role: "assistant", content: full, updates: slot.updates });
-      persistChat(true);
+      finish({ role: "assistant", content: full, updates: slot.updates }, true);
     } else {
       slot.statusText.textContent = `Done in ${totalSecs}s${evalStats}`;
-      chatHistory.push({ role: "assistant", content: full, updates: slot.updates });
-      persistChat(true);
+      finish({ role: "assistant", content: full, updates: slot.updates }, true);
     }
   } catch (err) {
     slot.dot.classList.remove("pulsing");
     if (err.name === "AbortError") {
       slot.statusText.textContent = "Stopped";
-      if (slot.rawText || slot.updates.length) chatHistory.push({ role: "assistant", content: slot.rawText, updates: slot.updates });
-      else chatHistory.pop();
-      persistChat();
+      const partial = slot.rawText || slot.updates.length;
+      finish(partial ? { role: "assistant", content: slot.rawText, updates: slot.updates } : null);
     } else {
       slot.statusText.textContent = "Reconnecting";
       const note = `Connection interrupted (${err.message}). Keeping progress and attempting to resume...`;
@@ -720,8 +720,7 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
       row.className = "status-item";
       row.textContent = note;
       slot.statusFeed.appendChild(row);
-      chatHistory.push({ role: "assistant", content: slot.rawText || "", updates: slot.updates });
-      persistChat(false);
+      finish({ role: "assistant", content: slot.rawText || "", updates: slot.updates });
       if (autoResumeCount < 3) {
         autoResumeCount += 1;
         shouldAutoResume = true;
@@ -738,12 +737,17 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
     updateRunBanner();
   }
   if (shouldAutoResume) {
+    const len = history.length;
+    // Resume only if this same chat is still open and nobody has written in it since.
+    const moved = () => chatHistory !== history || history.length !== len;
     for (let i = 0; i < 6; i++) {
       await new Promise(r => setTimeout(r, 2500));
+      if (moved()) return;
       try {
         const stRes = await fetch("/api/state");
         if (stRes.ok) {
           const st = await stRes.json();
+          if (moved()) return;
           if (!st.active_coordinator) {
             sendChat("Connection was briefly interrupted. Check list_workers and BOARD.md first so you do not duplicate work, then pick up right where you left off and continue until finished.", true);
             return;
