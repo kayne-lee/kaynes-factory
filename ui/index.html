@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="factory-token" content="__FACTORY_TOKEN__">
   <title>Kayne's Factory</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -437,9 +438,11 @@
       overnight: "ollama/huihui_ai/qwen3-coder-abliterated:30b"
     };
 
+    const FACTORY_TOKEN = document.querySelector('meta[name="factory-token"]')?.content || "";
     let state = { rooms: {}, workers: [], tasks: "", models: [] };
     let mode = "light";
     let currentView = { kind: "tasks" };
+    let actionBusy = false;
 
     const toastEl = document.getElementById("toast");
     let toastTimer = null;
@@ -452,7 +455,7 @@
 
     function spawnCommand() {
       const raw = document.getElementById("worker-input").value.trim() || "worker-1";
-      const safe = raw.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+      const safe = raw.toLowerCase().replace(/[^a-z0-9_-]/g, "").replace(/^[-_]+/, "").slice(0, 32);
       const worker = safe || "worker-1";
       const model = document.getElementById("model-select").value;
       const parts = ["./swarm/spawn.sh", worker, "--native", "--mode", mode];
@@ -478,8 +481,17 @@
     }
 
     async function fetchState() {
-      const res = await fetch("/api/state");
-      state = await res.json();
+      try {
+        const res = await fetch("/api/state");
+        if (!res.ok) {
+          notify("Could not load studio state");
+          return;
+        }
+        state = await res.json();
+      } catch {
+        notify("Studio server is unreachable");
+        return;
+      }
 
       const sel = document.getElementById("model-select");
       const prev = sel.value;
@@ -524,7 +536,12 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "nav-item" + (currentView.kind === "room" && currentView.room === key ? " active" : "");
-        btn.innerHTML = `<span>${ROOM_LABELS[key]}</span><span class="count">${files.length}</span>`;
+        const labelSpan = document.createElement("span");
+        labelSpan.textContent = ROOM_LABELS[key];
+        const countSpan = document.createElement("span");
+        countSpan.className = "count";
+        countSpan.textContent = String(files.length);
+        btn.append(labelSpan, countSpan);
         btn.onclick = () => { currentView = { kind: "room", room: key }; renderNav(); renderView(); };
         li.appendChild(btn);
         roomsNav.appendChild(li);
@@ -547,7 +564,11 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "nav-item" + (currentView.kind === "worker" && currentView.worker === w.name ? " active" : "");
-        btn.innerHTML = `<span>${w.name}</span><span class="dot ${w.active_worktree ? "" : "idle"}"></span>`;
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = w.name;
+        const dotSpan = document.createElement("span");
+        dotSpan.className = "dot" + (w.active_worktree ? "" : " idle");
+        btn.append(nameSpan, dotSpan);
         btn.onclick = () => { currentView = { kind: "worker", worker: w.name }; renderNav(); renderView(); };
         li.appendChild(btn);
         workersNav.appendChild(li);
@@ -617,18 +638,32 @@
           actions.appendChild(cleanBtn);
         }
 
-        const res = await fetch(`/api/diff?worker=${encodeURIComponent(name)}`);
-        const data = await res.json();
         const pre = document.createElement("pre");
         pre.className = "viewer";
-        pre.textContent = (data.log ? data.log + "\n" : "") + (data.diff || "No committed diff from main yet.");
+        try {
+          const res = await fetch(`/api/diff?worker=${encodeURIComponent(name)}`);
+          const data = await res.json();
+          if (!res.ok) {
+            pre.textContent = data.error || "Unable to load diff.";
+          } else {
+            pre.textContent = (data.log ? data.log + "\n" : "") + (data.diff || "No committed diff from main yet.");
+          }
+        } catch {
+          pre.textContent = "Unable to reach studio server.";
+        }
         body.appendChild(pre);
       }
     }
 
     async function openFile(room, path) {
-      const res = await fetch(`/api/file?room=${encodeURIComponent(room)}&path=${encodeURIComponent(path)}`);
-      const data = await res.json();
+      let data = {};
+      try {
+        const res = await fetch(`/api/file?room=${encodeURIComponent(room)}&path=${encodeURIComponent(path)}`);
+        data = await res.json();
+        if (!res.ok) notify(data.error || "Unable to open file");
+      } catch {
+        data = { error: "Unable to reach studio server." };
+      }
       document.getElementById("view-title").textContent = `${room}/${path}`;
       const actions = document.getElementById("view-actions");
       actions.innerHTML = "";
@@ -648,18 +683,29 @@
     }
 
     async function postAction(url, payload) {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        notify(data.error || "Action failed");
-        return;
+      if (actionBusy) return;
+      actionBusy = true;
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Factory-Token": FACTORY_TOKEN
+          },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          notify(data.error || "Action failed");
+          return;
+        }
+        notify(data.message || "Done");
+        fetchState();
+      } catch {
+        notify("Unable to reach studio server");
+      } finally {
+        actionBusy = false;
       }
-      notify(data.message || "Done");
-      fetchState();
     }
 
     document.getElementById("mode-light").onclick = () => setMode("light");

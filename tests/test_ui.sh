@@ -66,10 +66,48 @@ if [[ "$BAD_ROOM_CODE" != "400" ]]; then
   exit 1
 fi
 
-# 6. Invalid worker name rejected on /api/diff
+# 6. Invalid worker name and trailing newline rejected on /api/diff
 BAD_DIFF_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/diff?worker=../escape")"
 if [[ "$BAD_DIFF_CODE" != "400" ]]; then
   echo "FAIL: invalid worker diff returned $BAD_DIFF_CODE"
+  exit 1
+fi
+NL_DIFF_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/diff?worker=probe%0A")"
+if [[ "$NL_DIFF_CODE" != "400" ]]; then
+  echo "FAIL: trailing newline worker diff returned $NL_DIFF_CODE"
+  exit 1
+fi
+
+# 7. DNS rebinding (foreign Host) and CSRF (text/plain, foreign Origin, missing token) blocked
+HOST_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: evil.example:$PORT" "http://127.0.0.1:$PORT/api/state")"
+if [[ "$HOST_CODE" != "403" ]]; then
+  echo "FAIL: foreign Host returned $HOST_CODE"
+  exit 1
+fi
+
+TXT_POST="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: text/plain" -d '{"worker":"probe"}' "http://127.0.0.1:$PORT/api/cleanup")"
+if [[ "$TXT_POST" != "415" ]]; then
+  echo "FAIL: text/plain POST returned $TXT_POST"
+  exit 1
+fi
+
+ORIG_POST="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Origin: https://evil.example" -H "Content-Type: application/json" -d '{"worker":"probe"}' "http://127.0.0.1:$PORT/api/cleanup")"
+if [[ "$ORIG_POST" != "403" ]]; then
+  echo "FAIL: foreign Origin POST returned $ORIG_POST"
+  exit 1
+fi
+
+NO_TOK_POST="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -d '{"worker":"probe"}' "http://127.0.0.1:$PORT/api/cleanup")"
+if [[ "$NO_TOK_POST" != "403" ]]; then
+  echo "FAIL: missing token POST returned $NO_TOK_POST"
+  exit 1
+fi
+
+# 8. With valid studio token, non-dict JSON returns 400 (not 500)
+TOKEN="$(curl -sS "http://127.0.0.1:$PORT/" | sed -n 's/.*name="factory-token" content="\([^"]*\)".*/\1/p')"
+ARRAY_POST="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '[]' "http://127.0.0.1:$PORT/api/cleanup")"
+if [[ "$ARRAY_POST" != "400" ]]; then
+  echo "FAIL: non-dict JSON POST returned $ARRAY_POST"
   exit 1
 fi
 
