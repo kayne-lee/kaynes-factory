@@ -16,7 +16,7 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 ## Quick Start
 
 ### Prerequisites
-- macOS Apple Silicon (16 GB+ unified memory; tuned for 24 GB)
+- macOS Apple Silicon (any unified memory size; scales to your hardware, with optional `FACTORY_MAX_WORKERS` cap)
 - [Ollama](https://ollama.com) with at least one tool-calling model pulled (e.g. `qwen3.5:9b` or `qwen3-coder:30b`)
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`)
 

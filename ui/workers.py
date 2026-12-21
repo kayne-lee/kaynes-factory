@@ -420,7 +420,7 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
         if worker in SESSIONS and existing is None:
             raise HTTPException(status_code=409, detail=f"Worker '{worker}' is already starting")
         running_count = sum(1 for s in SESSIONS.values() if s is not None and s.status == "running")
-        if running_count >= MAX_CONCURRENT_WORKERS:
+        if MAX_CONCURRENT_WORKERS > 0 and running_count >= MAX_CONCURRENT_WORKERS:
             raise HTTPException(
                 status_code=429,
                 detail=f"Max concurrent workers ({MAX_CONCURRENT_WORKERS}) reached; wait for one to finish or stop one first",
