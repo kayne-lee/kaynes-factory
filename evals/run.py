@@ -11,6 +11,8 @@
 `factory`:  swarm/worker.py (the real Factory worker, tool loop with run_shell/write_file)
             in a fresh git repo under a Seatbelt jail that cannot read $HOME or this repo (so no
             peeking at evals/tasks.py) and can write only its own temp dir.
+`swarm`:    the whole product: ui/server.py on a throwaway workspace, where the Orchestrator plans,
+            spawns jailed workers and merges their branches. Default models only.
 Hidden tests are then run, also inside the jail, against solution.py.
 """
 
@@ -20,9 +22,11 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +37,7 @@ from tasks import PRELUDE, TASKS  # noqa: E402
 
 WORKER = os.path.join(ROOT, "swarm", "worker.py")
 PY = "/usr/bin/python3"  # system python lives outside $HOME, so it still runs inside the jail
+OLLAMA = "127.0.0.1:11434"
 SUFFIX = "\n\nWrite the complete implementation to `solution.py` in the current directory. Python 3.9, standard library only."
 WORKER_TIMEOUT = 1200  # seconds per factory attempt; whatever solution.py exists then is still graded
 BASELINE_SYSTEM = "You are an expert Python programmer. Reply with the complete contents of solution.py in a single ```python code block."
@@ -104,7 +109,7 @@ def ask(model: str, messages: list, timeout: float) -> tuple:
     """One chat call. Returns (code from the reply, reply text, raw reply)."""
     payload = json.dumps({"model": model, "stream": False, "keep_alive": "5m",
                           "options": {"num_ctx": 16384}, "messages": messages}).encode()
-    req = urllib.request.Request("http://127.0.0.1:11434/api/chat", data=payload,
+    req = urllib.request.Request(f"http://{OLLAMA}/api/chat", data=payload,
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         reply = json.loads(resp.read())
@@ -168,7 +173,77 @@ def run_factory(model: str, task: dict) -> dict:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-CONDITIONS = {"baseline": run_baseline, "retry": run_retry, "factory": run_factory}
+# The Orchestrator gives its workers the default model of its mode, so another model would be mixed with it.
+SWARM_MODES = {"huihui_ai/qwen3.5-abliterated:9b": "light", "huihui_ai/qwen3-coder-abliterated:30b": "overnight"}
+SWARM_SUFFIX = "\n\nSave the complete implementation as `solution.py` in this session's workspace. Python 3.9, standard library only."
+
+
+def run_swarm(model: str, task: dict) -> dict:
+    mode = SWARM_MODES[model]
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="factory-eval-"))
+    files = os.path.join(tmp, "sessions", "s-eval", "files")
+    os.makedirs(files)
+    write_files(tmp, {".gitignore": ".worktrees/\nBOARD.md\n"})
+    write_files(files, task.get("files", {}))
+    git = ["git", "-c", "user.name=eval", "-c", "user.email=eval@localhost", "-c", "commit.gpgsign=false"]
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "start"]):
+        subprocess.run([*git, *args], cwd=tmp, check=True)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        base = f"http://127.0.0.1:{s.getsockname()[1]}"
+    server = subprocess.Popen(
+        ["uv", "run", "-q", "--script", os.path.join(ROOT, "ui", "server.py"), "--port", base.rsplit(":", 1)[1]],
+        env={**os.environ, "FACTORY_WORKSPACE": tmp, "OLLAMA_HOST": OLLAMA}, stdout=subprocess.DEVNULL, start_new_session=True)
+    timed_out = threading.Event()
+    timer = None
+    try:
+        for _ in range(120):  # the first start may install packages
+            try:
+                page = urllib.request.urlopen(base, timeout=5).read().decode()
+                break
+            except OSError:
+                time.sleep(0.5)
+        else:
+            raise RuntimeError("the Factory server did not start")
+        token = re.search(r'name="factory-token" content="([^"]+)"', page)[1]
+
+        def post(path: str, body: dict, timeout: float):
+            headers = {"Content-Type": "application/json", "X-Factory-Token": token}
+            return urllib.request.urlopen(urllib.request.Request(base + path, json.dumps(body).encode(), headers), timeout=timeout)
+
+        def stop() -> None:
+            timed_out.set()
+            post("/api/sessions/stop_all", {"session_id": "s-eval"}, 60).close()
+
+        timer = threading.Timer(WORKER_TIMEOUT, stop)
+        timer.start()
+        chat = {"session_id": "s-eval", "mode": mode, "model": f"ollama/{model}",
+                "messages": [{"role": "user", "content": task["prompt"] + SWARM_SUFFIX}]}
+        with post("/api/chat", chat, WORKER_TIMEOUT + 120) as resp:
+            events = [json.loads(line) for line in resp]
+        path = os.path.join(files, "solution.py")
+        src = open(path).read() if os.path.exists(path) else ""
+        text = "".join((e.get("message") or {}).get("content") or "" for e in events)
+        steps = [json.dumps(e) for e in events if "message" not in e]
+        error = next((str(e["error"]) for e in events if "error" in e), "")
+        return {"solution": src, "tool_calls": sum("tool_call" in e for e in events), "timed_out": timed_out.is_set(),
+                "error": error, "log": "\n".join(steps) + "\n\n" + text}
+    finally:
+        if timer:
+            timer.cancel()
+        server.terminate()  # lets the server stop its workers
+        try:
+            server.wait(20)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(server.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+CONDITIONS = {"baseline": run_baseline, "retry": run_retry, "factory": run_factory, "swarm": run_swarm}
 
 
 def summarize(path: str) -> None:
@@ -198,7 +273,7 @@ def summarize(path: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="huihui_ai/qwen3.5-abliterated:9b")
-    ap.add_argument("--conditions", default="baseline,factory", help="any of baseline, retry, factory")
+    ap.add_argument("--conditions", default="baseline,factory", help="any of baseline, retry, factory, swarm")
     ap.add_argument("--runs", type=int, default=1, help="attempts per task and condition")
     ap.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     ap.add_argument("--out", default="")
@@ -233,6 +308,8 @@ def main() -> int:
         print(f"{len(TASKS)} tasks and 3 harness guards checked; failures: {bad or 'none'}")
         return 1 if bad else 0
 
+    if "swarm" in a.conditions.split(",") and a.model not in SWARM_MODES:
+        ap.error(f"swarm runs only with a default model: {', '.join(SWARM_MODES)}")
     tasks = [t for t in TASKS if not a.tasks or t["id"] in a.tasks.split(",")]
     out = a.out or os.path.join(ROOT, "evals", "results",
                                 f"{a.model.replace('/', '_').replace(':', '-')}-{time.strftime('%Y%m%d-%H%M')}.jsonl")

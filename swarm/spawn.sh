@@ -198,10 +198,11 @@ cat > "$PROFILE" <<EOF
   (subpath "$COMMON_REAL/refs/remotes")
   (regex #"^$COMMON_REAL/config"))
 
-; 2. Deny reading all of \$HOME and sibling worktrees, then allow only this worktree and minimal runtime files
+; 2. Deny reading all of \$HOME, the workspace and the framework (wherever they are), then allow only this worktree and minimal runtime files
 (deny file-read-data
   (subpath "$HOME_REAL")
-  (subpath "$MAIN_REAL/.worktrees"))
+  (subpath "$MAIN_REAL")
+  (subpath "$FRAMEWORK_REAL"))
 (allow file-read-data
   (subpath "$WORKTREE_REAL")
   (subpath "$COMMON_REAL")
