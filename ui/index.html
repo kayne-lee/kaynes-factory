@@ -1478,6 +1478,7 @@
         let buf = "";
         let hadError = false;
         let evalStats = "";
+        let doneReason = "";
         const handleLine = (ln) => {
           if (!ln.trim()) return;
           const parsed = JSON.parse(ln);
@@ -1503,9 +1504,12 @@
             renderMarkdownInto(slot.body, full);
             slot.saveBtn.classList.remove("hidden");
           }
-          if (parsed.done && parsed.eval_count && parsed.eval_duration) {
-            const tps = (parsed.eval_count / (parsed.eval_duration / 1e9)).toFixed(1);
-            evalStats = ` (${tps} tok/s)`;
+          if (parsed.done) {
+            doneReason = parsed.done_reason || "";
+            if (parsed.eval_count && parsed.eval_duration) {
+              const tps = (parsed.eval_count / (parsed.eval_duration / 1e9)).toFixed(1);
+              evalStats = ` (${tps} tok/s)`;
+            }
           }
         };
         while (true) {
@@ -1527,6 +1531,9 @@
         if (hadError) {
           slot.statusText.textContent = "Error";
           chatHistory.pop();
+        } else if (doneReason === "length") {
+          slot.statusText.textContent = `Truncated at context limit (${totalSecs}s)${evalStats}`;
+          chatHistory.push({ role: "assistant", content: full });
         } else {
           slot.statusText.textContent = `Done in ${totalSecs}s${evalStats}`;
           chatHistory.push({ role: "assistant", content: full });
