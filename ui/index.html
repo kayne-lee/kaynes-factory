@@ -1,0 +1,735 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="factory-token" content="__FACTORY_TOKEN__">
+  <title>Kayne's Factory</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --veil: rgba(19, 27, 36, 0.72);
+      --panel: rgba(24, 34, 45, 0.84);
+      --panel-strong: rgba(20, 29, 39, 0.92);
+      --edge: rgba(230, 196, 122, 0.18);
+      --edge-soft: rgba(242, 237, 228, 0.1);
+      --ink: #f2ede4;
+      --ink-muted: #a9b4be;
+      --gold: #e6c47a;
+      --gold-ink: #161d24;
+      --sage: #7ca982;
+      --sienna: #d27c5c;
+      --font-display: "Fraunces", Georgia, serif;
+      --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.55;
+      background-color: #162638;
+    }
+
+    .backdrop {
+      position: fixed;
+      inset: 0;
+      background:
+        radial-gradient(circle at 75% 25%, rgba(230, 196, 122, 0.14), transparent 55%),
+        url("/static/painting.jpg") center / cover no-repeat;
+      z-index: 0;
+    }
+
+    .veil {
+      position: fixed;
+      inset: 0;
+      background: linear-gradient(115deg, rgba(19, 27, 36, 0.78) 0%, rgba(19, 27, 36, 0.54) 55%, rgba(19, 27, 36, 0.68) 100%);
+      transition: opacity 280ms ease;
+      z-index: 1;
+    }
+
+    body.painting-only .veil { opacity: 0.08; }
+    body.painting-only .workspace { opacity: 0; pointer-events: none; }
+
+    .shell {
+      position: relative;
+      z-index: 2;
+      max-width: 1260px;
+      margin: 0 auto;
+      padding: 24px 24px 40px;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 22px;
+      background: var(--panel);
+      border: 1px solid var(--edge);
+      border-radius: 14px;
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 14px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-family: var(--font-display);
+      font-weight: 500;
+      font-size: 26px;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .brand span {
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .mode-switch {
+      display: inline-flex;
+      background: rgba(13, 19, 26, 0.65);
+      border: 1px solid var(--edge-soft);
+      border-radius: 9px;
+      padding: 3px;
+    }
+
+    .mode-switch button {
+      border: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .mode-switch button.active {
+      background: var(--gold);
+      color: var(--gold-ink);
+    }
+
+    select, input[type="text"] {
+      background: rgba(13, 19, 26, 0.72);
+      border: 1px solid var(--edge-soft);
+      color: var(--ink);
+      font: inherit;
+      font-size: 13px;
+      padding: 8px 11px;
+      border-radius: 8px;
+      outline: none;
+    }
+
+    select:focus, input[type="text"]:focus, button:focus-visible {
+      outline: 2px solid var(--gold);
+      outline-offset: 2px;
+    }
+
+    .btn {
+      border: 1px solid var(--edge);
+      background: rgba(230, 196, 122, 0.14);
+      color: var(--ink);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 8px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    .btn.primary {
+      background: var(--gold);
+      color: var(--gold-ink);
+      border-color: transparent;
+    }
+
+    .btn.quiet {
+      background: transparent;
+      border-color: var(--edge-soft);
+      color: var(--ink-muted);
+    }
+
+    .btn.danger {
+      background: rgba(210, 124, 92, 0.16);
+      border-color: rgba(210, 124, 92, 0.4);
+      color: #f4b79f;
+    }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 260px 1fr;
+      gap: 20px;
+      flex: 1;
+      transition: opacity 260ms ease;
+    }
+
+    .rail, .canvas {
+      background: var(--panel);
+      border: 1px solid var(--edge);
+      border-radius: 14px;
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+    }
+
+    .rail {
+      padding: 20px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+      align-self: start;
+    }
+
+    .rail h2 {
+      margin: 0 0 8px 8px;
+      font-family: var(--font-display);
+      font-weight: 500;
+      font-size: 16px;
+      color: var(--gold);
+    }
+
+    .nav-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .nav-item {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 0;
+      color: var(--ink);
+      font: inherit;
+      font-size: 14px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .nav-item:hover { background: rgba(242, 237, 228, 0.07); }
+    .nav-item.active {
+      background: rgba(230, 196, 122, 0.16);
+      color: var(--gold);
+    }
+
+    .count {
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--sage);
+      flex-shrink: 0;
+    }
+
+    .dot.idle { background: var(--ink-muted); opacity: 0.45; }
+
+    .canvas {
+      padding: 26px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      min-width: 0;
+    }
+
+    .canvas-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--edge-soft);
+    }
+
+    .canvas-head h2 {
+      margin: 0;
+      font-family: var(--font-display);
+      font-weight: 500;
+      font-size: 24px;
+    }
+
+    .command-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      background: var(--panel-strong);
+      border: 1px solid var(--edge);
+      border-radius: 10px;
+    }
+
+    .command-box code {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--gold);
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    .file-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .file-row {
+      text-align: left;
+      background: rgba(13, 19, 26, 0.45);
+      border: 1px solid var(--edge-soft);
+      color: var(--ink);
+      font: inherit;
+      padding: 10px 14px;
+      border-radius: 9px;
+      cursor: pointer;
+    }
+
+    .file-row:hover { border-color: var(--edge); }
+
+    pre.viewer {
+      margin: 0;
+      padding: 18px;
+      background: var(--panel-strong);
+      border: 1px solid var(--edge-soft);
+      border-radius: 10px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.6;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 62vh;
+    }
+
+    .empty {
+      color: var(--ink-muted);
+      margin: 4px 0;
+      max-width: 60ch;
+    }
+
+    .toast {
+      position: fixed;
+      right: 24px;
+      bottom: 24px;
+      z-index: 10;
+      padding: 10px 16px;
+      background: var(--panel-strong);
+      border: 1px solid var(--gold);
+      border-radius: 10px;
+      color: var(--ink);
+      font-size: 13px;
+      opacity: 0;
+      transform: translateY(8px);
+      transition: opacity 180ms ease, transform 180ms ease;
+      pointer-events: none;
+    }
+
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 820px) {
+      .workspace { grid-template-columns: 1fr; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .veil, .workspace, .toast { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true"></div>
+  <div class="veil" aria-hidden="true"></div>
+
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>Kayne's Factory</h1>
+        <span id="status-line">Local studio</span>
+      </div>
+
+      <div class="controls">
+        <div class="mode-switch" role="group" aria-label="Worker mode">
+          <button type="button" id="mode-light" class="active">Light</button>
+          <button type="button" id="mode-overnight">Overnight</button>
+        </div>
+        <select id="model-select" aria-label="Local model"></select>
+        <input type="text" id="worker-input" placeholder="worker-1" size="12" aria-label="Worker name">
+        <button type="button" id="copy-spawn" class="btn primary">Copy spawn command</button>
+        <button type="button" id="toggle-painting" class="btn quiet">View painting</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="rail">
+        <section>
+          <h2>Rooms</h2>
+          <ul class="nav-list" id="rooms-nav"></ul>
+        </section>
+
+        <section>
+          <h2>Workers</h2>
+          <ul class="nav-list" id="workers-nav"></ul>
+        </section>
+      </aside>
+
+      <section class="canvas" id="canvas">
+        <div class="canvas-head">
+          <h2 id="view-title">Task board</h2>
+          <div id="view-actions"></div>
+        </div>
+        <div class="command-box">
+          <code id="spawn-preview">./swarm/spawn.sh worker-1 --native --mode light</code>
+          <button type="button" id="refresh-btn" class="btn quiet">Refresh</button>
+        </div>
+        <div id="view-body"></div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    const ROOM_LABELS = {
+      ideas: "Ideas",
+      research: "Research",
+      experiments: "Experiments",
+      projects: "Projects"
+    };
+
+    const MODE_DEFAULTS = {
+      light: "ollama/huihui_ai/qwen3.5-abliterated:9b",
+      overnight: "ollama/huihui_ai/qwen3-coder-abliterated:30b"
+    };
+
+    const FACTORY_TOKEN = document.querySelector('meta[name="factory-token"]')?.content || "";
+    let state = { rooms: {}, workers: [], tasks: "", models: [] };
+    let mode = "light";
+    let currentView = { kind: "tasks" };
+    let actionBusy = false;
+
+    const toastEl = document.getElementById("toast");
+    let toastTimer = null;
+    function notify(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
+    }
+
+    function spawnCommand() {
+      const raw = document.getElementById("worker-input").value.trim() || "worker-1";
+      const safe = raw.toLowerCase().replace(/[^a-z0-9_-]/g, "").replace(/^[-_]+/, "").slice(0, 32);
+      const worker = safe || "worker-1";
+      const model = document.getElementById("model-select").value;
+      const parts = ["./swarm/spawn.sh", worker, "--native", "--mode", mode];
+      if (model && model !== MODE_DEFAULTS[mode]) {
+        parts.push("--model", model);
+      }
+      return parts.join(" ");
+    }
+
+    function updateSpawnPreview() {
+      document.getElementById("spawn-preview").textContent = spawnCommand();
+    }
+
+    function setMode(next) {
+      mode = next;
+      document.getElementById("mode-light").classList.toggle("active", mode === "light");
+      document.getElementById("mode-overnight").classList.toggle("active", mode === "overnight");
+      const sel = document.getElementById("model-select");
+      if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) {
+        sel.value = MODE_DEFAULTS[mode];
+      }
+      updateSpawnPreview();
+    }
+
+    async function fetchState() {
+      try {
+        const res = await fetch("/api/state");
+        if (!res.ok) {
+          notify("Could not load studio state");
+          return;
+        }
+        state = await res.json();
+      } catch {
+        notify("Studio server is unreachable");
+        return;
+      }
+
+      const sel = document.getElementById("model-select");
+      const prev = sel.value;
+      sel.innerHTML = "";
+      for (const m of state.models) {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = m.name.replace(" (Local)", "");
+        sel.appendChild(opt);
+      }
+      if (prev && [...sel.options].some(o => o.value === prev)) {
+        sel.value = prev;
+      } else if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) {
+        sel.value = MODE_DEFAULTS[mode];
+      }
+
+      const activeCount = state.workers.filter(w => w.active_worktree).length;
+      document.getElementById("status-line").textContent =
+        activeCount === 1 ? "1 active worker" : `${activeCount} active workers`;
+
+      renderNav();
+      renderView();
+      updateSpawnPreview();
+    }
+
+    function renderNav() {
+      const roomsNav = document.getElementById("rooms-nav");
+      roomsNav.innerHTML = "";
+
+      const taskLi = document.createElement("li");
+      const taskBtn = document.createElement("button");
+      taskBtn.type = "button";
+      taskBtn.className = "nav-item" + (currentView.kind === "tasks" ? " active" : "");
+      taskBtn.textContent = "Task board";
+      taskBtn.onclick = () => { currentView = { kind: "tasks" }; renderNav(); renderView(); };
+      taskLi.appendChild(taskBtn);
+      roomsNav.appendChild(taskLi);
+
+      for (const key of Object.keys(ROOM_LABELS)) {
+        const files = state.rooms[key] || [];
+        const li = document.createElement("li");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "nav-item" + (currentView.kind === "room" && currentView.room === key ? " active" : "");
+        const labelSpan = document.createElement("span");
+        labelSpan.textContent = ROOM_LABELS[key];
+        const countSpan = document.createElement("span");
+        countSpan.className = "count";
+        countSpan.textContent = String(files.length);
+        btn.append(labelSpan, countSpan);
+        btn.onclick = () => { currentView = { kind: "room", room: key }; renderNav(); renderView(); };
+        li.appendChild(btn);
+        roomsNav.appendChild(li);
+      }
+
+      const workersNav = document.getElementById("workers-nav");
+      workersNav.innerHTML = "";
+      if (!state.workers.length) {
+        const empty = document.createElement("li");
+        empty.className = "empty";
+        empty.style.padding = "4px 10px";
+        empty.style.fontSize = "13px";
+        empty.textContent = "No worker branches yet.";
+        workersNav.appendChild(empty);
+        return;
+      }
+
+      for (const w of state.workers) {
+        const li = document.createElement("li");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "nav-item" + (currentView.kind === "worker" && currentView.worker === w.name ? " active" : "");
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = w.name;
+        const dotSpan = document.createElement("span");
+        dotSpan.className = "dot" + (w.active_worktree ? "" : " idle");
+        btn.append(nameSpan, dotSpan);
+        btn.onclick = () => { currentView = { kind: "worker", worker: w.name }; renderNav(); renderView(); };
+        li.appendChild(btn);
+        workersNav.appendChild(li);
+      }
+    }
+
+    async function renderView() {
+      const title = document.getElementById("view-title");
+      const actions = document.getElementById("view-actions");
+      const body = document.getElementById("view-body");
+      actions.innerHTML = "";
+      body.innerHTML = "";
+
+      if (currentView.kind === "tasks") {
+        title.textContent = "Task board";
+        const pre = document.createElement("pre");
+        pre.className = "viewer";
+        pre.textContent = state.tasks || "Add tasks in swarm/TASKS.md to coordinate workers.";
+        body.appendChild(pre);
+        return;
+      }
+
+      if (currentView.kind === "room") {
+        const room = currentView.room;
+        title.textContent = ROOM_LABELS[room];
+        const files = state.rooms[room] || [];
+        if (!files.length) {
+          const p = document.createElement("p");
+          p.className = "empty";
+          p.textContent = `Nothing in ${room}/ yet. Copy the spawn command above and ask a worker to save its work here.`;
+          body.appendChild(p);
+          return;
+        }
+        const list = document.createElement("div");
+        list.className = "file-list";
+        for (const f of files) {
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "file-row";
+          row.textContent = f;
+          row.onclick = () => openFile(room, f);
+          list.appendChild(row);
+        }
+        body.appendChild(list);
+        return;
+      }
+
+      if (currentView.kind === "worker") {
+        const name = currentView.worker;
+        const meta = state.workers.find(w => w.name === name);
+        title.textContent = `worker/${name}`;
+
+        const mergeBtn = document.createElement("button");
+        mergeBtn.type = "button";
+        mergeBtn.className = "btn primary";
+        mergeBtn.textContent = "Merge into main";
+        mergeBtn.onclick = () => postAction("/api/merge", { worker: name });
+        actions.appendChild(mergeBtn);
+
+        if (meta && meta.active_worktree) {
+          const cleanBtn = document.createElement("button");
+          cleanBtn.type = "button";
+          cleanBtn.className = "btn danger";
+          cleanBtn.style.marginLeft = "8px";
+          cleanBtn.textContent = "Clean up worktree";
+          cleanBtn.onclick = () => postAction("/api/cleanup", { worker: name, force: false });
+          actions.appendChild(cleanBtn);
+        }
+
+        const pre = document.createElement("pre");
+        pre.className = "viewer";
+        try {
+          const res = await fetch(`/api/diff?worker=${encodeURIComponent(name)}`);
+          const data = await res.json();
+          if (!res.ok) {
+            pre.textContent = data.error || "Unable to load diff.";
+          } else {
+            pre.textContent = (data.log ? data.log + "\n" : "") + (data.diff || "No committed diff from main yet.");
+          }
+        } catch {
+          pre.textContent = "Unable to reach studio server.";
+        }
+        body.appendChild(pre);
+      }
+    }
+
+    async function openFile(room, path) {
+      let data = {};
+      try {
+        const res = await fetch(`/api/file?room=${encodeURIComponent(room)}&path=${encodeURIComponent(path)}`);
+        data = await res.json();
+        if (!res.ok) notify(data.error || "Unable to open file");
+      } catch {
+        data = { error: "Unable to reach studio server." };
+      }
+      document.getElementById("view-title").textContent = `${room}/${path}`;
+      const actions = document.getElementById("view-actions");
+      actions.innerHTML = "";
+      const back = document.createElement("button");
+      back.type = "button";
+      back.className = "btn quiet";
+      back.textContent = `Back to ${ROOM_LABELS[room]}`;
+      back.onclick = () => renderView();
+      actions.appendChild(back);
+
+      const body = document.getElementById("view-body");
+      body.innerHTML = "";
+      const pre = document.createElement("pre");
+      pre.className = "viewer";
+      pre.textContent = data.content || data.error || "";
+      body.appendChild(pre);
+    }
+
+    async function postAction(url, payload) {
+      if (actionBusy) return;
+      actionBusy = true;
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Factory-Token": FACTORY_TOKEN
+          },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          notify(data.error || "Action failed");
+          return;
+        }
+        notify(data.message || "Done");
+        fetchState();
+      } catch {
+        notify("Unable to reach studio server");
+      } finally {
+        actionBusy = false;
+      }
+    }
+
+    document.getElementById("mode-light").onclick = () => setMode("light");
+    document.getElementById("mode-overnight").onclick = () => setMode("overnight");
+    document.getElementById("model-select").onchange = updateSpawnPreview;
+    document.getElementById("worker-input").oninput = updateSpawnPreview;
+    document.getElementById("refresh-btn").onclick = fetchState;
+
+    document.getElementById("copy-spawn").onclick = async () => {
+      const cmd = spawnCommand();
+      try {
+        await navigator.clipboard.writeText(cmd);
+        notify("Copied spawn command");
+      } catch {
+        notify(cmd);
+      }
+    };
+
+    document.getElementById("toggle-painting").onclick = (e) => {
+      const on = document.body.classList.toggle("painting-only");
+      e.target.textContent = on ? "Show studio" : "View painting";
+    };
+
+    fetchState();
+  </script>
+</body>
+</html>
