@@ -1,7 +1,6 @@
 """Orchestrator tool schema, execution, start-of-session intake questions, streaming auto-continue loop, and compaction."""
 
 import asyncio
-import importlib.util
 import json
 import os
 import re
@@ -16,7 +15,6 @@ from fastapi.responses import StreamingResponse
 from config import (
     DEFAULT_LIGHT_MODEL,
     DEFAULT_OLLAMA_MODEL,
-    FRAMEWORK_ROOT,
     MAX_CHAT_BYTES,
     MAX_CHAT_MESSAGES,
     MAX_FILE_BYTES,
@@ -25,13 +23,11 @@ from config import (
     list_session_files,
     load_models,
     safe_session_file_path,
+    use_model,
+    worker_tools,
 )
 from sessions import append_board_entry, read_board_text, record_session_worker, summarize
 import workers as wk
-
-_spec = importlib.util.spec_from_file_location("factory_worker", os.path.join(FRAMEWORK_ROOT, "swarm", "worker.py"))
-worker_tools = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(worker_tools)
 
 ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
     {
@@ -186,7 +182,7 @@ async def generate_intake_questions(body: dict[str, Any]) -> dict[str, Any]:
             resp = await client.post(
                 f"{OLLAMA_URL}/api/chat",
                 json={
-                    "model": ollama_model,
+                    "model": use_model(ollama_model),
                     "stream": False,
                     "think": False,
                     "format": "json",
@@ -429,7 +425,7 @@ def build_chat_stream(request: Request, body: dict[str, Any]) -> StreamingRespon
                     if len(convo) > 30:
                         convo[:] = [convo[0], convo[1], *convo[-24:]]
                     payload = {
-                        "model": ollama_model,
+                        "model": use_model(ollama_model),
                         "messages": convo,
                         "tools": ORCHESTRATOR_TOOLS,
                         "stream": True,

@@ -44,7 +44,7 @@ FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
 | `ui/orchestrator.py` | Orchestrator tools, start-of-session intake questions, streaming auto-continue loop, retries |
 | `ui/workers.py` | Sandboxed PTY `WorkerSession`, line-buffered progress parser, git merge/cleanup, Ollama unload |
 | `ui/sessions.py` | Disk-backed `sessions/<id>/` storage, auto-naming, per-session boards, private GitHub sync |
-| `ui/config.py` | Workspace paths, validators, model loader, symlink/traversal guards |
+| `ui/config.py` | Workspace paths, validators, Ollama address (`OLLAMA_HOST`), model loader, symlink/traversal guards |
 | `ui/index.html`, `ui/static/` | Frosted dark-glass 3-pane UI (zero build step) |
 | `swarm/spawn.sh` | Isolated git worktree + macOS Seatbelt (`--native`) or Docker `sbx` launcher |
 | `swarm/worker.py` | Zero-dependency Python stdlib headless worker with DuckDuckGo web search, URL fetch, file/shell tools, crash checkpointing |

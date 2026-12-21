@@ -6,6 +6,7 @@
 """Core logic tests. Uses a throwaway workspace repo and never contacts a real Ollama."""
 
 import asyncio
+import http.server
 import io
 import json
 import os
@@ -480,6 +481,77 @@ class SessionWorkers(Base):
         sessions.record_session_worker("s-1", "same")
         self.assertEqual(workers.stop_all_for_session("s-1")["stopped_workers"], [])
         self.assertEqual(other.status, "running")
+
+
+class FakeOllama:
+    """A stub Ollama on a random port. Queue /api/chat replies in `chats`: lists of chunks, or an int status."""
+
+    def __init__(self, loaded=(), installed=()):
+        self.loaded, self.installed, self.chats, self.requests = list(loaded), list(installed), [], []
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def send(self, *chunks, status=200):
+                self.send_response(status)
+                self.end_headers()
+                for chunk in chunks:
+                    self.wfile.write(json.dumps(chunk).encode() + b"\n")
+
+            def do_GET(self):
+                names = stub.loaded if self.path == "/api/ps" else stub.installed
+                self.send({"models": [{"name": n} for n in names]})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                stub.requests.append((self.path, body))
+                if self.path == "/api/generate":
+                    stub.loaded.remove(body["model"])
+                    return self.send({})
+                if not body["stream"]:
+                    return self.send({"message": {"content": "a summary"}})
+                chat = stub.chats.pop(0) if stub.chats else [{"message": {"content": "ok"}}, {"done": True}]
+                chat = chat() if callable(chat) else chat
+                self.send(*(chat if isinstance(chat, list) else []), status=chat if isinstance(chat, int) else 200)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.patches = [mock.patch.object(m, "OLLAMA_URL", self.url) for m in (config, orchestrator, sessions, workers)]
+        for p in self.patches:
+            p.start()
+        return self
+
+    def __exit__(self, *_exc):
+        for p in self.patches:
+            p.stop()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ModelUnload(Base):
+    def setUp(self):
+        super().setUp()
+        config.USED_MODELS.clear()
+        config.use_model("ours")
+        self.ollama = self.enterContext(FakeOllama(loaded=["ours:latest", "other-app:7b"]))
+
+    def test_other_apps_models_stay_loaded(self):
+        self.assertEqual(workers.stop_all_for_session("s-1")["unloaded_models"], ["ours:latest"])
+        self.assertEqual(self.ollama.loaded, ["other-app:7b"])
+
+    def test_nothing_is_unloaded_while_other_work_runs(self):
+        fake_worker("other", "s-2", status="running")
+        self.assertEqual(workers.stop_all_for_session("s-1")["unloaded_models"], [])
+        workers.SESSIONS.clear()
+        with mock.patch.object(workers, "ACTIVE_ORCHESTRATOR", "s-2"):
+            self.assertEqual(workers.stop_all_for_session("s-1")["unloaded_models"], [])
+        self.assertIn("ours:latest", self.ollama.loaded)
 
 
 if __name__ == "__main__":

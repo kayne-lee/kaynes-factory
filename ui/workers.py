@@ -29,11 +29,13 @@ from config import (
     OLLAMA_URL,
     REPO_ROOT,
     SESSION_ID_RE,
+    USED_MODELS,
     WORKER_RE,
     load_models,
     run_git,
     safe_session_file_path,
     session_dir,
+    use_model,
 )
 from sessions import (
     SESSION_FILE_LOCK,
@@ -86,15 +88,15 @@ def format_worker_tool_line(raw_line: str) -> str:
     return f"Ran {t_name}"
 
 
-def unload_idle_ollama_models(force: bool = False) -> list[str]:
-    """Unload Ollama models from RAM once no Orchestrator or subagents are running."""
-    if not force:
-        with ORCHESTRATOR_LOCK:
-            if ACTIVE_ORCHESTRATOR is not None:
-                return []
-        with SESSIONS_LOCK:
-            if any(s is not None and s.status == "running" for s in SESSIONS.values()):
-                return []
+def unload_idle_ollama_models(stopped_sid: str = "", stopped_workers: tuple[str, ...] = ()) -> list[str]:
+    """Unload the models this server loaded, once no other Orchestrator or subagent needs them."""
+    with ORCHESTRATOR_LOCK:
+        if ACTIVE_ORCHESTRATOR not in (None, stopped_sid):
+            return []
+    with SESSIONS_LOCK:
+        # None marks a worker that is still starting
+        if any(s is None or s.status == "running" for n, s in SESSIONS.items() if n not in stopped_workers):
+            return []
     unloaded: list[str] = []
     try:
         resp = httpx.get(f"{OLLAMA_URL}/api/ps", timeout=3.0)
@@ -102,7 +104,7 @@ def unload_idle_ollama_models(force: bool = False) -> list[str]:
             return []
         for m in (resp.json().get("models") or []):
             name = m.get("name") or m.get("model")
-            if not isinstance(name, str) or not name:
+            if name not in USED_MODELS:
                 continue
             r = httpx.post(f"{OLLAMA_URL}/api/generate", json={"model": name, "keep_alive": 0}, timeout=5.0)
             if r.status_code == 200:
@@ -484,6 +486,7 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
 
     spawn_env = os.environ.copy()
     spawn_env["FACTORY_WORKSPACE"] = REPO_ROOT
+    spawn_env["OLLAMA_HOST"] = OLLAMA_URL
     if session_id and SESSION_ID_RE.match(session_id):
         spawn_env["FACTORY_SESSION_ID"] = session_id
 
@@ -491,6 +494,7 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
     slave_fd = -1
     try:
         master_fd, slave_fd = pty.openpty()
+        use_model(model.removeprefix("ollama/"))
         proc = subprocess.Popen(
             argv,
             cwd=REPO_ROOT,
@@ -688,7 +692,7 @@ def stop_all_for_session(sid: str) -> dict[str, Any]:
         sess.stop(wait_timeout=1.5)
         stopped.append(sess.name)
 
-    unloaded = unload_idle_ollama_models(force=True)
+    unloaded = unload_idle_ollama_models(sid, tuple(stopped))
     msg = f"Stopped Orchestrator and {len(stopped)} subagent(s)" if stopped else "Stopped Orchestrator"
     if unloaded:
         msg += " (unloaded Ollama memory)"

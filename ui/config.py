@@ -1,6 +1,7 @@
 """Shared constants, per-session workspace path helpers, and request utilities for Kayne's Factory."""
 
 import hmac
+import importlib.util
 import json
 import os
 import re
@@ -28,10 +29,23 @@ MAX_CHAT_MESSAGES = 100
 MAX_CHAT_BYTES = 128 * 1024
 MAX_CONCURRENT_WORKERS = int(os.environ.get("FACTORY_MAX_WORKERS", "0") or "0")
 BOARD_MAX_LINES = 80
-OLLAMA_URL = "http://127.0.0.1:11434"
+
+# Workers run this file alone in their sandbox, so shared helpers live there and are loaded from here.
+_spec = importlib.util.spec_from_file_location("factory_worker", os.path.join(FRAMEWORK_ROOT, "swarm", "worker.py"))
+worker_tools = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(worker_tools)
+
+OLLAMA_URL = worker_tools.ollama_url(os.environ.get("OLLAMA_HOST", ""))
+USED_MODELS: set[str] = set()  # Ollama names this server has loaded, so it never unloads another app's model
 DEFAULT_LIGHT_MODEL = "ollama/huihui_ai/qwen3.5-abliterated:9b"
 DEFAULT_OVERNIGHT_MODEL = "ollama/huihui_ai/qwen3-coder-abliterated:30b"
 DEFAULT_OLLAMA_MODEL = "huihui_ai/qwen3.5-abliterated:9b"
+
+
+def use_model(name: str) -> str:
+    """Record that this server is about to load a model. Ollama reports untagged names as :latest."""
+    USED_MODELS.add(name if ":" in name else f"{name}:latest")
+    return name
 
 
 def run_git(*args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:

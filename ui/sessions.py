@@ -26,6 +26,7 @@ from config import (
     run_git,
     session_dir,
     sessions_root,
+    use_model,
     vault_refusal,
 )
 
@@ -219,7 +220,7 @@ async def generate_session_title(sid: str, prompt: str, model_id: str) -> str:
                 resp = await client.post(
                     f"{OLLAMA_URL}/api/chat",
                     json={
-                        "model": ollama_model,
+                        "model": use_model(ollama_model),
                         "stream": False,
                         "think": False,
                         "messages": [
@@ -324,7 +325,7 @@ def summarize(model_name: str, instruction: str, entries: list[str], timeout: fl
         resp = httpx.post(
             f"{OLLAMA_URL}/api/chat",
             json={
-                "model": model_name,
+                "model": use_model(model_name),
                 "stream": False,
                 "think": False,
                 "messages": [{"role": "system", "content": instruction}, {"role": "user", "content": content}],
