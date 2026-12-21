@@ -40,7 +40,7 @@ PID=$!
 cleanup() {
   kill "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
-  rm -f "$LOG_FILE" "$REPO_ROOT/ideas/_ui_test_note.md" "$REPO_ROOT/BOARD.md"
+  rm -rf "$LOG_FILE" "$REPO_ROOT/ideas/_ui_test_note.md" "$REPO_ROOT/BOARD.md" "$REPO_ROOT/sessions"
 }
 trap cleanup EXIT
 
@@ -134,5 +134,18 @@ BOARD_OK="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: ap
 
 BOARD_GET="$(curl -sS "http://127.0.0.1:$PORT/api/board")"
 echo "$BOARD_GET" | grep -q "hello swarm" || { echo "FAIL: board GET did not return posted message"; exit 1; }
+
+# 11. Disk-backed sessions save/read, bad id rejected, and public-repo sync guard returns 403
+SESS_BAD="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"id":"../escape","title":"bad","messages":[]}' "http://127.0.0.1:$PORT/api/sessions")"
+[[ "$SESS_BAD" == "400" ]] || { echo "FAIL: bad session id returned $SESS_BAD"; exit 1; }
+
+SESS_OK="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"id":"s-test1","title":"Test Coord","messages":[{"role":"user","content":"hi"}]}' "http://127.0.0.1:$PORT/api/sessions")"
+[[ "$SESS_OK" == "200" ]] || { echo "FAIL: POST /api/sessions returned $SESS_OK"; exit 1; }
+
+SESS_GET="$(curl -sS "http://127.0.0.1:$PORT/api/sessions")"
+echo "$SESS_GET" | grep -q "Test Coord" || { echo "FAIL: saved session not returned by GET /api/sessions"; exit 1; }
+
+SYNC_PUB="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" -d '{"reason":"test"}' "http://127.0.0.1:$PORT/api/sessions/sync")"
+[[ "$SYNC_PUB" == "403" ]] || { echo "FAIL: public repo sync guard returned $SYNC_PUB (expected 403)"; exit 1; }
 
 echo "PASS: all command-center UI, API, and security tests passed"

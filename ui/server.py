@@ -39,6 +39,7 @@ REPO_ROOT = os.path.realpath(os.environ.get("FACTORY_WORKSPACE") or FRAMEWORK_RO
 UI_DIR = os.path.join(FRAMEWORK_ROOT, "ui")
 ALLOWED_ROOMS = ("ideas", "research", "experiments", "projects")
 WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
+SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
 FORBIDDEN_FILE_RE = re.compile(
     r"(^|/)\.env(\.|$)|\.pem$|\.key$|\.p12$|\.p8$|(^|/)id_(rsa|ed25519)",
@@ -51,6 +52,92 @@ MAX_CONCURRENT_WORKERS = 4
 BOARD_MAX_LINES = 80
 OLLAMA_URL = "http://127.0.0.1:11434"
 BOARD_LOCK = threading.Lock()
+SYNC_LOCK = threading.Lock()
+
+
+def sessions_dir() -> str:
+    return os.path.join(REPO_ROOT, "sessions")
+
+
+def is_private_vault() -> bool:
+    if REPO_ROOT == FRAMEWORK_ROOT:
+        return False
+    rem = run_git("remote", "get-url", "origin")
+    if rem.returncode != 0:
+        return False
+    url = rem.stdout.strip().lower()
+    if "kaynes-factory" in url:
+        return False
+    return True
+
+
+def list_disk_sessions() -> list[dict[str, Any]]:
+    sdir = sessions_dir()
+    if not os.path.isdir(sdir):
+        return []
+    out: list[dict[str, Any]] = []
+    for name in sorted(os.listdir(sdir)):
+        if not name.endswith(".json"):
+            continue
+        full = os.path.join(sdir, name)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        try:
+            with open(full, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("id"), str):
+                out.append(data)
+        except Exception:
+            continue
+    out.sort(key=lambda s: float(s.get("updated_at", 0)), reverse=True)
+    return out
+
+
+def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
+    sid = session.get("id")
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    title = str(session.get("title", "Coordinator"))[:80]
+    raw_msgs = session.get("messages", [])
+    if not isinstance(raw_msgs, list):
+        raise HTTPException(status_code=400, detail="messages must be a list")
+    clean_msgs = [
+        {"role": m["role"], "content": str(m["content"])}
+        for m in raw_msgs[-60:]
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
+    ]
+    record = {
+        "id": sid,
+        "title": title,
+        "updated_at": time.time(),
+        "messages": clean_msgs,
+    }
+    sdir = sessions_dir()
+    os.makedirs(sdir, exist_ok=True)
+    target = os.path.join(sdir, f"{sid}.json")
+    with open(target, "w", encoding="utf-8") as f:
+        json.dump(record, f, indent=2)
+    return record
+
+
+def sync_private_vault(reason: str = "update sessions") -> dict[str, Any]:
+    if not is_private_vault():
+        raise HTTPException(status_code=403, detail="Auto-push disabled for public framework repo (set FACTORY_WORKSPACE to a private repo)")
+    with SYNC_LOCK:
+        paths = [p for p in ("sessions", "BOARD.md", "ideas", "research", "experiments", "projects") if os.path.exists(os.path.join(REPO_ROOT, p))]
+        if not paths:
+            return {"message": "Nothing to sync", "pushed": False}
+        run_git("add", "--", *paths)
+        st = run_git("diff", "--cached", "--name-only")
+        if st.stdout.strip():
+            safe_reason = re.sub(r"[^a-zA-Z0-9 _.:/-]", "", reason)[:72] or "update sessions"
+            cm = run_git("-c", "commit.gpgsign=false", "commit", "-m", f"chore(session): {safe_reason}")
+            if cm.returncode != 0:
+                raise HTTPException(status_code=409, detail=cm.stderr.strip() or cm.stdout.strip())
+        push = run_git("push", "origin", "main", timeout=45)
+        if push.returncode != 0:
+            raise HTTPException(status_code=502, detail=push.stderr.strip() or push.stdout.strip())
+        return {"message": "Synced to private GitHub", "pushed": True}
 
 
 def board_path() -> str:
@@ -646,6 +733,26 @@ async def save_file(request: Request):
 
     await asyncio.to_thread(_write)
     return {"message": f"Saved {room}/{rel}", "room": room, "path": rel}
+
+
+@app.get("/api/sessions")
+def get_sessions_api():
+    return {"sessions": list_disk_sessions(), "can_sync": is_private_vault()}
+
+
+@app.post("/api/sessions")
+async def save_session_api(request: Request):
+    body = await read_json_object(request)
+    rec = await asyncio.to_thread(save_disk_session, body)
+    return {"session": rec}
+
+
+@app.post("/api/sessions/sync")
+async def sync_sessions_api(request: Request):
+    body = await read_json_object(request)
+    reason = str(body.get("reason", "update sessions"))
+    res = await asyncio.to_thread(sync_private_vault, reason)
+    return res
 
 
 @app.get("/api/board")
