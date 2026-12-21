@@ -339,23 +339,51 @@
       overflow-y: auto;
     }
 
+    .activity-box {
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    .activity-box summary { cursor: pointer; user-select: none; color: var(--ink-3); font-size: 12px; }
+    .activity-box[open] .tool-chips { margin-top: 8px; }
     .tool-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 
     .tool-chip {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 4px 9px;
+      padding: 3px 8px;
       border-radius: 6px;
-      background: rgba(34, 197, 94, 0.1);
-      border: 1px solid rgba(34, 197, 94, 0.28);
-      color: var(--ink);
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border);
+      color: var(--ink-2);
       font-family: var(--font-mono);
-      font-size: 11.5px;
+      font-size: 11px;
       cursor: pointer;
     }
 
+    .tool-chip:hover { border-color: var(--border-strong); color: var(--ink); }
     .tool-chip.err { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.35); color: #fca5a5; }
+
+    .status-feed {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 12px;
+      border-left: 2px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.02);
+      border-radius: 0 8px 8px 0;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--ink-2);
+    }
+
+    .status-item { display: flex; align-items: baseline; gap: 8px; }
+    .status-item::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--green); flex-shrink: 0; transform: translateY(-2px); }
 
     .composer-wrap {
       padding: 12px 24px 18px;
@@ -918,6 +946,15 @@
           slot.dot.classList.remove("pulsing");
           slot.statusText.textContent = "Saved";
           slot.rawText = m.content;
+          if (Array.isArray(m.updates) && m.updates.length) {
+            slot.statusFeed.classList.remove("hidden");
+            for (const u of m.updates) {
+              const row = document.createElement("div");
+              row.className = "status-item";
+              row.textContent = u;
+              slot.statusFeed.appendChild(row);
+            }
+          }
           renderMarkdownInto(slot.body, m.content);
         }
       }
@@ -946,22 +983,31 @@
         pill.append(dot, label, statusText);
         meta.appendChild(pill);
 
+        const activityBox = document.createElement("details");
+        activityBox.className = "activity-box hidden";
+        activityBox.open = false;
+        const activitySummary = document.createElement("summary");
+        activitySummary.textContent = "Activity (0 actions)";
         const toolsBox = document.createElement("div");
-        toolsBox.className = "tool-chips hidden";
+        toolsBox.className = "tool-chips";
+        activityBox.append(activitySummary, toolsBox);
 
         const thinkBox = document.createElement("details");
         thinkBox.className = "thinking-box hidden";
-        thinkBox.open = true;
+        thinkBox.open = false;
         const summary = document.createElement("summary");
         summary.textContent = "Reasoning";
         const thinkBody = document.createElement("div");
         thinkBody.className = "thinking-body";
         thinkBox.append(summary, thinkBody);
 
-        wrap.append(meta, toolsBox, thinkBox, body);
+        const statusFeed = document.createElement("div");
+        statusFeed.className = "status-feed hidden";
+
+        wrap.append(meta, activityBox, thinkBox, statusFeed, body);
         col.appendChild(wrap);
         maybeScrollChat();
-        return { body, dot, statusText, toolsBox, thinkBox, thinkBody, rawText: text, lastChip: null };
+        return { body, dot, statusText, activityBox, activitySummary, toolsBox, thinkBox, thinkBody, statusFeed, rawText: text, lastChip: null, toolCount: 0, updates: [] };
       }
 
       wrap.appendChild(body);
@@ -1009,7 +1055,7 @@
             session_id: currentSessionId,
             mode,
             model: document.getElementById("model-select").value,
-            messages: chatHistory,
+            messages: chatHistory.map(m => ({ role: m.role, content: m.content })),
             context: attachedFile
           })
         });
@@ -1055,7 +1101,9 @@
               const p = parsed.tool_call.args.path.replace(new RegExp(`^${r}/`), "");
               chip.onclick = () => openFileDrawer(r, p);
             }
-            slot.toolsBox.classList.remove("hidden");
+            slot.toolCount += 1;
+            slot.activitySummary.textContent = `Activity (${slot.toolCount} ${slot.toolCount === 1 ? "action" : "actions"})`;
+            slot.activityBox.classList.remove("hidden");
             slot.toolsBox.appendChild(chip);
             slot.lastChip = chip;
             fetchState();
@@ -1066,6 +1114,15 @@
               slot.lastChip.title = parsed.tool_result.result.error;
             }
             fetchState();
+          }
+          if (parsed.status_update) {
+            slot.updates.push(parsed.status_update);
+            slot.statusFeed.classList.remove("hidden");
+            const row = document.createElement("div");
+            row.className = "status-item";
+            row.textContent = parsed.status_update;
+            slot.statusFeed.appendChild(row);
+            maybeScrollChat();
           }
           if (parsed.message && parsed.message.thinking) {
             phase = "Thinking";
@@ -1113,18 +1170,18 @@
           persistChat(false);
         } else if (doneReason === "length") {
           slot.statusText.textContent = `Truncated (${totalSecs}s)${evalStats}`;
-          chatHistory.push({ role: "assistant", content: full });
+          chatHistory.push({ role: "assistant", content: full, updates: slot.updates });
           persistChat(true);
         } else {
           slot.statusText.textContent = `Done in ${totalSecs}s${evalStats}`;
-          chatHistory.push({ role: "assistant", content: full });
+          chatHistory.push({ role: "assistant", content: full, updates: slot.updates });
           persistChat(true);
         }
       } catch (err) {
         slot.dot.classList.remove("pulsing");
         if (err.name === "AbortError") {
           slot.statusText.textContent = "Stopped";
-          if (slot.rawText) chatHistory.push({ role: "assistant", content: slot.rawText });
+          if (slot.rawText || slot.updates.length) chatHistory.push({ role: "assistant", content: slot.rawText, updates: slot.updates });
           else chatHistory.pop();
           persistChat();
         } else {
