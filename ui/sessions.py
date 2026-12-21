@@ -333,7 +333,7 @@ def append_board_entry(sender: str, message: str, session_id: str = "") -> str:
     return line.strip()
 
 
-def summarize(model_name: str, instruction: str, entries: list[str], timeout: float = 60.0) -> str:
+def summarize(model_name: str, instruction: str, entries: list[str], timeout: float = 60.0, num_ctx: int = 8192) -> str:
     """Summarize every entry, in chunks that fit the context window. Raises if the model returns nothing."""
     chunks = [""]
     for entry in entries:
@@ -350,7 +350,7 @@ def summarize(model_name: str, instruction: str, entries: list[str], timeout: fl
                 "stream": False,
                 "think": False,
                 "messages": [{"role": "system", "content": instruction}, {"role": "user", "content": content}],
-                "options": {"num_ctx": 8192},
+                "options": {"num_ctx": num_ctx},
             },
             timeout=timeout,
         )

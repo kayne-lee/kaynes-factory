@@ -45,6 +45,10 @@ from sessions import (
 )
 import workers as wk
 
+NUM_CTX = 32768
+COMPACT_AT_CHARS = int(NUM_CTX * 0.7 * 3)  # about 3 characters per token, with room left for tools and the reply
+MAX_STALLS = 8
+
 ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -546,22 +550,75 @@ def _sync(session_id: str) -> str:
         return str(exc)
 
 
+def _chars(messages: list[dict[str, Any]]) -> int:
+    return sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
+
+
+def _cut_middle(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit // 2]}\n[...cut to fit the context window...]\n{text[-(limit // 2):]}"
+
+
+async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any], model: str) -> None:
+    """Shrink convo in place: keep the system prompt, goal, current request and newest steps, and summarize the rest."""
+    pinned = [convo[0], convo[1], request]
+    for m in pinned[1:]:
+        m["content"] = _cut_middle(m["content"], 16_000)
+    body = [m for m in convo if not any(m is p for p in pinned)]
+    budget = max(12_000, COMPACT_AT_CHARS // 2 - _chars(pinned))
+    cut = len(body)
+    for i in range(len(body) - 1, -1, -1):
+        if body[i]["role"] == "tool":
+            continue  # a tool result stays with the call that made it
+        if cut < len(body) and _chars(body[i:]) > budget:
+            break
+        cut = i
+    older, recent = body[:cut], body[cut:]
+    if _chars(recent) > budget:
+        for m in recent:
+            m["content"] = _cut_middle(m["content"], budget // len(recent))
+    if not older:
+        return
+    try:
+        summary = await _in_thread(
+            summarize,
+            model,
+            "Summarize the older part of an autonomous Orchestrator run so that it can continue without it. "
+            "Keep the original goal and constraints, completed waves, workers spawned and merged, files written with their paths, "
+            "key findings, decisions, and the remaining steps.",
+            [_cut_middle(f"{m['role']}: {m['content']} {json.dumps(m['tool_calls']) if m.get('tool_calls') else ''}", 8000) for m in older],
+            300.0,
+            NUM_CTX,  # another size would make Ollama reload the model
+        )
+    except (httpx.HTTPError, ValueError):
+        summary = "(No summary is available. Use list_files, read_board and list_workers to see what is done.)"
+    keep = {id(m) for m in (request, *recent)}
+    note = {"role": "user", "content": f"[System] Summary of the earlier steps in this run:\n{summary[:8000]}"}
+    convo[:] = [convo[0], convo[1], note, *(m for m in convo[2:] if id(m) in keep)]
+
+
 async def _orchestrate(
     session_id: str, convo: list[dict[str, Any]], ollama_model: str, chat_mode: str
 ) -> AsyncIterator[dict[str, Any]]:
     """Yield the run's events. The last one is Ollama's final chunk or an error."""
-    length_recoveries = 0
+    request = convo[-1]
+    stalls = 0  # token-limit stops since the last step that worked
+    used_tokens = 0
     timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         while True:
-            if len(convo) > 30:
-                convo[:] = [convo[0], convo[1], *convo[-24:]]
+            # Ollama silently drops the start of a prompt that is too long, so make room before that happens.
+            if used_tokens > NUM_CTX * 0.7 or _chars(convo) > COMPACT_AT_CHARS:
+                yield {"status_update": "Context is nearly full. Summarizing earlier steps and continuing..."}
+                await _compact_context(convo, request, ollama_model)
+                used_tokens = 0
             payload = {
                 "model": use_model(ollama_model),
                 "messages": convo,
                 "tools": ORCHESTRATOR_TOOLS,
                 "stream": True,
-                "options": {"num_ctx": 32768},
+                "options": {"num_ctx": NUM_CTX},
             }
             round_content = ""
             round_tool_calls: list[dict[str, Any]] = []
@@ -611,14 +668,15 @@ async def _orchestrate(
                 yield {"error": f"Cannot reach local Ollama after 4 retries: {last_ollama_err}"}
                 return
 
+            used_tokens = last_done.get("prompt_eval_count") or 0
             if not round_tool_calls:
-                if last_done_reason == "length" and length_recoveries < 3:
-                    length_recoveries += 1
+                if last_done_reason == "length" and stalls < MAX_STALLS:
+                    stalls += 1
                     if round_content:
                         convo.append({"role": "assistant", "content": round_content})
-                    if len(convo) > 10:
-                        convo[:] = [convo[0], convo[1], *convo[-8:]]
-                    yield {"status_update": f"Hit token limit mid-turn. Compacting context and continuing ({length_recoveries}/3)..."}
+                    yield {"status_update": "Hit the token limit mid-turn. Summarizing earlier steps and continuing..."}
+                    await _compact_context(convo, request, ollama_model)
+                    used_tokens = 0
                     convo.append({
                         "role": "user",
                         "content": (
@@ -633,6 +691,8 @@ async def _orchestrate(
                         if s is not None and s.session_id == session_id and s.status == "running"
                     }
                 if not active_now:
+                    if last_done_reason == "length":
+                        yield {"status_update": f"Stopped after hitting the token limit {stalls + 1} times without completing a step."}
                     yield last_done
                     return
                 if round_content:
@@ -641,6 +701,7 @@ async def _orchestrate(
                 yield {"status_update": f"Waiting for {len(active_now)} running subagent(s) to finish ({', '.join(sorted(active_now))})..."}
                 tracked = set(active_now.keys())
                 finished_notes: list[str] = []
+                stalls = 0
                 while tracked:
                     await asyncio.sleep(2)
                     done_now: list[str] = []
@@ -665,7 +726,6 @@ async def _orchestrate(
                 })
                 continue
 
-            length_recoveries = 0
             convo.append({"role": "assistant", "content": round_content, "tool_calls": round_tool_calls})
             for tc in round_tool_calls:
                 fn = tc.get("function") or {}
@@ -678,6 +738,8 @@ async def _orchestrate(
                         t_args = {}
                 yield {"tool_call": {"name": t_name, "args": t_args}}
                 result = await _in_thread(_execute_tool, t_name, t_args, session_id, chat_mode)
+                if not result.get("error"):
+                    stalls = 0
                 yield {"tool_result": {"name": t_name, "result": result}}
                 status_msg = _status_line(t_name, t_args, result, chat_mode)
                 if status_msg:

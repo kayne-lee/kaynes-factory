@@ -610,8 +610,8 @@ class LongChats(Base):
         self.assertEqual(ctx.exception.status_code, 413)
 
 
-class Runs(Base, unittest.IsolatedAsyncioTestCase):
-    """The Orchestrator loop against a stub Ollama."""
+class RunBase(Base, unittest.IsolatedAsyncioTestCase):
+    """Helpers for running the Orchestrator loop against a stub Ollama."""
 
     def setUp(self):
         super().setUp()
@@ -648,6 +648,8 @@ class Runs(Base, unittest.IsolatedAsyncioTestCase):
     def tool(self, name, **args):
         return [{"message": {"content": f"using {name}. ", "tool_calls": [{"function": {"name": name, "arguments": args}}]}}, {"done": True}]
 
+
+class Runs(RunBase):
     async def test_unread_response_does_not_hold_the_slot(self):
         await self.start()
         await self.finish(workers.ACTIVE_RUN)
@@ -747,6 +749,53 @@ class Runs(Base, unittest.IsolatedAsyncioTestCase):
         await self.finish(run)
         self.assertNotIn("done", (await self.events(response))[-1])
         self.assertEqual(len(self.saved()["messages"][1]["content"]), 6000)
+
+
+class LongRuns(RunBase):
+    def limit(self, text="partial "):
+        return [{"message": {"content": text}}, {"done": True, "done_reason": "length"}]
+
+    def prompts(self):
+        return [b["messages"] for p, b in self.ollama.requests if p == "/api/chat" and b["stream"]]
+
+    async def test_many_token_limits_do_not_end_a_run_that_makes_progress(self):
+        self.ollama.chats = [*[self.limit()] * 5, self.tool("post_board", message="wave 1"), *[self.limit()] * 8]
+        events = await self.events(await self.start())
+        self.assertEqual(len(self.prompts()), 15)
+        self.assertEqual(events[-1], {"done": True})
+
+    async def test_endless_token_limits_end_the_run(self):
+        self.ollama.chats = [self.limit(), self.tool("no_such_tool")] * 50
+        events = await self.events(await self.start())
+        self.assertEqual(events[-1]["done_reason"], "length")
+        self.assertIn("without completing a step", events[-2]["status_update"])
+        self.assertLess(len(self.prompts()), 25)
+
+    async def test_full_context_is_summarized_and_keeps_the_goal(self):
+        write("sessions/s-1/files/big.txt", "x" * 30000)
+        self.ollama.chats = [self.tool("read_file", path="big.txt")] * 12
+        messages = [{"role": "user", "content": "THE GOAL"}, {"role": "assistant", "content": "earlier"}, {"role": "user", "content": "THE REQUEST"}]
+        await self.events(await orchestrator.start_run({"session_id": "s-1", "messages": messages}))
+        self.assertEqual(len(self.prompts()), 13)
+        for prompt in self.prompts():
+            self.assertLess(orchestrator._chars(prompt), orchestrator.COMPACT_AT_CHARS)
+            self.assertEqual([prompt[1]["content"], sum(m["content"] == "THE REQUEST" for m in prompt)], ["THE GOAL", 1])
+            for i, m in enumerate(prompt):
+                if m["role"] == "tool":
+                    self.assertIn(prompt[i - 1]["role"], ("assistant", "tool"))
+        self.assertIn("a summary", json.dumps(self.prompts()[-1]))
+        summaries = [b for p, b in self.ollama.requests if p == "/api/chat" and not b["stream"]]
+        self.assertIn("big.txt", json.dumps(summaries))
+
+    async def test_failed_summary_and_huge_messages_still_shrink(self):
+        convo = [{"role": "system", "content": "sys"}, {"role": "user", "content": "goal " + "g" * 90000},
+                 {"role": "assistant", "content": "old"}, {"role": "user", "content": "request"},
+                 {"role": "assistant", "content": "z" * 90000}]
+        with mock.patch.object(orchestrator, "summarize", side_effect=httpx.ConnectError("down")):
+            await orchestrator._compact_context(convo, convo[3], "m")
+        self.assertLess(orchestrator._chars(convo), orchestrator.COMPACT_AT_CHARS)
+        self.assertTrue(convo[1]["content"].startswith("goal"))
+        self.assertIn("No summary", convo[2]["content"])
 
 
 if __name__ == "__main__":
