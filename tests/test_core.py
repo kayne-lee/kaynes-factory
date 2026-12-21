@@ -235,6 +235,14 @@ class WorkerLoop(Base):
         time.sleep(0.2)
         self.assertFalse(self.alive("^sleep 16.1803"))
 
+    def test_ollama_host_forms(self):
+        for host, url in {
+            "": "http://127.0.0.1:11434", ":5000": "http://127.0.0.1:5000", "localhost": "http://localhost:11434",
+            "0.0.0.0:5000": "http://127.0.0.1:5000", "http://localhost:5000/": "http://localhost:5000",
+            "[::1]:5000": "http://[::1]:5000", "https://ollama.example:8443": "https://ollama.example:8443",
+        }.items():
+            self.assertEqual(worker.ollama_url(host), url)
+
     def test_long_output_keeps_the_end(self):
         res = worker.run_tool("run_shell", {"command": "seq 1 5000; echo 3 failed"})
         self.assertTrue(res["stdout"].endswith("3 failed\n"))

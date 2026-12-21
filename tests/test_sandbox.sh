@@ -158,7 +158,7 @@ rm -rf "$FAKE_TMP"
 if [[ "$LEFT" != "kaynes-factory-live kaynes-factory-unknown" ]]; then
   echo "FAIL: temp folder sweep left: $LEFT"
 
-# 9. Network and hook rules, with the framework and a separate workspace inside a throwaway $HOME.
+# 10. Network and hook rules, with the framework and a separate workspace inside a throwaway $HOME.
 #    stub worker.py and opencode run the same probe, so all three launch modes are checked without a model.
 FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/kaynes-factory-home.XXXXXX")"
 FW="$FAKE_HOME/framework"
@@ -230,7 +230,7 @@ if [[ "$OUT" != *"WARNING: OLLAMA_HOST"*"other=blocked"* ]]; then
   exit 1
 fi
 
-# 10. The workspace's hook runs inside the jail: clean commits land and a fake token is blocked
+# 11. The workspace's hook runs inside the jail: clean commits land and a fake token is blocked
 OUT="$(fake_spawn hook --native --exec '
   echo fine > ok.txt && git add ok.txt && git commit -q -m clean && echo CLEAN_OK
   printf "token=%s%s\n" ghp_ 1234567890abcdef1234567890abcdef1234 > leak.txt

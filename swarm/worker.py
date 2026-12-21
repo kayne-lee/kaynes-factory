@@ -19,7 +19,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
+
+def ollama_url(host: str) -> str:
+    """Turn any OLLAMA_HOST form (port only, host:port, URL) into a base URL to connect to."""
+    parts = urllib.parse.urlsplit(host if "://" in host else f"http://{host}")
+    name = parts.hostname or "127.0.0.1"
+    if name in ("0.0.0.0", "::"):  # listen on every address, but connect to this machine
+        name = "127.0.0.1"
+    return f"{parts.scheme}://{f'[{name}]' if ':' in name else name}:{parts.port or 11434}"
+
+
+OLLAMA_CHAT_URL = ollama_url(os.environ.get("OLLAMA_HOST", "")) + "/api/chat"
 WORKTREE_ROOT = os.path.realpath(os.getcwd())
 BOARD_PATH = os.environ.get("FACTORY_BOARD", "")
 WORKER_NAME = os.environ.get("FACTORY_WORKER", "worker")
