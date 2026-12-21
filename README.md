@@ -1,48 +1,70 @@
 # Kayne's Factory
 
-A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for macOS Apple Silicon (Ollama + macOS Seatbelt / Docker `sbx`). Run long-horizon research, ideation, and coding swarms locally without letting agents escape to host files or leak secrets into public commits.
+[![CI](https://github.com/kayne-lee/kaynes-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/kayne-lee/kaynes-factory/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for Apple Silicon. Run autonomous multi-wave research, ideation, and coding swarms on local Ollama models with zero API costs, kernel-enforced macOS Seatbelt isolation, and strict public/private repo separation.
+
+## Why Kayne's Factory
+
+- **Zero API cost, 100% local Ollama:** Switch between **Light mode** (`9B`, ~6.6 GB RAM, `nice -n 10` so your laptop stays snappy) and **Overnight mode** (`30B`, ~18 GB RAM, `caffeinate -i`). Idle Ollama models auto-unload (`keep_alive: 0`) when a run finishes or when you click **Stop all**.
+- **Clarify upfront, then run autonomously:** New sessions start with an interactive **Clarifying Questions** card (clickable options + custom input + `Skip and run`) so the Orchestrator gathers constraints once, then spawns parallel subagents, waits, merges branches, reads outputs, and loops across waves on its own.
+- **Session-isolated workspaces:** Every session owns one self-contained directory (`sessions/<id>/{session.json, board.md, files/}`). Deleting a session cleanly removes its chat history, tied workers/branches, board, and files.
+- **Hardened macOS Seatbelt + Git worktrees:** Every subagent runs in its own `git worktree` (`worker/<name>`) inside a `sandbox-exec` jail that blocks `$HOME` reads, `.git/hooks` / `.git/config` writes, and env leaks.
+- **Public framework, private vault:** Point `FACTORY_WORKSPACE` at your own private GitHub repo. Sessions auto-commit and push only to your private vault and refuse (`403`) to ever push private work to the public framework repo.
+
+## Quick Start
+
+### Prerequisites
+- macOS Apple Silicon (16 GB+ unified memory; tuned for 24 GB)
+- [Ollama](https://ollama.com) with at least one tool-calling model pulled (e.g. `qwen3.5:9b` or `qwen3-coder:30b`)
+- [uv](https://docs.astral.sh/uv/) (`brew install uv`)
+
+### Run locally
+
+```bash
+# 1. Clone the public framework
+git clone https://github.com/kayne-lee/kaynes-factory.git
+cd kaynes-factory
+
+# 2. Install the secret-scanning pre-commit hook
+./swarm/install-hooks.sh
+
+# 3. Launch the Command Center pointed at your private workspace repo
+FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
+# Open http://127.0.0.1:8787
+```
 
 ## Architecture
 
-- **`ui/`** — Localhost-only FastAPI command center (`http://127.0.0.1:8787`, zero build step):
-  - `ui/server.py` — FastAPI app, Host/Origin/CSRF/CSP security middleware, HTTP & WebSocket routes
-  - `ui/config.py` — workspace paths, regex validators, git/room/model helpers
-  - `ui/sessions.py` — disk-backed sessions (`sessions/<id>.json`), auto-naming, per-session boards (`sessions/<id>.board.md`), private GitHub sync
-  - `ui/workers.py` — sandboxed PTY `WorkerSession`, structured progress parser, git merge/cleanup, Ollama memory auto-unload
-  - `ui/orchestrator.py` — Orchestrator tool suite, streaming auto-continue loop, retries, and session compaction
-  - `ui/index.html`, `ui/static/styles.css`, `ui/static/app.js` — frosted dark-glass UI with session-scoped **Swarm** (Running/Completed), **Files**, and **Board** panels plus unified **Stop all**
-- **`swarm/`** — Sandboxed worker execution:
-  - `swarm/spawn.sh` — isolated git worktree + macOS Seatbelt (`--native`) or Docker `sbx` jail with `light` (9B, `nice -n 10`) and `overnight` (30B, `caffeinate -i`) modes
-  - `swarm/worker.py` — zero-dependency Python stdlib headless worker with web search (DuckDuckGo Lite), URL fetch, file/shell tools, session board, retries, and crash checkpointing
-  - `swarm/cleanup.sh`, `swarm/pre-commit`, `swarm/install-hooks.sh`, `swarm/ui.sh`
-- **`tests/`** — `test_ui.sh`, `test_pre_commit.sh`, `test_sandbox.sh`
+| Path | Responsibility |
+| :--- | :--- |
+| `ui/server.py` | Localhost-only FastAPI app, Host/Origin/CSRF/CSP middleware, HTTP & WebSocket routes |
+| `ui/orchestrator.py` | Orchestrator tools, start-of-session intake questions, streaming auto-continue loop, retries |
+| `ui/workers.py` | Sandboxed PTY `WorkerSession`, line-buffered progress parser, git merge/cleanup, Ollama unload |
+| `ui/sessions.py` | Disk-backed `sessions/<id>/` storage, auto-naming, per-session boards, private GitHub sync |
+| `ui/config.py` | Workspace paths, validators, model loader, symlink/traversal guards |
+| `ui/index.html`, `ui/static/` | Frosted dark-glass 3-pane UI (zero build step) |
+| `swarm/spawn.sh` | Isolated git worktree + macOS Seatbelt (`--native`) or Docker `sbx` launcher |
+| `swarm/worker.py` | Zero-dependency Python stdlib headless worker with DuckDuckGo web search, URL fetch, file/shell tools, crash checkpointing |
+| `site/` | Static marketing landing page deployed to Vercel |
+| `tests/` | Automated UI/API/security (`test_ui.sh`), secret guard (`test_pre_commit.sh`), and Seatbelt sandbox (`test_sandbox.sh`) suites |
 
-## Public Framework + Private Vault Setup
+## Security Model
 
-Keep `kaynes-factory` 100% public while storing all real ideas, research, sessions, and worker branches in a separate private git repo:
+- **Filesystem isolation:** Seatbelt denies `$HOME` reads and sibling worktrees by default, allowing writes only inside the worker's own worktree, its session board, and per-worker `TMPDIR`.
+- **Git RCE protection:** Writes to `.git/hooks`, `.git/config*`, `HEAD`, `refs/heads/main`, and `refs/remotes` are explicitly blocked at the kernel level.
+- **Localhost-only Web UI:** Bound strictly to `127.0.0.1`, protected with Host allowlisting (DNS rebinding), Origin + `Sec-Fetch-Site` + per-startup `X-Factory-Token` (CSRF), and strict CSP.
+- **Pre-commit secret guard:** Blocks staged `.env` files, private keys, and API tokens before any commit can land.
 
-```bash
-# 1. Install the secret-scanning pre-commit hook (once per repo)
-./swarm/install-hooks.sh
-
-# 2. Launch the Command Center pointed at your private vault repo
-FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
-# Opens at http://127.0.0.1:8787
-```
-
-- **Auto-sync guard:** `Sync` and post-turn auto-commits push only to your private `FACTORY_WORKSPACE` repo and refuse (`403`) to push to the public `kaynes-factory` repo.
-- **Session isolation:** Each session is one Orchestrator with its own Running/Completed subagents, owned artifacts, and isolated message board. Deleting a session removes its chat history, tied workers/branches, board, and exclusively-owned artifacts.
-- **Memory cleanup:** Idle Ollama models are automatically unloaded (`keep_alive: 0`) when a run finishes or when you click **Stop all**.
-
-## CLI Usage (Optional)
+## Running Tests
 
 ```bash
-# Spawn an isolated worker manually
-./swarm/spawn.sh scout-1 --native --mode light
-./swarm/spawn.sh coder-1 --native --mode overnight
-
-# Review, merge, and clean up
-git diff main..worker/coder-1
-git merge worker/coder-1
-./swarm/cleanup.sh coder-1
+bash tests/test_pre_commit.sh
+bash tests/test_ui.sh
+bash tests/test_sandbox.sh
 ```
+
+## License
+
+[MIT](LICENSE)
