@@ -45,7 +45,76 @@ FORBIDDEN_FILE_RE = re.compile(
 MAX_FILE_BYTES = 512 * 1024
 MAX_CHAT_MESSAGES = 100
 MAX_CHAT_BYTES = 128 * 1024
+MAX_CONCURRENT_WORKERS = 4
 OLLAMA_URL = "http://127.0.0.1:11434"
+
+COORDINATOR_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "spawn_worker",
+            "description": "Spawn a sandboxed OpenCode worker in its own isolated git worktree to execute a research, ideation, or coding task autonomously.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Short lowercase slug matching ^[a-z0-9][a-z0-9_-]{0,31}$ (e.g. scout-health, coder-mvp).",
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "Clear, self-contained task prompt for the worker, including which room file to write its output to.",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["light", "overnight"],
+                        "description": "light (9B, fast, default) or overnight (30B, max quality).",
+                    },
+                },
+                "required": ["name", "task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_workers",
+            "description": "Check live status, elapsed seconds, changed file counts, and latest output line of all swarm workers.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_room_file",
+            "description": "Read a file from one of the workspace rooms (ideas, research, experiments, projects).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "room": {"type": "string", "enum": ["ideas", "research", "experiments", "projects"]},
+                    "path": {"type": "string", "description": "Relative file path inside the room."},
+                },
+                "required": ["room", "path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_room_file",
+            "description": "Write or update a Markdown or text file inside one of the workspace rooms (ideas, research, experiments, projects).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "room": {"type": "string", "enum": ["ideas", "research", "experiments", "projects"]},
+                    "path": {"type": "string", "description": "Relative file path inside the room (e.g. yc-top-5.md)."},
+                    "content": {"type": "string", "description": "Full text content to write."},
+                },
+                "required": ["room", "path", "content"],
+            },
+        },
+    },
+]
 
 
 def run_git(*args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -440,12 +509,7 @@ def get_diff(worker: str = ""):
     return {"worker": worker, "branch": branch, "log": log, "diff": diff}
 
 
-@app.post("/api/workers/spawn")
-async def spawn_worker(request: Request):
-    body = await read_json_object(request)
-    worker = body.get("worker")
-    mode = body.get("mode", "light")
-    model = body.get("model", "")
+def start_worker_session(worker: str, mode: str = "light", model: str = "", task: str = "") -> dict[str, Any]:
     if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
     if not isinstance(mode, str) or mode not in ("light", "overnight"):
@@ -469,10 +533,18 @@ async def spawn_worker(request: Request):
             return {"message": f"Worker '{worker}' is already running", "session": existing.to_dict()}
         if worker in SESSIONS and existing is None:
             raise HTTPException(status_code=409, detail=f"Worker '{worker}' is already starting")
+        running_count = sum(1 for s in SESSIONS.values() if s is not None and s.status == "running")
+        if running_count >= MAX_CONCURRENT_WORKERS:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Max concurrent workers ({MAX_CONCURRENT_WORKERS}) reached; wait for one to finish or stop one first",
+            )
         SESSIONS[worker] = None  # Reserve slot to prevent concurrent spawn TOCTOU
 
     spawn_script = os.path.join(REPO_ROOT, "swarm", "spawn.sh")
     argv = [spawn_script, worker, "--native", "--mode", mode, "--model", model]
+    if task:
+        argv.extend(["--task", task])
 
     master_fd = -1
     slave_fd = -1
@@ -502,6 +574,18 @@ async def spawn_worker(request: Request):
         if master_fd >= 0:
             os.close(master_fd)
         raise HTTPException(status_code=500, detail=f"Failed to spawn worker: {exc}")
+
+
+@app.post("/api/workers/spawn")
+async def spawn_worker(request: Request):
+    body = await read_json_object(request)
+    worker = body.get("worker")
+    mode = body.get("mode", "light")
+    model = body.get("model", "")
+    task = body.get("task", "")
+    if not isinstance(task, str):
+        raise HTTPException(status_code=400, detail="task must be a string")
+    return start_worker_session(worker, mode, model, task)
 
 
 @app.post("/api/workers/stop")
@@ -619,7 +703,10 @@ async def chat_stream(request: Request):
         clean_messages.append({"role": role, "content": content})
 
     system_parts = [
-        "You are an assistant inside Kayne's Factory, a local-first workspace with rooms: ideas/, research/, experiments/, and projects/. Be concise, direct, and practical."
+        "You are the Coordinator inside Kayne's Factory, a local-first multi-agent workspace with rooms: ideas/, research/, experiments/, and projects/. "
+        "You have real tools: spawn_worker (launches sandboxed OpenCode workers in isolated git worktrees, max 4 concurrent on this 24GB Mac), "
+        "list_workers, read_room_file, and write_room_file. "
+        "When the user asks you to run a swarm, research in parallel, or build something, use spawn_worker directly instead of telling them to run commands manually. Be concise and direct."
     ]
     ctx = body.get("context")
     if ctx is not None:
@@ -632,26 +719,95 @@ async def chat_stream(request: Request):
             file_text = f.read(32 * 1024).decode("utf-8", errors="replace")
         system_parts.append(f"Active workspace file ({c_room}/{c_path}):\n\n{file_text}")
 
-    payload = {
-        "model": ollama_model,
-        "messages": [{"role": "system", "content": "\n\n".join(system_parts)}, *clean_messages],
-        "stream": True,
-        "options": {"num_ctx": 16384},
-    }
+    def execute_coordinator_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            if name == "spawn_worker":
+                w_name = str(args.get("name", "")).strip().lower()
+                w_task = str(args.get("task", "")).strip()
+                w_mode = str(args.get("mode", "light")).strip().lower()
+                if w_mode not in ("light", "overnight"):
+                    w_mode = "light"
+                if not w_task:
+                    return {"error": "task is required"}
+                return start_worker_session(w_name, w_mode, "", w_task)
+            if name == "list_workers":
+                return {"workers": list_workers()}
+            if name == "read_room_file":
+                target = safe_room_path(str(args.get("room", "")), str(args.get("path", "")).lstrip("/"), must_exist=True)
+                with open(target, "rb") as f:
+                    return {"content": f.read(32 * 1024).decode("utf-8", errors="replace")}
+            if name == "write_room_file":
+                r = str(args.get("room", ""))
+                p = str(args.get("path", "")).lstrip("/")
+                c = str(args.get("content", ""))
+                if len(c.encode("utf-8")) > MAX_FILE_BYTES:
+                    return {"error": "File too large"}
+                target = safe_room_path(r, p, must_exist=False)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write(c)
+                return {"message": f"Wrote {r}/{p}"}
+            return {"error": f"Unknown tool: {name}"}
+        except HTTPException as exc:
+            return {"error": str(exc.detail)}
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    convo: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}, *clean_messages]
 
     async def gen():
         try:
             timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
             async with httpx.AsyncClient(timeout=timeout) as client:
-                async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as resp:
-                    if resp.status_code != 200:
-                        err = await resp.aread()
-                        yield json.dumps({"error": f"Ollama error ({resp.status_code}): {err.decode('utf-8', 'replace')}"}) + "\n"
+                for _round in range(6):
+                    payload = {
+                        "model": ollama_model,
+                        "messages": convo,
+                        "tools": COORDINATOR_TOOLS,
+                        "stream": True,
+                        "options": {"num_ctx": 16384},
+                    }
+                    round_content = ""
+                    round_tool_calls: list[dict[str, Any]] = []
+                    async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as resp:
+                        if resp.status_code != 200:
+                            err = await resp.aread()
+                            yield json.dumps({"error": f"Ollama error ({resp.status_code}): {err.decode('utf-8', 'replace')}"}) + "\n"
+                            return
+                        async for line in resp.aiter_lines():
+                            if not line:
+                                continue
+                            try:
+                                chunk = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            msg = chunk.get("message") or {}
+                            if msg.get("content"):
+                                round_content += msg["content"]
+                            if msg.get("tool_calls"):
+                                round_tool_calls.extend(msg["tool_calls"])
+                            # Hold back final 'done' if we are about to execute tool calls
+                            if chunk.get("done") and round_tool_calls:
+                                continue
+                            yield line + "\n"
+
+                    if not round_tool_calls:
                         return
-                    async for line in resp.aiter_lines():
-                        if not line:
-                            continue
-                        yield line + "\n"
+
+                    convo.append({"role": "assistant", "content": round_content, "tool_calls": round_tool_calls})
+                    for tc in round_tool_calls:
+                        fn = tc.get("function") or {}
+                        t_name = str(fn.get("name", ""))
+                        t_args = fn.get("arguments") or {}
+                        if isinstance(t_args, str):
+                            try:
+                                t_args = json.loads(t_args)
+                            except json.JSONDecodeError:
+                                t_args = {}
+                        yield json.dumps({"tool_call": {"name": t_name, "args": t_args}}) + "\n"
+                        result = await asyncio.to_thread(execute_coordinator_tool, t_name, t_args)
+                        yield json.dumps({"tool_result": {"name": t_name, "result": result}}) + "\n"
+                        convo.append({"role": "tool", "name": t_name, "content": json.dumps(result)})
         except httpx.HTTPError as exc:
             yield json.dumps({"error": f"Cannot reach local Ollama at {OLLAMA_URL}: {exc}"}) + "\n"
 
