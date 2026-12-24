@@ -157,6 +157,8 @@ LEFT="$(cd "$FAKE_TMP" && echo *)"
 rm -rf "$FAKE_TMP"
 if [[ "$LEFT" != "kaynes-factory-live kaynes-factory-unknown" ]]; then
   echo "FAIL: temp folder sweep left: $LEFT"
+  exit 1
+fi
 
 # 10. Network and hook rules, with the framework and a separate workspace inside a throwaway $HOME.
 #    stub worker.py and opencode run the same probe, so all three launch modes are checked without a model.
