@@ -38,5 +38,8 @@ jobs:
       - name: Run eval harness self-check
         run: bash tests/test_evals.sh
 
+      - name: Run a full swarm with a scripted model
+        run: python3 tests/test_swarm.py
+
       - name: Run core Python tests
         run: uv run --script tests/test_core.py

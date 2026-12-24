@@ -74,11 +74,12 @@ bash tests/test_sandbox.sh
 bash tests/test_evals.sh
 uv run --script tests/test_core.py
 node tests/test_ui_logic.mjs
+python3 tests/test_swarm.py
 ```
 
 ## Evals
 
-`evals/` runs one Factory worker on 23 coding tasks graded by hidden tests, and compares it with the same local model used without tools: once (`baseline`), or with retries in the same time budget (`retry`). It measures the worker loop, not the multi-agent Orchestrator.
+`evals/` runs one Factory worker on 23 coding tasks graded by hidden tests, and compares it with the same local model used without tools: once (`baseline`), or with retries in the same time budget (`retry`). Those measure the worker loop only. The `swarm` condition runs the whole product: the Orchestrator plans, spawns workers and merges their branches.
 
 ```bash
 # Takes many hours on a 9B model. Rerun the same command to resume.
