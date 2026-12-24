@@ -79,7 +79,7 @@ python3 tests/test_swarm.py
 
 ## Evals
 
-`evals/` runs 28 coding tasks graded by hidden tests. Some tasks change existing starter files across multiple modules. Four conditions are compared:
+`evals/` runs 28 coding tasks graded by hidden tests. Some tasks edit existing `solution.py` starter code in multi-module starter projects (helper modules are read-only and `solution.py` is the graded output). Four conditions are compared:
 
 - `baseline`: one local-model chat call with no tools.
 - `retry`: the same one-shot call, retried up to 6 times within the same 1200s `WORKER_TIMEOUT` budget as a Factory worker, feeding back errors from the example printed in the prompt. This shows whether tools help beyond extra attempts. Rows record `time_budget`/`max_attempts`, and `--summary` prints the retry budget explicitly.

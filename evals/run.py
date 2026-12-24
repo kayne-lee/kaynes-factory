@@ -148,13 +148,22 @@ def run_retry(model: str, task: dict) -> dict:
     deadline = time.monotonic() + WORKER_TIMEOUT
     messages, log, code, tries, timed_out = first_messages(task), [], "", 0, False
     while tries < RETRY_TRIES:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
         tries += 1
         try:
-            code, text, reply = ask(model, messages, max(1, deadline - time.monotonic()))
+            code, text, reply = ask(model, messages, remaining)
         except TimeoutError:
             timed_out = True
             break
-        ok, err = grade(code, example_test(task), files=task.get("files", {}))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        ok, err = grade(code, example_test(task), files=task.get("files", {}),
+                        timeout=min(30, remaining))
         log.append(json.dumps(reply, indent=1) + f"\nexample {'passed' if ok else 'failed: ' + err}")
         if ok:
             break
@@ -290,14 +299,17 @@ def summarize(path: str) -> None:
             if trs:
                 per_task.append(sum(bool(r["passed"]) for r in trs) / len(trs))
         task_spread = f"{min(per_task):.1f}/{sum(per_task)/len(per_task):.1f}/{max(per_task):.1f}"
-        budgets = sorted({r["time_budget"] for r in rs if r.get("time_budget") is not None})
+        budgets = sorted({r["time_budget"] if r.get("time_budget") is not None
+                          else (WORKER_TIMEOUT if cond in ("retry", "factory") else None)
+                          for r in rs} - {None})
         budget = ",".join(f"{b:.0f}s" for b in budgets) if budgets else "-"
         print(f"{cond:<10} {n:>6} {passed:>3}/{n:<3}{100*passed/n:>4.0f}% {spread:>15} "
               f"{task_spread:>19} {sum(r['seconds'] for r in rs)/n:>7.0f} "
               f"{sum(r['tool_calls'] for r in rs)/n:>6.1f} "
               f"{sum(r.get('timed_out', False) for r in rs):>8} {budget:>8}")
         if cond == "retry":
-            attempts = max((r.get("max_attempts") or 0) for r in rs)
+            attempts = max(r.get("max_attempts") if r.get("max_attempts") is not None else RETRY_TRIES
+                           for r in rs)
             print(f"{'':<10} retry: budget {budget} wall clock, up to {attempts} attempt(s)")
     by = {}
     for r in rows:

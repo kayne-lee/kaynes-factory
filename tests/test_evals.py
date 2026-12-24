@@ -172,6 +172,54 @@ def check_retry_baseline():
         run.ask, run.grade = original_ask, original_grade
 
 
+def check_legacy_retry_summary():
+    tmp = tempfile.mkdtemp(prefix="eval-legacy-summary-test-")
+    path = os.path.join(tmp, "results.jsonl")
+    row = {"task": "a", "condition": "retry", "run": 1, "passed": False, "seconds": 7,
+           "tool_calls": 2, "timed_out": False}
+    with open(path, "w") as f:
+        f.write(json.dumps(row) + "\n")
+    _, text = quiet(run.summarize, path)
+    assert "1200s" in text and "up to 6 attempt(s)" in text, text
+    assert "up to 0 attempt(s)" not in text, text
+
+
+def check_retry_budget():
+    task = next(t for t in run.TASKS if t["id"] == "int_to_roman")
+    original_ask, original_grade = run.ask, run.grade
+    original_time, original_timeout = run.time, run.WORKER_TIMEOUT
+
+    class FakeTime:
+        t = 0.0
+
+        def monotonic(self):
+            return self.t
+
+    fake, calls, grade_timeouts = FakeTime(), [], []
+    try:
+        run.time = fake
+        run.WORKER_TIMEOUT = 10
+
+        def ask(model, messages, timeout):
+            calls.append(timeout)
+            fake.t += 4
+            return "bad", "bad", {}
+
+        def grade(code, tests, timeout=30, files={}):
+            grade_timeouts.append(timeout)
+            return False, "still bad"
+
+        run.ask, run.grade = ask, grade
+        res = run.run_retry("m", task)
+        assert calls == [10, 6, 2], calls
+        assert grade_timeouts == [6, 2], grade_timeouts
+        assert res["timed_out"] is True and res["tool_calls"] == 3
+        assert res["time_budget"] == 10 and res["max_attempts"] == run.RETRY_TRIES
+    finally:
+        run.ask, run.grade = original_ask, original_grade
+        run.time, run.WORKER_TIMEOUT = original_time, original_timeout
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("check_"):
