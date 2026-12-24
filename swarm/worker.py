@@ -20,23 +20,23 @@ import urllib.parse
 import urllib.request
 
 
-def ollama_url(host: str) -> str:
-    """Turn any OLLAMA_HOST form (port only, host:port, URL) into a base URL to connect to."""
+def lm_studio_url(host: str) -> str:
+    """Turn any LM_STUDIO_HOST form (port only, host:port, URL) into a base URL to connect to."""
     parts = urllib.parse.urlsplit(host if "://" in host else f"http://{host}")
     name = parts.hostname or "127.0.0.1"
     if name in ("0.0.0.0", "::"):  # listen on every address, but connect to this machine
         name = "127.0.0.1"
-    return f"{parts.scheme}://{f'[{name}]' if ':' in name else name}:{parts.port or 11434}"
+    return f"{parts.scheme}://{f'[{name}]' if ':' in name else name}:{parts.port or 1234}"
 
 
-OLLAMA_CHAT_URL = ollama_url(os.environ.get("OLLAMA_HOST", "")) + "/api/chat"
+LM_STUDIO_CHAT_URL = lm_studio_url(os.environ.get("LM_STUDIO_HOST", "")) + "/v1/chat/completions"
 WORKTREE_ROOT = os.path.realpath(os.getcwd())
 BOARD_PATH = os.environ.get("FACTORY_BOARD", "")
 WORKER_NAME = os.environ.get("FACTORY_WORKER", "worker")
 SESSION_ID = os.environ.get("FACTORY_SESSION_ID", "")
-NUM_CTX = 16384
-# shortcut: assumes 3 characters per token and leaves about 4k tokens for the reply; use real token counts if that proves off.
-MAX_CONTEXT_CHARS = 36_000
+CONTEXT_TOKENS = int(os.environ.get("FACTORY_CONTEXT_TOKENS", "8192") or "8192")
+# shortcut: assumes 3 characters per token and leaves room for tool schemas and the reply inside LM Studio's default 8192 context.
+MAX_CONTEXT_CHARS = int(CONTEXT_TOKENS * 0.45 * 3)
 READ_LIMIT = 24 * 1024
 SHELL_TIMEOUT = 60
 COMMAND_GROUPS: set = set()
@@ -406,7 +406,7 @@ def main() -> int:
     if len(sys.argv) < 3:
         print("Usage: worker.py <model> <task>", file=sys.stderr)
         return 2
-    model = sys.argv[1].removeprefix("ollama/")
+    model = sys.argv[1]
     task = sys.argv[2]
     atexit.register(kill_commands)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so atexit also runs on Stop
@@ -433,9 +433,6 @@ def main() -> int:
             "messages": messages,
             "tools": TOOLS,
             "stream": True,
-            "keep_alive": "2m",
-            "options": {"num_ctx": NUM_CTX},
-            **({"think": False} if cut_off else {}),
         }).encode("utf-8")
 
         content_buf = ""
@@ -446,30 +443,42 @@ def main() -> int:
         succeeded = False
         last_err = ""
         for attempt in range(4):
-            req = urllib.request.Request(OLLAMA_CHAT_URL, data=payload, headers={"Content-Type": "application/json"})
+            req = urllib.request.Request(LM_STUDIO_CHAT_URL, data=payload, headers={"Content-Type": "application/json"})
             content_buf = ""
             tool_calls = []
+            tool_by_index = {}
+            done_reason = ""
             in_thinking = False
             in_output = False
             try:
                 with urllib.request.urlopen(req, timeout=300) as resp:
                     for raw in resp:
-                        if not raw.strip():
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if not line or line.startswith(":"):
                             continue
+                        if line.startswith("data:"):
+                            line = line[5:].strip()
+                        if line == "[DONE]":
+                            break
                         try:
-                            chunk = json.loads(raw.decode("utf-8", errors="replace"))
+                            chunk = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        done_reason = chunk.get("done_reason") or done_reason
-                        msg = chunk.get("message") or {}
-                        think = msg.get("thinking") or ""
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        choice = choices[0]
+                        if choice.get("finish_reason"):
+                            done_reason = str(choice["finish_reason"])
+                        delta = choice.get("delta") or {}
+                        think = delta.get("reasoning_content") or delta.get("reasoning") or ""
                         if think:
                             if not in_thinking:
                                 print("\n[Reasoning]", flush=True)
                                 in_thinking = True
                                 in_output = False
                             print(think, end="", flush=True)
-                        text = msg.get("content") or ""
+                        text = delta.get("content") or ""
                         if text:
                             if not in_output:
                                 print("\n\n[Output]" if in_thinking else "\n[Output]", flush=True)
@@ -477,19 +486,49 @@ def main() -> int:
                                 in_output = True
                             print(text, end="", flush=True)
                             content_buf += text
-                        if msg.get("tool_calls"):
-                            tool_calls.extend(msg["tool_calls"])
+                        for tc in delta.get("tool_calls") or []:
+                            idx = tc.get("index", len(tool_by_index))
+                            entry = tool_by_index.setdefault(idx, {
+                                "id": tc.get("id") or f"call_{idx}",
+                                "type": tc.get("type") or "function",
+                                "function": {"name": "", "arguments": ""},
+                            })
+                            if tc.get("id"):
+                                entry["id"] = tc["id"]
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                entry["function"]["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                entry["function"]["arguments"] += fn["arguments"]
+                    tool_calls = [entry for _, entry in sorted(tool_by_index.items())]
                 succeeded = True
                 break
+            except urllib.error.HTTPError as exc:
+                try:
+                    detail = exc.read().decode("utf-8", "replace")[:400]
+                except Exception:
+                    detail = str(exc)
+                if exc.code == 400 and "context" in detail.lower():
+                    print(
+                        f"\n[Worker error: LM Studio rejected the request: {detail} "
+                        "Raise the loaded model's context length (for example with lms load) or shorten the task]",
+                        flush=True,
+                    )
+                    checkpoint_worktree("context limit")
+                    return 1
+                last_err = f"HTTP {exc.code}: {detail or exc.reason}"
+                wait_s = 3 * (2 ** attempt)
+                print(f"\n[Model error ({attempt + 1}/4): {last_err}. Retrying in {wait_s}s...]", flush=True)
+                time.sleep(wait_s)
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 last_err = str(exc)
                 wait_s = 3 * (2 ** attempt)
-                print(f"\n[Ollama error ({attempt + 1}/4): {last_err}. Retrying in {wait_s}s...]", flush=True)
+                print(f"\n[Model error ({attempt + 1}/4): {last_err}. Retrying in {wait_s}s...]", flush=True)
                 time.sleep(wait_s)
 
         if not succeeded:
-            print(f"\n[Worker aborted after 4 Ollama retries: {last_err}]", flush=True)
-            checkpoint_worktree("ollama error")
+            print(f"\n[Worker aborted after 4 model retries: {last_err}]", flush=True)
+            checkpoint_worktree("model error")
             return 1
 
         if in_thinking or content_buf:
@@ -526,7 +565,7 @@ def main() -> int:
             print(f"\n[Tool] {t_name}({json.dumps(t_args)[:160]})", flush=True)
             result = run_tool(t_name, t_args)
             print(f"[Result] {json.dumps(result)[:200]}", flush=True)
-            messages.append({"role": "tool", "name": t_name, "content": json.dumps(result)})
+            messages.append({"role": "tool", "tool_call_id": tc.get("id", ""), "name": t_name, "content": json.dumps(result)})
 
     checkpoint_worktree("reached max turns")
     print("\n[Worker reached max turns]", flush=True)

@@ -1107,7 +1107,7 @@ function renderAgentDrawer(name) {
 
   document.getElementById("drawer-name").textContent = name;
   document.getElementById("drawer-dot").className = "dot" + (isRun ? " pulsing" : (w && w.dirty ? " dirty" : ""));
-  const modelShort = sess?.model ? sess.model.replace("ollama/huihui_ai/", "") : (comp ? comp.status : "branch only");
+  const modelShort = sess?.model || (comp ? comp.status : "branch only");
   if (sess) {
     document.getElementById("drawer-meta").textContent = `${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed)`;
   } else if (comp) {

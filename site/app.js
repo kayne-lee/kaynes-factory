@@ -65,7 +65,7 @@ const STAGES = {
       <div class="demo-feed">
         <div class="demo-feed-row"><span class="signal-dot"></span><span>Merged <code>topo-hub</code>, <code>topo-wave</code>, <code>topo-mesh</code> into main.</span></div>
         <div class="demo-feed-row"><span class="signal-dot"></span><span>Saved <code>swarm-topology-benchmark.md</code> to session workspace.</span></div>
-        <div class="demo-feed-row"><span class="signal-dot"></span><span>Synced to private GitHub repo and unloaded Ollama RAM.</span></div>
+        <div class="demo-feed-row"><span class="signal-dot"></span><span>Synced to private GitHub repo and unloaded LM Studio RAM.</span></div>
       </div>
       <div style="color:var(--ink);font-size:13px;">
         <strong>Sample summary:</strong> This is where the Orchestrator reports what its subagents found. Full memo saved in <code>swarm-topology-benchmark.md</code>.

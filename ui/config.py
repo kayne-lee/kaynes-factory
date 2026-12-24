@@ -30,6 +30,7 @@ MAX_CHAT_MESSAGES = 100
 MAX_CHAT_BYTES = 128 * 1024
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_RUN_SECONDS = 8 * 3600
+CONTEXT_TOKENS = int(os.environ.get("FACTORY_CONTEXT_TOKENS", "8192") or "8192")
 MAX_REPLY_CHARS = 400_000  # shortcut: a longer reply loses its start; save replies in parts if runs ever write this much
 MAX_CONCURRENT_WORKERS = int(os.environ.get("FACTORY_MAX_WORKERS", "0") or "0")
 BOARD_MAX_LINES = 80
@@ -39,22 +40,17 @@ _spec = importlib.util.spec_from_file_location("factory_worker", os.path.join(FR
 worker_tools = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(worker_tools)
 
-OLLAMA_URL = worker_tools.ollama_url(os.environ.get("OLLAMA_HOST", ""))
-USED_MODELS: set[str] = set()  # Ollama names this server has loaded, so it never unloads another app's model
-DEFAULT_LIGHT_MODEL = "ollama/huihui_ai/qwen3.5-abliterated:9b"
-DEFAULT_OVERNIGHT_MODEL = "ollama/huihui_ai/qwen3-coder-abliterated:30b"
+LM_STUDIO_URL = worker_tools.lm_studio_url(os.environ.get("LM_STUDIO_HOST", ""))
+USED_MODELS: set[str] = set()  # LM Studio ids this server has used, so it never unloads another app's model
+DEFAULT_LIGHT_MODEL = "huihui-qwen3.5-9b-abliterated"
+DEFAULT_OVERNIGHT_MODEL = "gpt-oss-20b-abliterated"
 DEFAULT_MODELS = {"light": DEFAULT_LIGHT_MODEL, "overnight": DEFAULT_OVERNIGHT_MODEL}
-DEFAULT_OLLAMA_MODEL = DEFAULT_LIGHT_MODEL.removeprefix("ollama/")
-
-
-def tagged(name: str) -> str:
-    """Ollama reports untagged names as :latest."""
-    return name if ":" in name else f"{name}:latest"
+DEFAULT_MODEL = DEFAULT_LIGHT_MODEL
 
 
 def use_model(name: str) -> str:
-    """Record that this server is about to load a model."""
-    USED_MODELS.add(tagged(name))
+    """Record that this server is about to use a model."""
+    USED_MODELS.add(name)
     return name
 
 
@@ -229,22 +225,41 @@ _INSTALLED_CACHE: tuple[float, str, list[str] | None] = (0.0, "", None)
 
 
 def installed_models() -> list[str] | None:
-    """Names Ollama has pulled, or None when it can't be reached. Cached briefly because the UI polls this."""
+    """Model ids LM Studio has installed, or None when it can't be reached. Cached briefly because the UI polls this."""
     global _INSTALLED_CACHE
     checked, url, names = _INSTALLED_CACHE
-    if url != OLLAMA_URL or time.monotonic() - checked > 5:
+    if url != LM_STUDIO_URL or time.monotonic() - checked > 5:
         try:
-            resp = httpx.get(f"{OLLAMA_URL}/api/tags", timeout=1.0)
+            resp = httpx.get(f"{LM_STUDIO_URL}/api/v0/models", timeout=1.0)
             resp.raise_for_status()
-            names = [m["name"] for m in resp.json()["models"]]
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                raise ValueError("models response is not an object")
+            data = payload.get("data")
+            if not isinstance(data, list):
+                raise ValueError("models response data is not a list")
+            names = []
+            for m in data:
+                if not isinstance(m, dict):
+                    continue
+                caps = m.get("capabilities")
+                mid = m.get("id")
+                if not isinstance(mid, str) or not mid:
+                    continue
+                if isinstance(caps, list) and caps:
+                    if "tool_use" not in caps:
+                        continue
+                elif m.get("type") not in ("llm", "vlm"):
+                    continue  # embeddings and other non-chat models lack capabilities
+                names.append(mid)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
             names = None
-        _INSTALLED_CACHE = (time.monotonic(), OLLAMA_URL, names)
+        _INSTALLED_CACHE = (time.monotonic(), LM_STUDIO_URL, names)
     return names
 
 
 def load_models() -> list[dict[str, Any]]:
-    """The models in opencode.json and the two defaults, then anything else Ollama has installed."""
+    """The models in opencode.json and the two defaults, then anything else LM Studio has installed."""
     named: dict[str, str] = {}
     for base in (REPO_ROOT, FRAMEWORK_ROOT):
         cfg_path = os.path.join(base, "opencode.json")
@@ -254,30 +269,32 @@ def load_models() -> list[dict[str, Any]]:
                     cfg = json.load(f)
                 named = {
                     mid: meta.get("name", mid)
-                    for mid, meta in cfg.get("provider", {}).get("ollama", {}).get("models", {}).items()
+                    for mid, meta in cfg.get("provider", {}).get("lmstudio", {}).get("models", {}).items()
                 }
                 break
             except Exception:
                 continue
     for mid in DEFAULT_MODELS.values():
-        name = mid.removeprefix("ollama/")
-        named.setdefault(name, name)
+        named.setdefault(mid, mid)
     installed = installed_models()
-    known = {tagged(n) for n in named}
     for name in installed or []:
-        if name not in known:
-            named[name] = name
+        named.setdefault(name, name)
     return [
-        {"id": f"ollama/{n}", "ollama_name": n, "name": label, "installed": None if installed is None else tagged(n) in installed}
+        {"id": n, "name": label, "installed": None if installed is None else n in installed}
         for n, label in named.items()
     ]
 
 
+def resolve_model(model_id: Any) -> str:
+    """Return the LM Studio model id for a picker id, or the default when unknown."""
+    return next((m["id"] for m in load_models() if m["id"] == model_id), DEFAULT_MODEL)
+
+
 def require_model(model_id: Any) -> str:
-    """Return the Ollama name for a model ID, or fail with a message that says how to fix it."""
+    """Return the LM Studio model id for a model ID, or fail with a message that says how to fix it."""
     model = next((m for m in load_models() if m["id"] == model_id), None)
     if model is None:
         raise HTTPException(status_code=400, detail="Unknown local model")
     if model["installed"] is False:
-        raise HTTPException(status_code=400, detail=f"This model is not installed. Run: ollama pull {model['ollama_name']}")
-    return model["ollama_name"]
+        raise HTTPException(status_code=400, detail=f"This model is not installed in LM Studio. Run: lms load {model['id']}")
+    return model["id"]

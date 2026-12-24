@@ -7,7 +7,7 @@
 #   "httpx>=0.27.0",
 # ]
 # ///
-"""Local-only command center server for Kayne's Factory (FastAPI + PTY + Ollama)."""
+"""Local-only command center server for Kayne's Factory (FastAPI + PTY + LM Studio)."""
 
 import argparse
 import asyncio
@@ -29,7 +29,6 @@ from fastapi.staticfiles import StaticFiles
 from config import (
     DEFAULT_LIGHT_MODEL,
     DEFAULT_MODELS,
-    DEFAULT_OLLAMA_MODEL,
     FRAMEWORK_ROOT,
     MAX_FILE_BYTES,
     REPO_ROOT,
@@ -39,6 +38,7 @@ from config import (
     list_session_files,
     load_models,
     read_json_object,
+    resolve_model,
     run_git,
     safe_session_file_path,
     tokens_match,
@@ -259,10 +259,9 @@ async def compact_board_api(request: Request):
     body = await read_json_object(request)
     model_id = body.get("model", DEFAULT_LIGHT_MODEL)
     sid = str(body.get("session_id", ""))
-    models = {m["id"]: m["ollama_name"] for m in load_models()}
-    ollama_model = models.get(model_id, DEFAULT_OLLAMA_MODEL)
+    model = resolve_model(model_id)
     before = read_board_text(sid)
-    compacted = await asyncio.to_thread(compact_board_sync, ollama_model, sid)
+    compacted = await asyncio.to_thread(compact_board_sync, model, sid)
     return {"message": "Board unchanged" if compacted == before else "Board compacted", "content": compacted, "lines": len(compacted.splitlines())}
 
 

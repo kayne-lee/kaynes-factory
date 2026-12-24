@@ -17,18 +17,18 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
 from config import (
+    CONTEXT_TOKENS,
     DEFAULT_LIGHT_MODEL,
-    DEFAULT_OLLAMA_MODEL,
+    LM_STUDIO_URL,
     MAX_CHAT_BYTES,
     MAX_CHAT_MESSAGES,
     MAX_FILE_BYTES,
     MAX_REPLY_CHARS,
     MAX_RUN_SECONDS,
-    OLLAMA_URL,
     SESSION_ID_RE,
     list_session_files,
-    load_models,
     require_model,
+    resolve_model,
     safe_session_file_path,
     use_model,
     worker_tools,
@@ -45,8 +45,9 @@ from sessions import (
 )
 import workers as wk
 
-NUM_CTX = 32768
-COMPACT_AT_CHARS = int(NUM_CTX * 0.7 * 3)  # about 3 characters per token, with room left for tools and the reply
+NUM_CTX = CONTEXT_TOKENS
+# Leave room for the tool schemas and the reply inside LM Studio's default loaded context.
+COMPACT_AT_CHARS = int(NUM_CTX * 0.45 * 3)  # about 3 characters per token
 MAX_STALLS = 8
 
 ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
@@ -193,19 +194,16 @@ async def generate_intake_questions(body: dict[str, Any]) -> dict[str, Any]:
     if not prompt:
         raise HTTPException(status_code=400, detail="Prompt is required")
 
-    models = {m["id"]: m["ollama_name"] for m in load_models()}
-    ollama_model = models.get(model_id, DEFAULT_OLLAMA_MODEL)
+    model = await asyncio.to_thread(resolve_model, model_id)
     questions: list[dict[str, Any]] = []
 
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.post(
-                f"{OLLAMA_URL}/api/chat",
+                f"{LM_STUDIO_URL}/v1/chat/completions",
                 json={
-                    "model": use_model(ollama_model),
+                    "model": use_model(model),
                     "stream": False,
-                    "think": False,
-                    "format": "json",
                     "messages": [
                         {
                             "role": "system",
@@ -220,11 +218,13 @@ async def generate_intake_questions(body: dict[str, Any]) -> dict[str, Any]:
                         },
                         {"role": "user", "content": prompt[:3000]},
                     ],
-                    "options": {"num_ctx": 4096, "num_predict": 512},
+                    "max_tokens": 1024,
+                    "response_format": {"type": "json_object"},
                 },
             )
             if resp.status_code == 200:
-                raw = ((resp.json().get("message") or {}).get("content") or "").strip()
+                choices = resp.json().get("choices") or []
+                raw = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
                 m = re.search(r"\{.*\}", raw, re.S)
                 parsed = json.loads(m.group(0) if m else raw)
                 raw_qs = parsed.get("questions") if isinstance(parsed, dict) else []
@@ -341,7 +341,7 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
 
 async def compact_chat_messages(body: dict[str, Any]) -> dict[str, Any]:
     model_id = body.get("model", DEFAULT_LIGHT_MODEL)
-    ollama_model = await asyncio.to_thread(require_model, model_id)
+    model = await asyncio.to_thread(require_model, model_id)
     raw_messages = body.get("messages")
     if not isinstance(raw_messages, list) or len(raw_messages) < 3:
         raise HTTPException(status_code=400, detail="Need at least 3 messages to compact")
@@ -350,7 +350,7 @@ async def compact_chat_messages(body: dict[str, Any]) -> dict[str, Any]:
     try:
         summary = await asyncio.to_thread(
             summarize,
-            ollama_model,
+            model,
             "Compact this chat session into a concise Markdown summary capturing the user's goal, intake answers, decisions made, files created, and current swarm status so the conversation can continue seamlessly.",
             [f"{m.get('role', 'user')}: {str(m.get('content', ''))[:3000]}" for m in older if isinstance(m, dict)],
         )
@@ -535,7 +535,7 @@ class OrchestratorRun:
         return f"{note} Send \"continue\" to start another run."
 
     def _after(self) -> None:
-        wk.unload_idle_ollama_models()
+        wk.unload_idle_lm_studio_models()
         _sync(self.session_id)
 
 
@@ -591,7 +591,6 @@ async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any],
             "key findings, decisions, and the remaining steps.",
             [_cut_middle(f"{m['role']}: {m['content']} {json.dumps(m['tool_calls']) if m.get('tool_calls') else ''}", 8000) for m in older],
             300.0,
-            NUM_CTX,  # another size would make Ollama reload the model
         )
     except (httpx.HTTPError, ValueError):
         summary = "(No summary is available. Use list_files, read_board and list_workers to see what is done.)"
@@ -606,85 +605,125 @@ async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any],
         target["content"] = _cut_middle(text, max(200, len(text) - (_chars(convo) - COMPACT_AT_CHARS) - 64))
 
 
+def _context_limit_error(status: int, text: str) -> bool:
+    return status == 400 and "context" in text.lower()
+
+
 async def _orchestrate(
-    session_id: str, convo: list[dict[str, Any]], ollama_model: str, chat_mode: str
+    session_id: str, convo: list[dict[str, Any]], model: str, chat_mode: str
 ) -> AsyncIterator[dict[str, Any]]:
-    """Yield the run's events. The last one is Ollama's final chunk or an error."""
+    """Yield the run's events. The last one is the model's final status or an error."""
     request = convo[-1]
     stalls = 0  # token-limit stops since the last step that worked
-    used_tokens = 0
     timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         while True:
-            # Ollama silently drops the start of a prompt that is too long, so make room before that happens.
-            if used_tokens > NUM_CTX * 0.7 or _chars(convo) > COMPACT_AT_CHARS:
+            # Make room before the prompt gets too long for the model's context window.
+            if _chars(convo) > COMPACT_AT_CHARS:
                 yield {"status_update": "Context is nearly full. Summarizing earlier steps and continuing..."}
-                await _compact_context(convo, request, ollama_model)
-                used_tokens = 0
+                await _compact_context(convo, request, model)
             payload = {
-                "model": use_model(ollama_model),
+                "model": use_model(model),
                 "messages": convo,
                 "tools": ORCHESTRATOR_TOOLS,
                 "stream": True,
-                "options": {"num_ctx": NUM_CTX},
             }
             round_content = ""
             round_tool_calls: list[dict[str, Any]] = []
-            last_done = {"done": True}
+            last_done = {"done": True, "done_reason": "stop"}
             last_done_reason = ""
             round_ok = False
-            last_ollama_err = ""
+            last_model_err = ""
+            fatal_model_err = ""
             for attempt in range(4):
                 round_content = ""
                 round_tool_calls = []
-                last_done = {"done": True}
+                last_done = {"done": True, "done_reason": "stop"}
                 last_done_reason = ""
+                tool_by_index: dict[int, dict[str, Any]] = {}
                 try:
-                    async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as resp:
+                    async with client.stream("POST", f"{LM_STUDIO_URL}/v1/chat/completions", json=payload) as resp:
                         if resp.status_code != 200:
                             err = await resp.aread()
-                            last_ollama_err = f"Ollama error ({resp.status_code}): {err.decode('utf-8', 'replace')[:200]}"
-                            raise httpx.HTTPError(last_ollama_err)
-                        async for line in resp.aiter_lines():
-                            if not line:
+                            err_text = err.decode("utf-8", "replace")[:300]
+                            if _context_limit_error(resp.status_code, err_text):
+                                fatal_model_err = err_text
+                                break
+                            last_model_err = f"LM Studio error ({resp.status_code}): {err_text[:200]}"
+                            raise httpx.HTTPError(last_model_err)
+                        async for raw_line in resp.aiter_lines():
+                            line = raw_line.strip()
+                            if not line or line.startswith(":"):
                                 continue
+                            if line.startswith("data:"):
+                                line = line[5:].strip()
+                            if line == "[DONE]":
+                                break
                             try:
                                 chunk = json.loads(line)
                             except json.JSONDecodeError:
                                 continue
                             if chunk.get("error"):
-                                raise httpx.HTTPError(f"Ollama error: {chunk['error']}")
-                            msg = chunk.get("message") or {}
-                            if msg.get("content"):
-                                round_content += msg["content"]
-                            if msg.get("tool_calls"):
-                                round_tool_calls.extend(msg["tool_calls"])
-                            if chunk.get("done"):
-                                last_done = chunk
-                                last_done_reason = str(chunk.get("done_reason") or "")
+                                raise httpx.HTTPError(f"LM Studio error: {chunk['error']}")
+                            choices = chunk.get("choices") or []
+                            if not choices:
                                 continue
-                            yield chunk
+                            choice = choices[0]
+                            if choice.get("finish_reason"):
+                                last_done_reason = str(choice["finish_reason"])
+                            delta = choice.get("delta") or {}
+                            msg_delta: dict[str, Any] = {}
+                            if delta.get("content"):
+                                round_content += delta["content"]
+                                msg_delta["content"] = delta["content"]
+                            think = delta.get("reasoning_content") or delta.get("reasoning")
+                            if think:
+                                msg_delta["thinking"] = think
+                            for tc in delta.get("tool_calls") or []:
+                                idx = tc.get("index", len(tool_by_index))
+                                entry = tool_by_index.setdefault(idx, {
+                                    "id": tc.get("id") or f"call_{idx}",
+                                    "type": tc.get("type") or "function",
+                                    "function": {"name": "", "arguments": ""},
+                                })
+                                if tc.get("id"):
+                                    entry["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    entry["function"]["name"] += fn["name"]
+                                if fn.get("arguments"):
+                                    entry["function"]["arguments"] += fn["arguments"]
+                            if msg_delta:
+                                yield {"message": msg_delta}
+                    round_tool_calls = [entry for _, entry in sorted(tool_by_index.items())]
+                    last_done_reason = last_done_reason or ("tool_calls" if round_tool_calls else "stop")
+                    last_done = {"done": True, "done_reason": last_done_reason}
                     round_ok = True
                     break
                 except httpx.HTTPError as exc:
-                    last_ollama_err = str(exc)
+                    last_model_err = str(exc)
                     wait_s = 3 * (2 ** attempt)
-                    yield {"status_update": f"Ollama hiccup ({attempt + 1}/4). Retrying in {wait_s}s..."}
+                    yield {"status_update": f"LM Studio hiccup ({attempt + 1}/4). Retrying in {wait_s}s..."}
                     await asyncio.sleep(wait_s)
 
+            if fatal_model_err:
+                yield {"error": (
+                    f"LM Studio rejected the request: {fatal_model_err} "
+                    f"Raise the loaded model's context length (for example: lms load {model} --context-length 32768) "
+                    "or start a shorter chat."
+                )}
+                return
             if not round_ok:
-                yield {"error": f"Cannot reach local Ollama after 4 retries: {last_ollama_err}"}
+                yield {"error": f"Cannot reach local LM Studio after 4 retries: {last_model_err}"}
                 return
 
-            used_tokens = last_done.get("prompt_eval_count") or 0
             if not round_tool_calls:
                 if last_done_reason == "length" and stalls < MAX_STALLS:
                     stalls += 1
                     if round_content:
                         convo.append({"role": "assistant", "content": round_content})
                     yield {"status_update": "Hit the token limit mid-turn. Summarizing earlier steps and continuing..."}
-                    await _compact_context(convo, request, ollama_model)
-                    used_tokens = 0
+                    await _compact_context(convo, request, model)
                     convo.append({
                         "role": "user",
                         "content": (
@@ -752,7 +791,7 @@ async def _orchestrate(
                 status_msg = _status_line(t_name, t_args, result, chat_mode)
                 if status_msg:
                     yield {"status_update": status_msg}
-                convo.append({"role": "tool", "name": t_name, "content": json.dumps(result)})
+                convo.append({"role": "tool", "tool_call_id": tc.get("id", ""), "name": t_name, "content": json.dumps(result)})
 
 
 async def start_run(body: dict[str, Any]) -> StreamingResponse:
@@ -767,7 +806,7 @@ async def start_run(body: dict[str, Any]) -> StreamingResponse:
     chat_mode = body.get("mode", "light")
     if not isinstance(chat_mode, str) or chat_mode not in ("light", "overnight"):
         chat_mode = "light"
-    ollama_model = await asyncio.to_thread(require_model, model_id)
+    model = await asyncio.to_thread(require_model, model_id)
 
     raw_messages = body.get("messages")
     if not isinstance(raw_messages, list) or not raw_messages:
@@ -819,7 +858,7 @@ async def start_run(body: dict[str, Any]) -> StreamingResponse:
                 detail=f"Orchestrator '{wk.ACTIVE_RUN.session_id}' is already running. Stop it before starting another session.",
             )
         wk.ACTIVE_RUN = run
-        run.start(_orchestrate(session_id, convo, ollama_model, chat_mode))
+        run.start(_orchestrate(session_id, convo, model, chat_mode))
     return StreamingResponse(run.watch(), media_type="application/x-ndjson")
 
 

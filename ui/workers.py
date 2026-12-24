@@ -1,4 +1,4 @@
-"""Sandboxed PTY worker lifecycle, structured progress parsing, git merge/cleanup, and Ollama memory unload."""
+"""Sandboxed PTY worker lifecycle, structured progress parsing, git merge/cleanup, and LM Studio memory unload."""
 
 import asyncio
 import codecs
@@ -17,15 +17,14 @@ import threading
 import time
 from typing import Any
 
-import httpx
 from fastapi import HTTPException
 
 from config import (
     ANSI_RE,
     DEFAULT_MODELS,
     FRAMEWORK_ROOT,
+    LM_STUDIO_URL,
     MAX_CONCURRENT_WORKERS,
-    OLLAMA_URL,
     REPO_ROOT,
     SESSION_ID_RE,
     USED_MODELS,
@@ -86,8 +85,35 @@ def format_worker_tool_line(raw_line: str) -> str:
     return f"Ran {t_name}"
 
 
-def unload_idle_ollama_models(stopped_sid: str = "", stopped_workers: tuple[str, ...] = ()) -> list[str]:
-    """Unload the models this server loaded, once no other Orchestrator or subagent needs them."""
+def _lms_bin() -> str | None:
+    """Find the LM Studio CLI, or None when it is not installed."""
+    found = shutil.which("lms")
+    if found:
+        return found
+    local = os.path.expanduser("~/.lmstudio/bin/lms")
+    return local if os.access(local, os.X_OK) else None
+
+
+def loaded_lm_studio_models() -> list[str]:
+    """Model ids LM Studio reports as loaded right now."""
+    lms = _lms_bin()
+    if not lms:
+        return []
+    try:
+        res = subprocess.run([lms, "ps", "--json"], capture_output=True, text=True, check=False, timeout=5)
+        if res.returncode != 0:
+            return []
+        data = json.loads(res.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return []
+    return [
+        str(m.get("modelKey") or m.get("identifier") or "")
+        for m in data if isinstance(m, dict)
+    ]
+
+
+def unload_idle_lm_studio_models(stopped_sid: str = "", stopped_workers: tuple[str, ...] = ()) -> list[str]:
+    """Unload the models this server used, once no other Orchestrator or subagent needs them."""
     with ORCHESTRATOR_LOCK:
         if ACTIVE_RUN is not None and ACTIVE_RUN.session_id != stopped_sid:
             return []
@@ -95,19 +121,18 @@ def unload_idle_ollama_models(stopped_sid: str = "", stopped_workers: tuple[str,
         # None marks a worker that is still starting
         if any(s is None or s.status == "running" for n, s in SESSIONS.items() if n not in stopped_workers):
             return []
+    lms = _lms_bin()
+    if not lms:
+        return []
     unloaded: list[str] = []
     try:
-        resp = httpx.get(f"{OLLAMA_URL}/api/ps", timeout=3.0)
-        if resp.status_code != 200:
-            return []
-        for m in (resp.json().get("models") or []):
-            name = m.get("name") or m.get("model")
-            if name not in USED_MODELS:
+        for name in loaded_lm_studio_models():
+            if not name or name not in USED_MODELS:
                 continue
-            r = httpx.post(f"{OLLAMA_URL}/api/generate", json={"model": name, "keep_alive": 0}, timeout=5.0)
-            if r.status_code == 200:
+            r = subprocess.run([lms, "unload", name], capture_output=True, text=True, check=False, timeout=10)
+            if r.returncode == 0:
                 unloaded.append(name)
-    except Exception:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return unloaded
 
@@ -176,7 +201,7 @@ class WorkerSession:
                 self.last_event = ev
                 self.last_line = ev
             return
-        if ln.startswith("[Checkpointed") or ln.startswith("[Ollama error") or ln.startswith("[Worker "):
+        if ln.startswith("[Checkpointed") or ln.startswith("[Model error") or ln.startswith("[Worker "):
             self._section = "log"
             clean = ln.strip("[]")
             self.events.append(clean[:160])
@@ -282,7 +307,7 @@ class WorkerSession:
                 except Exception:
                     pass
             self._notify_subs(None)
-            threading.Thread(target=unload_idle_ollama_models, daemon=True).start()
+            threading.Thread(target=unload_idle_lm_studio_models, daemon=True).start()
 
     def write(self, data: str) -> None:
         with self._lock:
@@ -481,7 +506,7 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
 
     spawn_env = os.environ.copy()
     spawn_env["FACTORY_WORKSPACE"] = REPO_ROOT
-    spawn_env["OLLAMA_HOST"] = OLLAMA_URL
+    spawn_env["LM_STUDIO_HOST"] = LM_STUDIO_URL
     if session_id and SESSION_ID_RE.match(session_id):
         spawn_env["FACTORY_SESSION_ID"] = session_id
 
@@ -489,7 +514,7 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
     slave_fd = -1
     try:
         master_fd, slave_fd = pty.openpty()
-        use_model(model.removeprefix("ollama/"))
+        use_model(model)
         proc = subprocess.Popen(
             argv,
             cwd=REPO_ROOT,
@@ -679,8 +704,8 @@ def stop_all_for_session(sid: str) -> dict[str, Any]:
     stopped = stop_workers(sid)
     if run is not None and not run.finished.is_set():
         raise HTTPException(status_code=409, detail="Stopping: the Orchestrator is finishing its current step")
-    unloaded = unload_idle_ollama_models(sid, tuple(stopped))
+    unloaded = unload_idle_lm_studio_models(sid, tuple(stopped))
     msg = f"Stopped Orchestrator and {len(stopped)} subagent(s)" if stopped else "Stopped Orchestrator"
     if unloaded:
-        msg += " (unloaded Ollama memory)"
+        msg += " (unloaded LM Studio memory)"
     return {"session_id": sid, "stopped_workers": stopped, "unloaded_models": unloaded, "message": msg}
