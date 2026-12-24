@@ -222,7 +222,8 @@ def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
             "title": title,
             "updated_at": time.time(),
             "intake_done": intake_done,
-            "running": bool(prev.get("running")),
+            # A save without messages comes from the active run, so keep a crash's running flag only then.
+            "running": bool(prev.get("running")) and raw_msgs is None,
             "messages": clean_msgs,
             "workers": workers,
             "completed_workers": completed[-40:],
