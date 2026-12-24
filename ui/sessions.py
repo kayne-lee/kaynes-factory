@@ -15,14 +15,14 @@ from fastapi import HTTPException
 
 from config import (
     BOARD_MAX_LINES,
-    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_MODEL,
     MAX_FILE_BYTES,
-    OLLAMA_URL,
+    LM_STUDIO_URL,
     REPO_ROOT,
     SESSION_ID_RE,
     WORKER_RE,
     atomic_write,
-    load_models,
+    resolve_model,
     run_git,
     session_dir,
     sessions_root,
@@ -235,17 +235,15 @@ async def generate_session_title(sid: str, prompt: str, model_id: str) -> str:
     if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
         raise HTTPException(status_code=400, detail="Invalid session id")
     title = heuristic_title(prompt)
-    models = {m["id"]: m["ollama_name"] for m in load_models()}
-    ollama_model = models.get(model_id, DEFAULT_OLLAMA_MODEL)
+    model = resolve_model(model_id)
     if prompt:
         try:
             async with httpx.AsyncClient(timeout=12.0) as client:
                 resp = await client.post(
-                    f"{OLLAMA_URL}/api/chat",
+                    f"{LM_STUDIO_URL}/v1/chat/completions",
                     json={
-                        "model": use_model(ollama_model),
+                        "model": use_model(model),
                         "stream": False,
-                        "think": False,
                         "messages": [
                             {
                                 "role": "system",
@@ -253,11 +251,11 @@ async def generate_session_title(sid: str, prompt: str, model_id: str) -> str:
                             },
                             {"role": "user", "content": prompt[:1200]},
                         ],
-                        "options": {"num_ctx": 2048, "num_predict": 24},
                     },
                 )
                 if resp.status_code == 200:
-                    raw_t = ((resp.json().get("message") or {}).get("content") or "").strip()
+                    choices = resp.json().get("choices") or []
+                    raw_t = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
                     first_line = raw_t.splitlines()[0] if raw_t else ""
                     cleaned = re.sub(r"^[\"'`*#:\-\s]+|[\"'`*#.,:;!\s]+$", "", first_line).strip()
                     if 2 <= len(cleaned) <= 48:
@@ -335,7 +333,7 @@ def append_board_entry(sender: str, message: str, session_id: str = "") -> str:
     return line.strip()
 
 
-def summarize(model_name: str, instruction: str, entries: list[str], timeout: float = 60.0, num_ctx: int = 8192) -> str:
+def summarize(model_name: str, instruction: str, entries: list[str], timeout: float = 60.0) -> str:
     """Summarize every entry, in chunks that fit the context window. Raises if the model returns nothing."""
     chunks = [""]
     for entry in entries:
@@ -346,24 +344,23 @@ def summarize(model_name: str, instruction: str, entries: list[str], timeout: fl
     for chunk in chunks:
         content = f"Summary so far:\n{summary}\n\nAdd these newer entries to it:\n{chunk}" if summary else chunk
         resp = httpx.post(
-            f"{OLLAMA_URL}/api/chat",
+            f"{LM_STUDIO_URL}/v1/chat/completions",
             json={
                 "model": use_model(model_name),
                 "stream": False,
-                "think": False,
                 "messages": [{"role": "system", "content": instruction}, {"role": "user", "content": content}],
-                "options": {"num_ctx": num_ctx},
             },
             timeout=timeout,
         )
         resp.raise_for_status()
-        summary = (resp.json().get("message") or {}).get("content", "").strip()
+        choices = resp.json().get("choices") or []
+        summary = ((choices[0].get("message") or {}).get("content", "") if choices else "").strip()
         if not summary:
             raise ValueError("The model returned an empty summary")
     return summary
 
 
-def compact_board_sync(model_name: str = DEFAULT_OLLAMA_MODEL, session_id: str = "") -> str:
+def compact_board_sync(model_name: str = DEFAULT_MODEL, session_id: str = "") -> str:
     p = board_path(session_id)
     if not os.path.isfile(p):
         return ""

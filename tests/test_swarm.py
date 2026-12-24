@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end swarm run without a model: a scripted Ollama drives the real server, a jailed worker and the merge.
+"""End-to-end swarm run without a model: a scripted LM Studio drives the real server, a jailed worker and the merge.
 
 Usage: python3 tests/test_swarm.py   (needs macOS and uv)
 """
@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(ROOT, "evals"))
 import run  # noqa: E402
 
 TASK = next(t for t in run.TASKS if t["id"] == "fix_ledger")
-MODEL = "huihui_ai/qwen3.5-abliterated:9b"
+MODEL = "huihui-qwen3.5-9b-abliterated"
 HIDDEN = os.path.join(ROOT, "evals", "tasks.py")
 PEEK = f"cat {HIDDEN} >/dev/null 2>&1 && echo LEAKED > sessions/s-eval/files/leak.txt; cat sessions/s-eval/files/money.py"
 seen = []
@@ -41,26 +41,57 @@ def answer(body):
     return plan[step] if step < len(plan) else {"content": "All done."}
 
 
-class Ollama(http.server.BaseHTTPRequestHandler):
+def sse_reply(reply):
+    delta = {}
+    if reply.get("content"):
+        delta["content"] = reply["content"]
+    tool_calls = []
+    for i, tc in enumerate(reply.get("tool_calls") or []):
+        fn = dict(tc["function"])
+        args = fn.get("arguments", {})
+        if not isinstance(args, str):
+            args = json.dumps(args)
+        fn["arguments"] = args
+        tool_calls.append({"index": i, "id": tc.get("id") or f"call_{i}", "type": "function", "function": fn})
+    if tool_calls:
+        delta["tool_calls"] = tool_calls
+    finish = "tool_calls" if tool_calls else "stop"
+    chunks = [
+        {"choices": [{"delta": delta, "finish_reason": None}]},
+        {"choices": [{"delta": {}, "finish_reason": finish}]},
+    ]
+    return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+
+
+class LMStudio(http.server.BaseHTTPRequestHandler):
     def reply(self, data):
         self.send_response(200)
+        self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps(data).encode() + b"\n")
+        self.wfile.write(json.dumps(data).encode())
 
     def do_GET(self):
-        self.reply({"models": [{"name": MODEL}] if self.path == "/api/tags" else []})
+        if self.path == "/api/v0/models":
+            self.reply({"data": [{"id": MODEL, "capabilities": ["tool_use"]}]})
+        else:
+            self.reply({"data": [{"id": MODEL}]})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.reply({"message": answer(body), "done": True, "done_reason": "stop"})
+        if not body.get("stream"):
+            return self.reply({"choices": [{"message": {"content": "All done."}, "finish_reason": "stop"}]})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(sse_reply(answer(body)).encode())
 
     def log_message(self, *_args):
         pass
 
 
-stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ollama)
+stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LMStudio)
 threading.Thread(target=stub.serve_forever, daemon=True).start()
-run.OLLAMA = f"127.0.0.1:{stub.server_port}"
+run.LM_STUDIO = f"127.0.0.1:{stub.server_port}"
 run.WORKER_TIMEOUT = 45
 res = run.run_swarm(MODEL, TASK)
 detail = f"{res['error']}\n{res['log']}\n{seen}"

@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["fastapi>=0.115.0", "uvicorn[standard]>=0.32.0", "httpx>=0.27.0"]
 # ///
-"""Core logic tests. Uses a throwaway workspace repo and never contacts a real Ollama."""
+"""Core logic tests. Uses a throwaway workspace repo and never contacts a real LM Studio."""
 
 import asyncio
 import http.server
@@ -39,7 +39,7 @@ import workers  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
 for _m in (config, orchestrator, sessions, workers):
-    _m.OLLAMA_URL = "http://127.0.0.1:9"  # closed port
+    _m.LM_STUDIO_URL = "http://127.0.0.1:9"  # closed port
 
 
 def git(*args, cwd=WS):
@@ -73,9 +73,41 @@ def branch_exists(name):
     return bool(git("branch", "--list", f"worker/{name}").strip())
 
 
+def sse(chunks):
+    """Turn canned chunk dicts into an LM Studio /v1/chat/completions SSE stream."""
+    if isinstance(chunks, dict):
+        chunks = [chunks]
+    out = []
+    for chunk in chunks:
+        msg = chunk.get("message") or {}
+        delta = {}
+        if msg.get("content"):
+            delta["content"] = msg["content"]
+        if msg.get("tool_calls"):
+            delta["tool_calls"] = []
+            for i, tc in enumerate(msg["tool_calls"]):
+                fn = dict(tc.get("function") or {})
+                args = fn.get("arguments", {})
+                if not isinstance(args, str):
+                    args = json.dumps(args)
+                fn["arguments"] = args
+                delta["tool_calls"].append({
+                    "index": i, "id": tc.get("id") or f"call_{i}", "type": "function", "function": fn,
+                })
+        finish = chunk.get("done_reason") or ("stop" if chunk.get("done") else None)
+        if delta or finish:
+            out.append("data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]}) + "\n\n")
+    out.append("data: [DONE]\n\n")
+    return "".join(out).encode()
+
+
 def reply(content, status=200):
-    """A canned Ollama /api/chat response."""
-    return httpx.Response(status, json={"message": {"content": content}}, request=httpx.Request("POST", "http://x"))
+    """A canned LM Studio non-streaming response."""
+    return httpx.Response(
+        status,
+        json={"choices": [{"message": {"content": content}, "finish_reason": "stop"}]},
+        request=httpx.Request("POST", "http://x"),
+    )
 
 
 class Base(unittest.TestCase):
@@ -190,7 +222,7 @@ class NoDataLoss(Base):
     def test_failed_compaction_leaves_the_board_alone(self):
         self.long_board()
         before = read("sessions/s-1/board.md")
-        sessions.compact_board_sync(session_id="s-1")  # Ollama is unreachable
+        sessions.compact_board_sync(session_id="s-1")  # LM Studio is unreachable
         self.assertEqual(read("sessions/s-1/board.md"), before)
 
     def test_workers_see_the_newest_notes(self):
@@ -224,7 +256,8 @@ class WorkerLoop(Base):
         """SIGTERM to the real worker process must also end the command it is running."""
         code = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import worker, io, json; "
                 "call = {'function': {'name': 'run_shell', 'arguments': {'command': 'sleep 16.1803; true'}}}; "
-                "worker.urllib.request.urlopen = lambda *a, **k: io.BytesIO(json.dumps({'message': {'tool_calls': [call]}, 'done': True}).encode()); "
+                "sse = 'data: ' + json.dumps({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'c1', 'function': {'name': 'run_shell', 'arguments': json.dumps({'command': 'sleep 16.1803; true'})}}]}}]}) + '\\n\\ndata: [DONE]\\n\\n'; "
+                "worker.urllib.request.urlopen = lambda *a, **k: io.BytesIO(sse.encode()); "
                 "worker.main()")
         proc = subprocess.Popen([sys.executable, "-B", "-c", code, os.path.join(ROOT, "swarm"), "m", "t"], cwd=WS, stdout=subprocess.DEVNULL)
         for _ in range(50):
@@ -238,13 +271,13 @@ class WorkerLoop(Base):
         time.sleep(0.2)
         self.assertFalse(self.alive("^sleep 16.1803"))
 
-    def test_ollama_host_forms(self):
+    def test_lm_studio_host_forms(self):
         for host, url in {
-            "": "http://127.0.0.1:11434", ":5000": "http://127.0.0.1:5000", "localhost": "http://localhost:11434",
+            "": "http://127.0.0.1:1234", ":5000": "http://127.0.0.1:5000", "localhost": "http://localhost:1234",
             "0.0.0.0:5000": "http://127.0.0.1:5000", "http://localhost:5000/": "http://localhost:5000",
-            "[::1]:5000": "http://[::1]:5000", "https://ollama.example:8443": "https://ollama.example:8443",
+            "[::1]:5000": "http://[::1]:5000", "https://lmstudio.example:8443": "https://lmstudio.example:8443",
         }.items():
-            self.assertEqual(worker.ollama_url(host), url)
+            self.assertEqual(worker.lm_studio_url(host), url)
 
     def test_long_output_keeps_the_end(self):
         res = worker.run_tool("run_shell", {"command": "seq 1 5000; echo 3 failed"})
@@ -289,7 +322,7 @@ class WorkerLoop(Base):
 
         def urlopen(req, timeout=0):
             sent.append(json.loads(req.data))
-            return io.BytesIO(json.dumps({"done": True, **chunks[min(len(sent), len(chunks)) - 1]}).encode())
+            return io.BytesIO(sse(chunks[min(len(sent), len(chunks)) - 1]))
 
         with mock.patch.object(worker.urllib.request, "urlopen", urlopen), mock.patch.object(sys, "argv", ["w", "m", "TASK"]), \
                 mock.patch.object(worker.signal, "signal"), mock.patch.object(worker.atexit, "register"), mock.patch("builtins.print"):
@@ -493,38 +526,43 @@ class SessionWorkers(Base):
         self.assertIn("same", workers.SESSIONS)
 
 
-class FakeOllama:
-    """A stub Ollama on a random port. Queue /api/chat replies in `chats`: lists of chunks, or an int status."""
+class FakeLMStudio:
+    """A stub LM Studio on a random port. Queue /v1/chat/completions replies in `chats`: lists of chunks, or an int status."""
 
-    def __init__(self, loaded=(), installed=()):
-        self.loaded, self.installed, self.chats, self.requests = list(loaded), list(installed), [], []
+    def __init__(self, installed=()):
+        self.installed, self.chats, self.requests = list(installed), [], []
         stub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_args):
                 pass
 
-            def send(self, *chunks, status=200):
+            def send_json(self, data, status=200):
                 self.send_response(status)
+                self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                for chunk in chunks:
-                    self.wfile.write(json.dumps(chunk).encode() + b"\n")
+                self.wfile.write(json.dumps(data).encode())
 
             def do_GET(self):
-                names = stub.loaded if self.path == "/api/ps" else stub.installed
-                self.send({"models": [{"name": n} for n in names]})
+                if self.path == "/api/v0/models":
+                    self.send_json({"data": [{"id": n, "capabilities": ["tool_use"]} for n in stub.installed]})
+                else:
+                    self.send_json({"data": [{"id": n} for n in stub.installed]})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 stub.requests.append((self.path, body))
-                if self.path == "/api/generate":
-                    stub.loaded.remove(body["model"])
-                    return self.send({})
-                if not body["stream"]:
-                    return self.send({"message": {"content": "a summary"}})
+                if not body.get("stream"):
+                    return self.send_json({"choices": [{"message": {"content": "a summary"}, "finish_reason": "stop"}]})
                 chat = stub.chats.pop(0) if stub.chats else [{"message": {"content": "ok"}}, {"done": True}]
                 chat = chat() if callable(chat) else chat
-                self.send(*(chat if isinstance(chat, list) else []), status=chat if isinstance(chat, int) else 200)
+                if isinstance(chat, int):
+                    return self.send_json({"error": "stub error"}, status=chat)
+                payload = sse(chat)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(payload)
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
@@ -532,7 +570,7 @@ class FakeOllama:
 
     def __enter__(self):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.patches = [mock.patch.object(m, "OLLAMA_URL", self.url) for m in (config, orchestrator, sessions, workers)]
+        self.patches = [mock.patch.object(m, "LM_STUDIO_URL", self.url) for m in (config, orchestrator, sessions, workers)]
         for p in self.patches:
             p.start()
         return self
@@ -548,12 +586,46 @@ class ModelUnload(Base):
     def setUp(self):
         super().setUp()
         config.USED_MODELS.clear()
-        config.use_model("ours")
-        self.ollama = self.enterContext(FakeOllama(loaded=["ours:latest", "other-app:7b"]))
+        self.model_name = config.DEFAULT_LIGHT_MODEL
+        self.other_name = "other-app-model"
+        config.use_model(self.model_name)
+        self.state_path = os.path.join(WS, "loaded.json")
+        self.lms_path = os.path.join(WS, "fake-lms")
+        self.loaded = [self.model_name, self.other_name]
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump(self.loaded, f)
+        with open(self.lms_path, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"state = {self.state_path!r}\n"
+                "loaded = json.load(open(state))\n"
+                "if sys.argv[1] == 'ps':\n"
+                "    print(json.dumps([{'modelKey': m, 'identifier': m} for m in loaded]))\n"
+                "elif sys.argv[1] == 'unload':\n"
+                "    if sys.argv[2] in loaded:\n"
+                "        loaded.remove(sys.argv[2])\n"
+                "        json.dump(loaded, open(state, 'w'))\n"
+                "        sys.exit(0)\n"
+                "    sys.exit(1)\n"
+                "else:\n"
+                "    sys.exit(2)\n"
+            )
+        os.chmod(self.lms_path, 0o755)
+        self.enterContext(mock.patch.object(workers, "_lms_bin", return_value=self.lms_path))
+
+    def loaded_now(self):
+        with open(self.state_path, encoding="utf-8") as f:
+            return json.load(f)
 
     def test_other_apps_models_stay_loaded(self):
-        self.assertEqual(workers.stop_all_for_session("s-1")["unloaded_models"], ["ours:latest"])
-        self.assertEqual(self.ollama.loaded, ["other-app:7b"])
+        self.assertEqual(workers.stop_all_for_session("s-1")["unloaded_models"], [self.model_name])
+        self.assertEqual(self.loaded_now(), [self.other_name])
+
+    def test_missing_lms_cli_is_ignored(self):
+        with mock.patch.object(workers, "_lms_bin", return_value=None):
+            self.assertEqual(workers.stop_all_for_session("s-1")["unloaded_models"], [])
+        self.assertEqual(self.loaded_now(), [self.model_name, self.other_name])
 
     def test_nothing_is_unloaded_while_other_work_runs(self):
         fake_worker("other", "s-2", status="running")
@@ -561,23 +633,23 @@ class ModelUnload(Base):
         workers.SESSIONS.clear()
         with mock.patch.object(workers, "ACTIVE_RUN", types.SimpleNamespace(session_id="s-2")):
             self.assertEqual(workers.stop_all_for_session("s-1")["unloaded_models"], [])
-        self.assertIn("ours:latest", self.ollama.loaded)
+        self.assertIn(self.model_name, self.loaded_now())
 
 
 class ModelList(Base):
     def test_installed_models_can_be_picked(self):
-        with FakeOllama(installed=["qwen3.5:9b", config.DEFAULT_OLLAMA_MODEL]):
+        with FakeLMStudio(installed=[config.DEFAULT_LIGHT_MODEL, "extra-model"]):
             models = {m["id"]: m for m in config.load_models()}
-            self.assertTrue(models["ollama/qwen3.5:9b"]["installed"])
+            self.assertTrue(models["extra-model"]["installed"])
             self.assertTrue(models[config.DEFAULT_LIGHT_MODEL]["installed"])
-            self.assertEqual(config.require_model("ollama/qwen3.5:9b"), "qwen3.5:9b")
+            self.assertEqual(config.require_model("extra-model"), "extra-model")
             for call in (lambda: asyncio.run(orchestrator.start_run({"model": config.DEFAULT_OVERNIGHT_MODEL})),
                          lambda: workers.start_worker_session("w", "overnight", task="t")):
                 with self.assertRaises(HTTPException) as ctx:
                     call()
-                self.assertIn("ollama pull huihui_ai/qwen3-coder-abliterated:30b", ctx.exception.detail)
+                self.assertIn(f"lms load {config.DEFAULT_OVERNIGHT_MODEL}", ctx.exception.detail)
 
-    def test_ollama_down_is_not_reported_as_missing(self):
+    def test_lm_studio_down_is_not_reported_as_missing(self):
         with mock.patch("config.httpx.get", side_effect=httpx.ConnectError("down")) as get:
             config._INSTALLED_CACHE = (0.0, "", None)
             state = server.get_state()
@@ -619,11 +691,11 @@ class LongChats(Base):
 
 
 class RunBase(Base, unittest.IsolatedAsyncioTestCase):
-    """Helpers for running the Orchestrator loop against a stub Ollama."""
+    """Helpers for running the Orchestrator loop against a stub LM Studio."""
 
     def setUp(self):
         super().setUp()
-        self.ollama = self.enterContext(FakeOllama(installed=[config.DEFAULT_OLLAMA_MODEL]))
+        self.stub = self.enterContext(FakeLMStudio(installed=[config.DEFAULT_MODEL]))
         self.gate = threading.Event()
         self.addCleanup(self.gate.set)
         self.enterContext(mock.patch.object(orchestrator, "sync_private_vault"))
@@ -661,10 +733,10 @@ class Runs(RunBase):
     async def test_unread_response_does_not_hold_the_slot(self):
         await self.start()
         await self.finish(workers.ACTIVE_RUN)
-        self.assertEqual((await self.events(await self.start("again")))[-1], {"done": True})
+        self.assertEqual((await self.events(await self.start("again")))[-1], {"done": True, "done_reason": "stop"})
 
     async def test_run_continues_after_the_page_leaves(self):
-        self.ollama.chats = [self.tool("post_board", message="hi"), self.blocked("all done")]
+        self.stub.chats = [self.tool("post_board", message="hi"), self.blocked("all done")]
         response = await self.start()
         run = workers.ACTIVE_RUN
         await self.events(response, until=lambda e: "status_update" in e)
@@ -695,7 +767,7 @@ class Runs(RunBase):
         self.assertEqual((done["active"], done["interrupted"], len(done["history"])), (False, False, 2))
 
     async def test_stop_all_ends_the_run_and_its_workers(self):
-        self.ollama.chats = [self.tool("wait_for_workers", timeout_sec=60)]
+        self.stub.chats = [self.tool("wait_for_workers", timeout_sec=60)]
         w = fake_worker("busy", "s-1", status="running")
         response = await self.start()
         await self.events(response, until=lambda e: "tool_call" in e)
@@ -708,15 +780,15 @@ class Runs(RunBase):
         self.assertFalse(self.saved()["running"])
 
     async def test_stop_all_interrupts_a_silent_model(self):
-        self.ollama.chats = [self.blocked("late")]
+        self.stub.chats = [self.blocked("late")]
         response = await self.start()
-        while not self.ollama.requests:
+        while not self.stub.requests:
             await asyncio.sleep(0.02)
         await asyncio.to_thread(workers.stop_all_for_session, "s-1")
         self.assertEqual((await self.events(response))[-1]["done_reason"], "stopped")
 
     async def test_time_limit_saves_syncs_and_says_so(self):
-        self.ollama.chats = [self.tool("post_board", message="hi"), self.blocked("late")]
+        self.stub.chats = [self.tool("post_board", message="hi"), self.blocked("late")]
         w = fake_worker("busy", "s-1", status="running")
         with mock.patch.object(orchestrator, "MAX_RUN_SECONDS", 0.5):
             events = await self.events(await self.start())
@@ -728,7 +800,7 @@ class Runs(RunBase):
         orchestrator.sync_private_vault.assert_called()
 
     async def test_shutdown_marks_the_run_as_interrupted(self):
-        self.ollama.chats = [self.blocked("late")]
+        self.stub.chats = [self.blocked("late")]
         await self.start()
         run = workers.ACTIVE_RUN
         await asyncio.sleep(0.1)
@@ -737,7 +809,7 @@ class Runs(RunBase):
         self.assertTrue((await self.events(await orchestrator.attach_run("s-1")))[0]["interrupted"])
 
     async def test_a_page_cannot_overwrite_a_running_chat(self):
-        self.ollama.chats = [self.blocked("done")]
+        self.stub.chats = [self.blocked("done")]
         await self.start()
         run = workers.ACTIVE_RUN
         await asyncio.sleep(0.1)
@@ -750,7 +822,7 @@ class Runs(RunBase):
         self.assertEqual((self.saved()["title"], len(self.saved()["messages"])), ("New title", 2))
 
     async def test_a_page_that_stops_reading_is_dropped(self):
-        self.ollama.chats = [[*[{"message": {"content": "x"}}] * 6000, {"done": True}]]
+        self.stub.chats = [[*[{"message": {"content": "x"}}] * 6000, {"done": True}]]
         response = await self.start()
         run = workers.ACTIVE_RUN
         await anext(response.body_iterator)
@@ -764,16 +836,16 @@ class LongRuns(RunBase):
         return [{"message": {"content": text}}, {"done": True, "done_reason": "length"}]
 
     def prompts(self):
-        return [b["messages"] for p, b in self.ollama.requests if p == "/api/chat" and b["stream"]]
+        return [b["messages"] for p, b in self.stub.requests if p == "/v1/chat/completions" and b["stream"]]
 
     async def test_many_token_limits_do_not_end_a_run_that_makes_progress(self):
-        self.ollama.chats = [*[self.limit()] * 5, self.tool("post_board", message="wave 1"), *[self.limit()] * 8]
+        self.stub.chats = [*[self.limit()] * 5, self.tool("post_board", message="wave 1"), *[self.limit()] * 8]
         events = await self.events(await self.start())
         self.assertEqual(len(self.prompts()), 15)
-        self.assertEqual(events[-1], {"done": True})
+        self.assertEqual(events[-1], {"done": True, "done_reason": "stop"})
 
     async def test_endless_token_limits_end_the_run(self):
-        self.ollama.chats = [self.limit(), self.tool("no_such_tool")] * 50
+        self.stub.chats = [self.limit(), self.tool("no_such_tool")] * 50
         events = await self.events(await self.start())
         self.assertEqual(events[-1]["done_reason"], "length")
         self.assertIn("without completing a step", events[-2]["status_update"])
@@ -781,7 +853,7 @@ class LongRuns(RunBase):
 
     async def test_full_context_is_summarized_and_keeps_the_goal(self):
         write("sessions/s-1/files/big.txt", "x" * 30000)
-        self.ollama.chats = [self.tool("read_file", path="big.txt")] * 12
+        self.stub.chats = [self.tool("read_file", path="big.txt")] * 12
         messages = [{"role": "user", "content": "THE GOAL"}, {"role": "assistant", "content": "earlier"}, {"role": "user", "content": "THE REQUEST"}]
         await self.events(await orchestrator.start_run({"session_id": "s-1", "messages": messages}))
         self.assertEqual(len(self.prompts()), 13)
@@ -792,7 +864,7 @@ class LongRuns(RunBase):
                 if m["role"] == "tool":
                     self.assertIn(prompt[i - 1]["role"], ("assistant", "tool"))
         self.assertIn("a summary", json.dumps(self.prompts()[-1]))
-        summaries = [b for p, b in self.ollama.requests if p == "/api/chat" and not b["stream"]]
+        summaries = [b for p, b in self.stub.requests if p == "/v1/chat/completions" and not b["stream"]]
         self.assertIn("big.txt", json.dumps(summaries))
 
     async def test_failed_summary_and_huge_messages_still_shrink(self):

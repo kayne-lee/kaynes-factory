@@ -2,10 +2,10 @@
 """Hidden-test benchmark: the Factory worker loop vs. the same local model without it.
 
   python3 evals/run.py --check                 # self-check: reference solutions pass their hidden tests
-  python3 evals/run.py --model huihui_ai/qwen3.5-abliterated:9b
+  python3 evals/run.py --model huihui-qwen3.5-9b-abliterated
   python3 evals/run.py --summary evals/results/<file>.jsonl
 
-`baseline`: one Ollama chat call, no tools; the code block in the reply becomes solution.py.
+`baseline`: one LM Studio chat completion, no tools; the code block in the reply becomes solution.py.
 `retry`:    the same calls with the worker's time budget: up to 6 tries, fed the errors from the
             example printed in the prompt. Shows whether tools help beyond extra attempts.
 `factory`:  swarm/worker.py (the real Factory worker, tool loop with run_shell/write_file)
@@ -37,7 +37,7 @@ from tasks import PRELUDE, TASKS  # noqa: E402
 
 WORKER = os.path.join(ROOT, "swarm", "worker.py")
 PY = "/usr/bin/python3"  # system python lives outside $HOME, so it still runs inside the jail
-OLLAMA = "127.0.0.1:11434"
+LM_STUDIO = "127.0.0.1:1234"
 SUFFIX = "\n\nWrite the complete implementation to `solution.py` in the current directory. Python 3.9, standard library only."
 WORKER_TIMEOUT = 1200  # seconds per factory attempt; whatever solution.py exists then is still graded
 BASELINE_SYSTEM = "You are an expert Python programmer. Reply with the complete contents of solution.py in a single ```python code block."
@@ -107,13 +107,12 @@ def grade(solution_src: str, tests: str, timeout: int = 30, files: dict = {}) ->
 
 def ask(model: str, messages: list, timeout: float) -> tuple:
     """One chat call. Returns (code from the reply, reply text, raw reply)."""
-    payload = json.dumps({"model": model, "stream": False, "keep_alive": "5m",
-                          "options": {"num_ctx": 16384}, "messages": messages}).encode()
-    req = urllib.request.Request(f"http://{OLLAMA}/api/chat", data=payload,
+    payload = json.dumps({"model": model, "stream": False, "messages": messages}).encode()
+    req = urllib.request.Request(f"http://{LM_STUDIO}/v1/chat/completions", data=payload,
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         reply = json.loads(resp.read())
-    text = reply["message"]["content"]
+    text = ((reply["choices"][0].get("message") or {}).get("content") or "")
     blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, re.S)
     return max(blocks, key=len) if blocks else text, text, reply
 
@@ -174,7 +173,7 @@ def run_factory(model: str, task: dict) -> dict:
 
 
 # The Orchestrator gives its workers the default model of its mode, so another model would be mixed with it.
-SWARM_MODES = {"huihui_ai/qwen3.5-abliterated:9b": "light", "huihui_ai/qwen3-coder-abliterated:30b": "overnight"}
+SWARM_MODES = {"huihui-qwen3.5-9b-abliterated": "light", "gpt-oss-20b-abliterated": "overnight"}
 SWARM_SUFFIX = "\n\nSave the complete implementation as `solution.py` in this session's workspace. Python 3.9, standard library only."
 
 
@@ -193,7 +192,7 @@ def run_swarm(model: str, task: dict) -> dict:
         base = f"http://127.0.0.1:{s.getsockname()[1]}"
     server = subprocess.Popen(
         ["uv", "run", "-q", "--script", os.path.join(ROOT, "ui", "server.py"), "--port", base.rsplit(":", 1)[1]],
-        env={**os.environ, "FACTORY_WORKSPACE": tmp, "OLLAMA_HOST": OLLAMA}, stdout=subprocess.DEVNULL, start_new_session=True)
+        env={**os.environ, "FACTORY_WORKSPACE": tmp, "LM_STUDIO_HOST": LM_STUDIO}, stdout=subprocess.DEVNULL, start_new_session=True)
     timed_out = threading.Event()
     timer = None
     try:
@@ -217,7 +216,7 @@ def run_swarm(model: str, task: dict) -> dict:
 
         timer = threading.Timer(WORKER_TIMEOUT, stop)
         timer.start()
-        chat = {"session_id": "s-eval", "mode": mode, "model": f"ollama/{model}",
+        chat = {"session_id": "s-eval", "mode": mode, "model": model,
                 "messages": [{"role": "user", "content": task["prompt"] + SWARM_SUFFIX}]}
         with post("/api/chat", chat, WORKER_TIMEOUT + 120) as resp:
             events = [json.loads(line) for line in resp]
@@ -272,7 +271,7 @@ def summarize(path: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="huihui_ai/qwen3.5-abliterated:9b")
+    ap.add_argument("--model", default="huihui-qwen3.5-9b-abliterated")
     ap.add_argument("--conditions", default="baseline,factory", help="any of baseline, retry, factory, swarm")
     ap.add_argument("--runs", type=int, default=1, help="attempts per task and condition")
     ap.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-unset FACTORY_WORKSPACE OLLAMA_HOST  # never run the tests against a real private vault or Ollama
+unset FACTORY_WORKSPACE LM_STUDIO_HOST  # never run the tests against a real private vault or LM Studio
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MAIN_ROOT="$(dirname "$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir)")"
 SPAWN="$REPO_ROOT/swarm/spawn.sh"
 CLEANUP="$REPO_ROOT/swarm/cleanup.sh"
 
@@ -16,8 +17,8 @@ cd "$REPO_ROOT"
 TEST_WORKERS=(probe probe2 probe3 sbxtest modelight modeover modedef modeovr sweep)
 cleanup_test_artifacts() {
   for w in "${TEST_WORKERS[@]}"; do
-    if [[ -d "$REPO_ROOT/.worktrees/$w" ]]; then
-      git worktree remove -f "$REPO_ROOT/.worktrees/$w" 2>/dev/null || rm -rf "$REPO_ROOT/.worktrees/$w"
+    if [[ -d "$MAIN_ROOT/.worktrees/$w" ]]; then
+      git worktree remove -f "$MAIN_ROOT/.worktrees/$w" 2>/dev/null || rm -rf "$MAIN_ROOT/.worktrees/$w"
     fi
     git branch -D "worker/$w" 2>/dev/null || true
   done
@@ -43,7 +44,7 @@ bash "$SPAWN" "probe" --native --exec '
   git add ok.txt
   git -c user.name=Test -c user.email=test@example.com commit -q -m "worker test commit"
 '
-test -f "$REPO_ROOT/.worktrees/probe/ok.txt"
+test -f "$MAIN_ROOT/.worktrees/probe/ok.txt"
 git show-ref --verify --quiet refs/heads/worker/probe
 
 # 3. Duplicate worker name must fail cleanly without destroying existing worktree
@@ -51,7 +52,7 @@ if bash "$SPAWN" "probe" --native --exec "true" >/dev/null 2>&1; then
   echo "FAIL: duplicate worker name 'probe' was accepted"
   exit 1
 fi
-test -f "$REPO_ROOT/.worktrees/probe/ok.txt"
+test -f "$MAIN_ROOT/.worktrees/probe/ok.txt"
 
 # 4. Seatbelt blocks host writes, sensitive reads, sibling worktrees, .git/hooks & .git/config tampering, and scrubs env
 COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
@@ -76,7 +77,7 @@ GITHUB_TOKEN="ghp_FAKE_SECRET_SHOULD_NOT_LEAK" SSH_AUTH_SOCK="/tmp/fake.sock" \
       echo 'WROTE_GIT_CONFIG' >&2; exit 1
     fi
     # Cannot read sibling worktree
-    if cat \"$REPO_ROOT/.worktrees/probe/ok.txt\" 2>/dev/null; then
+    if cat \"$MAIN_ROOT/.worktrees/probe/ok.txt\" 2>/dev/null; then
       echo 'READ_SIBLING_WORKTREE' >&2; exit 1
     fi
     # Cannot read ~/.ssh if present
@@ -103,14 +104,14 @@ if bash "$SPAWN" "sbxtest" --exec "true" >/dev/null 2>&1; then
 fi
 
 # 7. cleanup.sh refuses dirty worktree by default, removes with --force, preserves branch
-printf "uncommitted\n" > "$REPO_ROOT/.worktrees/probe/dirty.txt"
+printf "uncommitted\n" > "$MAIN_ROOT/.worktrees/probe/dirty.txt"
 if bash "$CLEANUP" "probe" >/dev/null 2>&1; then
   echo "FAIL: cleanup.sh wiped dirty worktree without --force"
   exit 1
 fi
-test -f "$REPO_ROOT/.worktrees/probe/dirty.txt"
+test -f "$MAIN_ROOT/.worktrees/probe/dirty.txt"
 bash "$CLEANUP" "probe" --force >/dev/null
-if [[ -d "$REPO_ROOT/.worktrees/probe" ]]; then
+if [[ -d "$MAIN_ROOT/.worktrees/probe" ]]; then
   echo "FAIL: cleanup.sh --force did not remove .worktrees/probe"
   exit 1
 fi
@@ -122,26 +123,26 @@ if bash "$SPAWN" "modelight" --mode bogus --native --exec "true" >/dev/null 2>&1
   exit 1
 fi
 DEF_OUT="$(bash "$SPAWN" "modedef" --native --exec 'printf "%s|%s" "$FACTORY_MODE" "$FACTORY_MODEL"')"
-if [[ "$DEF_OUT" != "light|ollama/huihui_ai/qwen3.5-abliterated:9b" ]]; then
+if [[ "$DEF_OUT" != "light|huihui-qwen3.5-9b-abliterated" ]]; then
   echo "FAIL: default mode/model mismatch: got '$DEF_OUT'"
   exit 1
 fi
 LIGHT_OUT="$(bash "$SPAWN" "modelight" --mode light --native --exec 'printf "%s|%s" "$FACTORY_MODE" "$FACTORY_MODEL"')"
-if [[ "$LIGHT_OUT" != "light|ollama/huihui_ai/qwen3.5-abliterated:9b" ]]; then
+if [[ "$LIGHT_OUT" != "light|huihui-qwen3.5-9b-abliterated" ]]; then
   echo "FAIL: --mode light mismatch: got '$LIGHT_OUT'"
   exit 1
 fi
 OVER_OUT="$(bash "$SPAWN" "modeover" --mode overnight --native --exec 'printf "%s|%s" "$FACTORY_MODE" "$FACTORY_MODEL"')"
-if [[ "$OVER_OUT" != "overnight|ollama/huihui_ai/qwen3-coder-abliterated:30b" ]]; then
+if [[ "$OVER_OUT" != "overnight|gpt-oss-20b-abliterated" ]]; then
   echo "FAIL: --mode overnight mismatch: got '$OVER_OUT'"
   exit 1
 fi
-OVR_OUT="$(bash "$SPAWN" "modeovr" --mode overnight --model ollama/huihui_ai/gemma-4-abliterated:26b --native --exec 'printf "%s|%s" "$FACTORY_MODE" "$FACTORY_MODEL"')"
-if [[ "$OVR_OUT" != "overnight|ollama/huihui_ai/gemma-4-abliterated:26b" ]]; then
+OVR_OUT="$(bash "$SPAWN" "modeovr" --mode overnight --model gemma-4-26b --native --exec 'printf "%s|%s" "$FACTORY_MODE" "$FACTORY_MODEL"')"
+if [[ "$OVR_OUT" != "overnight|gemma-4-26b" ]]; then
   echo "FAIL: --model override mismatch: got '$OVR_OUT'"
   exit 1
 fi
-if bash "$SPAWN" "sbxtest" --model ollama/huihui_ai/gemma-4-abliterated:26b >/dev/null 2>&1; then
+if bash "$SPAWN" "sbxtest" --model gemma-4-26b >/dev/null 2>&1; then
   echo "FAIL: sbx mode accepted --model without --native"
   exit 1
 fi
@@ -165,8 +166,9 @@ fi
 FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/kaynes-factory-home.XXXXXX")"
 FW="$FAKE_HOME/framework"
 VAULT="$FAKE_HOME/vault"
-mkdir -p "$FAKE_HOME/.opencode/bin" "$FW"
+mkdir -p "$FAKE_HOME/.opencode/bin" "$FW/ui"
 cp -R "$REPO_ROOT/swarm" "$FW/swarm"
+cp "$REPO_ROOT/ui/config.py" "$FW/ui/config.py"
 git init -q -b main "$FW"
 git init -q -b main "$VAULT"
 git -C "$VAULT" config user.name "Test"
@@ -197,13 +199,13 @@ EOF
 SERVERS_PID=$!
 disown
 for _ in $(seq 100); do [[ -f "$FAKE_HOME/ports" ]] && break; sleep 0.1; done
-read -r OLLAMA_PORT OTHER_PORT < "$FAKE_HOME/ports"
-for port in "$OLLAMA_PORT" "$OTHER_PORT"; do
+read -r MODEL_PORT OTHER_PORT < "$FAKE_HOME/ports"
+for port in "$MODEL_PORT" "$OTHER_PORT"; do
   curl -s --noproxy '*' -m 5 "http://127.0.0.1:$port/" || { echo "FAIL: test server on port $port is not up"; exit 1; }
 done
 
 reach() { echo "curl -s --noproxy '*' -m 5 http://127.0.0.1:$1/ && echo $2=open || echo $2=blocked"; }
-PROBE="$(reach "$OLLAMA_PORT" ollama); $(reach "$OTHER_PORT" other); echo host=\$OLLAMA_HOST"
+PROBE="$(reach "$MODEL_PORT" lmstudio); $(reach "$OTHER_PORT" other); echo host=\$LM_STUDIO_HOST"
 printf 'import os\nos.system("""%s""")\n' "$PROBE" > "$FW/swarm/worker.py"
 printf '#!/bin/sh\n%s\n' "$PROBE" > "$FAKE_HOME/.opencode/bin/opencode"
 chmod +x "$FAKE_HOME/.opencode/bin/opencode"
@@ -212,23 +214,23 @@ fake_spawn() {
   HOME="$FAKE_HOME" FACTORY_WORKSPACE="$VAULT" PATH="$FAKE_HOME/.opencode/bin:$PATH" bash "$FW/swarm/spawn.sh" "$@" 2>&1
 }
 expect() {
-  if [[ "$2" != *"ollama=open"* || "$2" != *"other=$3"* || "$2" != *"host=$4"* ]]; then
-    echo "FAIL: $1 worker network rules (wanted ollama=open other=$3 host=$4); got: $2"
+  if [[ "$2" != *"lmstudio=open"* || "$2" != *"other=$3"* || "$2" != *"host=$4"* ]]; then
+    echo "FAIL: $1 worker network rules (wanted lmstudio=open other=$3 host=$4); got: $2"
     exit 1
   fi
 }
-HOST="127.0.0.1:$OLLAMA_PORT"
-expect "--exec" "$(OLLAMA_HOST="$HOST" fake_spawn netexec --native --exec "$PROBE")" blocked "$HOST"
-expect "--task" "$(OLLAMA_HOST="http://localhost:$OLLAMA_PORT" fake_spawn nettask --native --task "probe")" blocked "http://localhost:$OLLAMA_PORT"
-expect "interactive" "$(OLLAMA_HOST="$HOST" fake_spawn netopen --native)" open "$HOST"
+HOST="127.0.0.1:$MODEL_PORT"
+expect "--exec" "$(LM_STUDIO_HOST="$HOST" fake_spawn netexec --native --exec "$PROBE")" blocked "$HOST"
+expect "--task" "$(LM_STUDIO_HOST="http://localhost:$MODEL_PORT" fake_spawn nettask --native --task "probe")" blocked "http://localhost:$MODEL_PORT"
+expect "interactive" "$(LM_STUDIO_HOST="$HOST" fake_spawn netopen --native)" open "$HOST"
 OUT="$(fake_spawn netdefault --native --exec "$PROBE")"
-if [[ "$OUT" != *"ollama=blocked"*"other=blocked"*"host=127.0.0.1:11434"* ]]; then
-  echo "FAIL: without OLLAMA_HOST only port 11434 may be reachable; got: $OUT"
+if [[ "$OUT" != *"lmstudio=blocked"*"other=blocked"*"host=127.0.0.1:1234"* ]]; then
+  echo "FAIL: without LM_STUDIO_HOST only port 1234 may be reachable; got: $OUT"
   exit 1
 fi
-OUT="$(OLLAMA_HOST="example.com:$OTHER_PORT" fake_spawn netremote --native --exec "$PROBE")"
-if [[ "$OUT" != *"WARNING: OLLAMA_HOST"*"other=blocked"* ]]; then
-  echo "FAIL: a remote OLLAMA_HOST must warn and open no extra localhost port; got: $OUT"
+OUT="$(LM_STUDIO_HOST="example.com:$OTHER_PORT" fake_spawn netremote --native --exec "$PROBE")"
+if [[ "$OUT" != *"WARNING: LM_STUDIO_HOST"*"other=blocked"* ]]; then
+  echo "FAIL: a remote LM_STUDIO_HOST must warn and open no extra localhost port; got: $OUT"
   exit 1
 fi
 

@@ -136,7 +136,7 @@ const tests = {
     }
   },
 
-  async "the model list follows Ollama and keeps the user's choice (#56)"() {
+  async "the model list follows LM Studio and keeps the user's choice (#56)"() {
     const page = makePage({});
     await settle();
     const sel = page.$("model-select");

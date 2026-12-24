@@ -1,24 +1,18 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "ollama/huihui_ai/qwen3-coder-abliterated:30b",
+  "model": "lmstudio/huihui-qwen3.5-9b-abliterated",
   "provider": {
-    "ollama": {
+    "lmstudio": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Ollama (Local)",
+      "name": "LM Studio (Local)",
       "options": {
-        "baseURL": "http://localhost:11434/v1"
+        "baseURL": "http://127.0.0.1:1234/v1"
       },
       "models": {
-        "huihui_ai/qwen3-coder-abliterated:30b": {
-          "name": "Qwen3-Coder 30B Abliterated (Local)"
-        },
-        "huihui_ai/qwen3.5-abliterated:9b": {
+        "huihui-qwen3.5-9b-abliterated": {
           "name": "Qwen 3.5 9B Abliterated (Local)"
         },
-        "huihui_ai/gemma-4-abliterated:26b": {
-          "name": "Gemma 4 26B Abliterated (Local)"
-        },
-        "huihui_ai/gpt-oss-abliterated:20b": {
+        "gpt-oss-20b-abliterated": {
           "name": "GPT-OSS 20B Abliterated (Local)"
         }
       }

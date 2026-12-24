@@ -52,12 +52,39 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+FRAMEWORK_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+default_model() {
+  python3 - "$FRAMEWORK_ROOT/ui/config.py" "$1" <<'PY'
+import ast, sys
+path, key = sys.argv[1], sys.argv[2]
+try:
+    tree = ast.parse(open(path, encoding="utf-8").read())
+except OSError:
+    raise SystemExit(1)
+consts = {}
+for node in tree.body:
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        try:
+            consts[node.targets[0].id] = ast.literal_eval(node.value)
+        except ValueError:
+            pass
+for node in tree.body:
+    if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "DEFAULT_MODELS" for t in node.targets):
+        value = node.value
+        if isinstance(value, ast.Name):
+            value = consts.get(value.id)
+        elif isinstance(value, ast.Dict):
+            value = {ast.literal_eval(k): (ast.literal_eval(v) if isinstance(v, ast.Constant) else consts.get(getattr(v, "id", ""))) for k, v in zip(value.keys, value.values)}
+        print(value[key])
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
 case "$MODE" in
-  light)
-    DEFAULT_MODEL="ollama/huihui_ai/qwen3.5-abliterated:9b"
-    ;;
-  overnight)
-    DEFAULT_MODEL="ollama/huihui_ai/qwen3-coder-abliterated:30b"
+  light|overnight)
+    DEFAULT_MODEL="$(default_model "$MODE")" || { echo "ERROR: could not read DEFAULT_MODELS from $FRAMEWORK_ROOT/ui/config.py" >&2; exit 1; }
     ;;
   *)
     echo "ERROR: --mode must be 'light' or 'overnight' (got '$MODE')" >&2
@@ -88,7 +115,6 @@ fi
 
 MODEL="${MODEL:-$DEFAULT_MODEL}"
 
-FRAMEWORK_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_DIR="${FACTORY_WORKSPACE:-$FRAMEWORK_ROOT}"
 COMMON_DIR="$(git -C "$TARGET_DIR" rev-parse --path-format=absolute --git-common-dir)"
 MAIN_ROOT="$(dirname "$COMMON_DIR")"
@@ -153,17 +179,17 @@ if [[ -n "${FACTORY_SESSION_ID:-}" ]] && LC_ALL=C bash -c '[[ "$1" =~ ^[a-zA-Z0-
 fi
 touch "$BOARD_FILE"
 
-# Only a localhost Ollama is reachable from the jail, so take just the port from OLLAMA_HOST.
-OLLAMA_PORT=11434
-OLLAMA_RE='^(https?://)?(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])?(:([0-9]{1,5}))?(/.*)?$'
-if [[ "${OLLAMA_HOST:-}" =~ $OLLAMA_RE ]]; then
-  OLLAMA_PORT="${BASH_REMATCH[4]:-$OLLAMA_PORT}"
+# Only a localhost LM Studio is reachable from the jail, so take just the port from LM_STUDIO_HOST.
+LM_STUDIO_PORT=1234
+LM_STUDIO_RE='^(https?://)?(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])?(:([0-9]{1,5}))?(/.*)?$'
+if [[ "${LM_STUDIO_HOST:-}" =~ $LM_STUDIO_RE ]]; then
+  LM_STUDIO_PORT="${BASH_REMATCH[4]:-$LM_STUDIO_PORT}"
 else
-  echo "WARNING: OLLAMA_HOST '$OLLAMA_HOST' is not a localhost address; the sandbox may block it." >&2
+  echo "WARNING: LM_STUDIO_HOST '$LM_STUDIO_HOST' is not a localhost address; the sandbox may block it." >&2
 fi
 if [[ -n "$EXEC_CMD" || -n "$TASK_PROMPT" ]]; then
   # Keeps workers away from the Command Center API and any other local server, including ones they start themselves.
-  LOCAL_PORT="$OLLAMA_PORT"
+  LOCAL_PORT="$LM_STUDIO_PORT"
 else
   # Interactive OpenCode talks to its own private server on a random localhost port.
   LOCAL_PORT="*"
@@ -215,7 +241,7 @@ cat > "$PROFILE" <<EOF
   (subpath "$HOME_REAL/.config/opencode")
   (literal "$HOME_REAL/.gitconfig"))
 
-; 3. Restrict outbound network to localhost (Ollama only, or any port for interactive OpenCode), HTTP/HTTPS, and DNS
+; 3. Restrict outbound network to localhost (LM Studio only, or any port for interactive OpenCode), HTTP/HTTPS, and DNS
 (deny network-outbound)
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
@@ -228,10 +254,12 @@ cat > "$PROFILE" <<EOF
   (remote unix-socket (literal "/private/var/run/mDNSResponder")))
 EOF
 
+OC_MODEL="$MODEL"
+[[ "$OC_MODEL" == */* ]] || OC_MODEL="lmstudio/$OC_MODEL"
 if [[ -n "$TASK_PROMPT" ]]; then
-  OC_CONFIG="{\"model\":\"$MODEL\",\"plugins\":[]}"
+  OC_CONFIG="{\"model\":\"$OC_MODEL\",\"plugins\":[]}"
 else
-  OC_CONFIG="{\"model\":\"$MODEL\"}"
+  OC_CONFIG="{\"model\":\"$OC_MODEL\"}"
 fi
 
 CLEAN_ENV=(
@@ -249,7 +277,7 @@ CLEAN_ENV=(
   "GIT_CONFIG_KEY_0=commit.gpgsign"
   "GIT_CONFIG_VALUE_0=false"
   "OPENCODE_CONFIG_CONTENT=$OC_CONFIG"
-  "OLLAMA_HOST=${OLLAMA_HOST:-127.0.0.1:$OLLAMA_PORT}"
+  "LM_STUDIO_HOST=${LM_STUDIO_HOST:-127.0.0.1:$LM_STUDIO_PORT}"
   "FACTORY_MODE=$MODE"
   "FACTORY_MODEL=$MODEL"
   "FACTORY_WORKER=$WORKER"
