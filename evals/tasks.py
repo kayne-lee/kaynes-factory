@@ -755,4 +755,414 @@ class Loop:
 assert raises(ValueError, fetch_all, Loop())
 ''',
     ),
+    # Harder tasks that change existing code across multiple files.
+    dict(
+        id="fix_pricing",
+        prompt="`solution.py` and `catalog.py` already exist. Fix `total(items, member=False)` in solution.py without changing catalog.py. `items` is a list of `(name, qty)` pairs where qty must be a positive int (bool is not accepted as an int). Use `catalog.PRICES` (whole cents per unit); raise ValueError for an unknown item, a qty that is not an int (including bool), or qty <= 0. The subtotal is the sum of price * qty. If the total quantity is at least 10, apply the bulk discount as `(subtotal * 90 + 50) // 100`. If `member` is true, apply the member discount to that amount as `(amount * 95 + 50) // 100`. Use integer arithmetic only and return whole cents.\nExample: total([('apple', 2)]) == 240",
+        files={
+            "catalog.py": '''PRICES = {"apple": 120, "banana": 50, "cherry": 300, "date": 111}
+''',
+            "solution.py": '''import catalog
+
+_DISCOUNT = 0.9
+
+
+def total(items):
+    subtotal = 0
+    for name, qty in items:
+        subtotal += catalog.PRICES[name] * qty
+    return int(subtotal * _DISCOUNT) if len(items) >= 10 else subtotal
+''',
+        },
+        ref='''
+import catalog
+
+
+def total(items, member=False):
+    subtotal = 0
+    quantity = 0
+    for name, qty in items:
+        if name not in catalog.PRICES:
+            raise ValueError(f"unknown item: {name}")
+        if type(qty) is not int or qty <= 0:
+            raise ValueError(f"bad quantity: {qty}")
+        subtotal += catalog.PRICES[name] * qty
+        quantity += qty
+    if quantity >= 10:
+        subtotal = (subtotal * 90 + 50) // 100
+    if member:
+        subtotal = (subtotal * 95 + 50) // 100
+    return subtotal
+''',
+        tests='''
+assert total([]) == 0
+assert total([("apple", 2)]) == 240
+assert total([("banana", 1), ("cherry", 1)]) == 350
+assert total([("apple", 10)]) == 1080
+assert total([("date", 11)]) == 1099
+assert total([("date", 11)], member=True) == 1044
+assert total([("banana", 1)], member=True) == 48
+assert total([("date", 4)], member=True) == 422
+assert total([("apple", 9), ("banana", 1)]) == (1080 + 50) * 90 // 100
+assert raises(ValueError, total, [("mystery", 1)])
+assert raises(ValueError, total, [("apple", 0)])
+assert raises(ValueError, total, [("apple", -2)])
+assert raises(ValueError, total, [("apple", True)])
+''',
+    ),
+    dict(
+        id="fix_ttl_cache",
+        prompt="`solution.py` and `clock.py` already exist. Fix `TTLCache` in solution.py without changing clock.py. `TTLCache(capacity, ttl, clock)` stores at most `capacity` entries. `get(key)` returns the stored value and marks the key most recently used; return None if the key is missing or expired (`clock.now() - stored_at >= ttl`), removing expired entries when seen. `put(key, value)` stores or updates the key at `clock.now()`, marks it most recently used, and resets its expiry. Before inserting a new key at capacity, remove expired entries; if still full, evict the least recently used key. Updating an existing key never evicts another key. Capacity and ttl are positive.\nExample: from clock import Clock; clock = Clock(); cache = TTLCache(2, 10, clock); cache.put('a', 1); cache.get('a') == 1",
+        files={
+            "clock.py": '''class Clock:
+    def __init__(self, t=0.0):
+        self.t = t
+
+    def now(self):
+        return self.t
+
+    def advance(self, dt):
+        self.t += dt
+''',
+            "solution.py": '''class TTLCache:
+    def __init__(self, capacity, ttl, clock):
+        self.capacity = capacity
+        self.ttl = ttl
+        self.clock = clock
+        self.items = {}
+
+    def put(self, key, value):
+        if len(self.items) >= self.capacity:
+            self.items.pop(next(iter(self.items)))
+        self.items[key] = (value, self.clock.now())
+
+    def get(self, key):
+        entry = self.items.get(key)
+        return entry[0] if entry else None
+''',
+        },
+        ref='''
+from collections import OrderedDict
+
+
+class TTLCache:
+    def __init__(self, capacity, ttl, clock):
+        self.capacity = capacity
+        self.ttl = ttl
+        self.clock = clock
+        self.items = OrderedDict()
+
+    def _expired(self, entry):
+        return self.clock.now() - entry[1] >= self.ttl
+
+    def _purge(self):
+        for key in [k for k, entry in self.items.items() if self._expired(entry)]:
+            del self.items[key]
+
+    def get(self, key):
+        entry = self.items.get(key)
+        if entry is None:
+            return None
+        if self._expired(entry):
+            del self.items[key]
+            return None
+        self.items.move_to_end(key)
+        return entry[0]
+
+    def put(self, key, value):
+        if key in self.items and not self._expired(self.items[key]):
+            self.items[key] = (value, self.clock.now())
+            self.items.move_to_end(key)
+            return
+        self._purge()
+        if len(self.items) >= self.capacity:
+            self.items.popitem(last=False)
+        self.items[key] = (value, self.clock.now())
+''',
+        tests='''
+from clock import Clock
+clock = Clock()
+c = TTLCache(2, 10, clock)
+assert c.get("a") is None
+c.put("a", 1); c.put("b", 2)
+assert c.get("a") == 1
+c.put("c", 3)
+assert c.get("b") is None
+assert c.get("a") == 1 and c.get("c") == 3
+clock.advance(9)
+assert c.get("a") == 1
+clock.advance(1)
+assert c.get("a") is None
+c.put("a", 4)
+assert c.get("a") == 4
+c.put("a", 5)
+assert c.get("a") == 5
+clock = Clock()
+c = TTLCache(2, 10, clock)
+c.put("a", 1); c.put("b", 2)
+clock.advance(5)
+c.put("b", 20)
+clock.advance(5)
+assert c.get("a") is None
+c.put("c", 3)
+assert c.get("b") == 20 and c.get("c") == 3
+clock = Clock()
+c = TTLCache(1, 5, clock)
+c.put("x", 1)
+clock.advance(5)
+c.put("y", 2)
+assert c.get("x") is None and c.get("y") == 2
+''',
+    ),
+    dict(
+        id="fix_router",
+        prompt="`solution.py` and `matcher.py` already exist. Fix `Router` in solution.py without changing matcher.py. Routes are added with `add(method, pattern, handler)`; methods are compared case-insensitively. Split patterns and paths with `matcher.segments`, which drops empty segments. A pattern segment starting with ':' is a named parameter matching exactly one path segment; pass captured values as strings in a dict to the handler. Other pattern segments must match exactly. Raise ValueError from `add` for a ':' segment with an empty name or a duplicate parameter name. The first registered matching route wins. `dispatch(method, path)` calls `handler(params)` and returns its result, or raises KeyError when no route matches.\nExample: router = Router(); router.add('get', '/users/:id', lambda p: p); router.dispatch('GET', '/users/42/') == {'id': '42'}",
+        files={
+            "matcher.py": '''def segments(path):
+    """Split '/a/b/' into ['a', 'b']; '/' becomes []."""
+    return [part for part in path.split("/") if part]
+''',
+            "solution.py": '''from matcher import segments
+
+
+class Router:
+    def __init__(self):
+        self.routes = []
+
+    def add(self, method, pattern, handler):
+        self.routes.append((method, pattern, handler))
+
+    def dispatch(self, method, path):
+        for m, p, h in self.routes:
+            if m == method and p == path:
+                return h({})
+        raise KeyError(f"{method} {path}")
+''',
+        },
+        ref='''
+from matcher import segments
+
+
+class Router:
+    def __init__(self):
+        self.routes = []
+
+    def add(self, method, pattern, handler):
+        parts = segments(pattern)
+        names = set()
+        for part in parts:
+            if part.startswith(":"):
+                name = part[1:]
+                if not name:
+                    raise ValueError("empty parameter name")
+                if name in names:
+                    raise ValueError(f"duplicate parameter: {name}")
+                names.add(name)
+        self.routes.append((method.upper(), parts, handler))
+
+    def dispatch(self, method, path):
+        method = method.upper()
+        parts = segments(path)
+        for m, pattern, handler in self.routes:
+            if m != method or len(pattern) != len(parts):
+                continue
+            params = {}
+            for want, got in zip(pattern, parts):
+                if want.startswith(":"):
+                    params[want[1:]] = got
+                elif want != got:
+                    break
+            else:
+                return handler(params)
+        raise KeyError(f"{method} {path}")
+''',
+        tests='''
+r = Router()
+r.add("get", "/", lambda p: ("root", p))
+r.add("GET", "/users/:id", lambda p: p)
+r.add("post", "/users/:id/posts/:post", lambda p: p)
+r.add("get", "/users/me", lambda p: "me")
+assert r.dispatch("GET", "/") == ("root", {})
+assert r.dispatch("get", "/users/42") == {"id": "42"}
+assert r.dispatch("GET", "users/42/") == {"id": "42"}
+assert r.dispatch("POST", "/users/7/posts/9/") == {"id": "7", "post": "9"}
+assert r.dispatch("GET", "/users/me") == {"id": "me"}
+assert raises(KeyError, r.dispatch, "DELETE", "/users/1")
+assert raises(KeyError, r.dispatch, "GET", "/users/1/posts/2")
+r2 = Router()
+r2.add("get", "/items/:id", lambda p: ("first", p))
+r2.add("get", "/items/new", lambda p: ("second", p))
+assert r2.dispatch("GET", "/items/new") == ("first", {"id": "new"})
+r2.add("get", "/items/new", lambda p: ("third", p))
+assert r2.dispatch("GET", "/items/new") == ("first", {"id": "new"})
+r3 = Router()
+assert raises(ValueError, r3.add, "get", "/a/:/b", lambda p: p)
+assert raises(ValueError, r3.add, "get", "/a/:id/:id", lambda p: p)
+r3.add("get", "/a/:id", lambda p: p)
+assert raises(KeyError, r3.dispatch, "GET", "/a")
+''',
+    ),
+    dict(
+        id="fix_config_migration",
+        prompt="`solution.py` and `defaults.py` already exist. Implement `migrate(old)` in solution.py without changing defaults.py. `old` must be a dict or ValueError is raised. Return a new settings dict shaped like `defaults.DEFAULTS` (`name`, `limits`, `features`), starting from a deep copy of those defaults. Apply these keys over the defaults when present in `old`: `name`; `limits` (must be a dict with optional `workers` and `timeout` keys); and `features` (must be a dict of feature flags, merged over the default flags). Then apply legacy keys, which take precedence over the v2 keys above: `user_name` -> `name`, `max_workers` -> `limits['workers']`, and `timeout_seconds` -> `limits['timeout']`. `limits` and `features` use the same dict whether populated by v2 or legacy callers; unknown keys at every level are ignored. If `limits` or `features` is present but not a dict, raise ValueError. Validate the result: `name` is a non-empty string, `workers` and `timeout` are ints >= 1 (bools are invalid), and every feature value is a bool; raise ValueError otherwise. Never mutate `old` or `defaults.DEFAULTS`.\nExample: r = migrate({'user_name': 'Ada'}); r['name'] == 'Ada'",
+        files={
+            "defaults.py": '''DEFAULTS = {
+    "name": "anonymous",
+    "limits": {"workers": 2, "timeout": 60},
+    "features": {"cache": True, "retry": False},
+}
+''',
+            "solution.py": '''from defaults import DEFAULTS
+
+
+def migrate(old):
+    return dict(DEFAULTS)
+''',
+        },
+        ref='''
+import copy
+from defaults import DEFAULTS
+
+
+def migrate(old):
+    if not isinstance(old, dict):
+        raise ValueError("old must be a dict")
+    result = copy.deepcopy(DEFAULTS)
+    if "name" in old:
+        result["name"] = old["name"]
+    if "limits" in old:
+        if not isinstance(old["limits"], dict):
+            raise ValueError("limits must be a dict")
+        for key in ("workers", "timeout"):
+            if key in old["limits"]:
+                result["limits"][key] = old["limits"][key]
+    if "features" in old:
+        if not isinstance(old["features"], dict):
+            raise ValueError("features must be a dict")
+        for key in result["features"]:
+            if key in old["features"]:
+                result["features"][key] = old["features"][key]
+    if "user_name" in old:
+        result["name"] = old["user_name"]
+    if "max_workers" in old:
+        result["limits"]["workers"] = old["max_workers"]
+    if "timeout_seconds" in old:
+        result["limits"]["timeout"] = old["timeout_seconds"]
+    if not isinstance(result["name"], str) or not result["name"]:
+        raise ValueError("bad name")
+    for key in ("workers", "timeout"):
+        value = result["limits"][key]
+        if type(value) is not int or value < 1:
+            raise ValueError(f"bad {key}")
+    for value in result["features"].values():
+        if type(value) is not bool:
+            raise ValueError("bad feature")
+    return result
+''',
+        tests='''
+import defaults
+D = defaults.DEFAULTS
+assert migrate({}) == D
+assert migrate({}) == {"name": "anonymous", "limits": {"workers": 2, "timeout": 60},
+                       "features": {"cache": True, "retry": False}}
+assert migrate({"user_name": "Ada", "max_workers": 4, "timeout_seconds": 30,
+                "features": {"retry": True}}) == {
+    "name": "Ada", "limits": {"workers": 4, "timeout": 30},
+    "features": {"cache": True, "retry": True}}
+assert migrate({"name": "V2", "limits": {"workers": 5, "timeout": 90},
+                "features": {"cache": False}, "user_name": "Legacy", "max_workers": 7}) == {
+    "name": "Legacy", "limits": {"workers": 7, "timeout": 90},
+    "features": {"cache": False, "retry": False}}
+assert migrate({"bogus": 1, "limits": {"bogus": 9, "workers": 3}, "features": {"bogus": True}}) == {
+    "name": "anonymous", "limits": {"workers": 3, "timeout": 60},
+    "features": {"cache": True, "retry": False}}
+old = {"limits": {"workers": 3}, "features": {"retry": True}}
+r = migrate(old)
+r["limits"]["workers"] = 99
+r["features"]["cache"] = False
+assert old == {"limits": {"workers": 3}, "features": {"retry": True}}
+assert D["limits"]["workers"] == 2 and D["features"]["cache"] is True
+for bad in [None, [], "x"]:
+    assert raises(ValueError, migrate, bad)
+for bad in [{"name": ""}, {"name": 3}, {"max_workers": 0}, {"max_workers": True},
+            {"max_workers": "3"}, {"timeout_seconds": -1}, {"timeout_seconds": 1.5},
+            {"limits": 5}, {"features": []}, {"features": {"cache": 1}},
+            {"limits": {"workers": 0}}]:
+    assert raises(ValueError, migrate, bad), bad
+''',
+    ),
+    dict(
+        id="fix_dijkstra",
+        prompt="`solution.py` and `graph.py` already exist. Fix `shortest_path(edges, start, end)` in solution.py without changing graph.py. `edges` is a list of `(a, b, weight)` directed edges between string nodes with non-negative numeric weights. Build the graph with `graph.adjacency`. Return `(total_cost, path)` where path is the list of nodes from start to end, or None if end is unreachable. Raise ValueError if any weight is negative. When two paths share the minimum cost, return the lexicographically smallest node sequence. `start == end` returns `(0, [start])`. Duplicate edges are allowed.\nExample: shortest_path([('a', 'b', 3), ('a', 'c', 1), ('c', 'b', 1)], 'a', 'b') == (2, ['a', 'c', 'b'])",
+        files={
+            "graph.py": '''def adjacency(edges):
+    """Return {node: [(neighbor, weight), ...]} preserving input order."""
+    out = {}
+    for a, b, w in edges:
+        out.setdefault(a, []).append((b, w))
+        out.setdefault(b, [])
+    return out
+''',
+            "solution.py": '''from collections import deque
+from graph import adjacency
+
+
+def shortest_path(edges, start, end):
+    adj = adjacency(edges)
+    q = deque([(start, [start])])
+    seen = {start}
+    while q:
+        node, path = q.popleft()
+        if node == end:
+            return len(path) - 1, path
+        for nxt, weight in adj.get(node, []):
+            if nxt not in seen:
+                seen.add(nxt)
+                q.append((nxt, path + [nxt]))
+    return None
+''',
+        },
+        ref='''
+import heapq
+from graph import adjacency
+
+
+def shortest_path(edges, start, end):
+    for _, _, weight in edges:
+        if weight < 0:
+            raise ValueError("negative weight")
+    adj = adjacency(edges)
+    if start == end:
+        return 0, [start]
+    best = {start: (0, [start])}
+    heap = [(0, [start])]
+    while heap:
+        cost, path = heapq.heappop(heap)
+        node = path[-1]
+        if best.get(node) != (cost, path):
+            continue
+        if node == end:
+            return cost, path
+        for nxt, weight in adj.get(node, []):
+            candidate = (cost + weight, path + [nxt])
+            if nxt not in best or candidate < best[nxt]:
+                best[nxt] = candidate
+                heapq.heappush(heap, candidate)
+    return None
+''',
+        tests='''
+assert shortest_path([], "a", "a") == (0, ["a"])
+assert shortest_path([], "a", "b") is None
+assert shortest_path([("a", "b", 5)], "a", "b") == (5, ["a", "b"])
+assert shortest_path([("a", "b", 3), ("a", "c", 1), ("c", "b", 1)], "a", "b") == (2, ["a", "c", "b"])
+assert shortest_path([("a", "b", 2), ("a", "b", 2), ("a", "c", 1)], "a", "b") == (2, ["a", "b"])
+assert shortest_path([("a", "b", 2), ("a", "c", 1), ("c", "b", 1)], "b", "a") is None
+assert shortest_path([("a", "b", 4), ("a", "c", 1), ("c", "d", 1), ("d", "b", 1)], "a", "b") == (3, ["a", "c", "d", "b"])
+assert shortest_path([("a", "b", 1), ("a", "c", 1), ("b", "d", 1), ("c", "d", 1)], "a", "d") == (2, ["a", "b", "d"])
+assert shortest_path([("a", "b", 0), ("b", "c", 0)], "a", "c") == (0, ["a", "b", "c"])
+assert shortest_path([("a", "b", 5), ("a", "b", 2)], "a", "b") == (2, ["a", "b"])
+assert shortest_path([("a", "b", 1.5), ("b", "c", 2.5)], "a", "c") == (4.0, ["a", "b", "c"])
+assert raises(ValueError, shortest_path, [("a", "b", -1)], "a", "b")
+''',
+    ),
 ]

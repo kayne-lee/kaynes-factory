@@ -79,13 +79,45 @@ python3 tests/test_swarm.py
 
 ## Evals
 
-`evals/` runs one Factory worker on 23 coding tasks graded by hidden tests, and compares it with the same local model used without tools: once (`baseline`), or with retries in the same time budget (`retry`). Those measure the worker loop only. The `swarm` condition runs the whole product: the Orchestrator plans, spawns workers and merges their branches.
+`evals/` runs 28 coding tasks graded by hidden tests. Some tasks edit existing `solution.py` starter code in multi-module starter projects (helper modules are read-only and `solution.py` is the graded output). Four conditions are compared:
+
+- `baseline`: one local-model chat call with no tools.
+- `retry`: the same one-shot call, retried up to 6 times within the same 1200s `WORKER_TIMEOUT` budget as a Factory worker, feeding back errors from the example printed in the prompt. This shows whether tools help beyond extra attempts. Rows record `time_budget`/`max_attempts`, and `--summary` prints the retry budget explicitly.
+- `factory`: one Factory worker (`swarm/worker.py`) in a jailed temp repo.
+- `swarm`: the whole product (Orchestrator, jailed workers and merge) on a throwaway workspace; default models only.
+
+Each task and condition runs `--repeat N` times, default 3; use `--repeat 1` for a quick smoke run (`--runs` is accepted as an alias). Results JSONL rows carry a per-repeat index, and rerunning the same command resumes by `(task, condition, repeat)` so a single repeat never marks the others done. `--summary` reports per-condition sample size, pass rate, per-repeat spread and per-task min/mean/max pass fractions, mean seconds, timeouts and time budget.
 
 ```bash
-# Takes many hours on a 9B model. Rerun the same command to resume.
-python3 evals/run.py --conditions baseline,retry,factory --runs 3 --out evals/results/qwen3.5-9b.jsonl
-python3 evals/run.py --summary evals/results/qwen3.5-9b.jsonl
+# 9B model, all four conditions, 3 repeats per task. Takes many hours; rerun the same command to resume.
+python3 evals/run.py --model huihui_ai/qwen3.5-abliterated:9b \
+  --conditions baseline,retry,factory,swarm --repeat 3 \
+  --out evals/results/qwen3.5-abliterated-9b.jsonl
+python3 evals/run.py --summary evals/results/qwen3.5-abliterated-9b.jsonl
+
+# 30B overnight model, same conditions and repeats
+python3 evals/run.py --model huihui_ai/qwen3-coder-abliterated:30b \
+  --conditions baseline,retry,factory,swarm --repeat 3 \
+  --out evals/results/qwen3-coder-abliterated-30b.jsonl
+python3 evals/run.py --summary evals/results/qwen3-coder-abliterated-30b.jsonl
 ```
+
+### Results
+
+No model-run results are recorded yet: Ollama was not running locally and the model transport is being migrated to LM Studio. Only the model-free self-checks (`bash tests/test_evals.sh`) have been run. Fill rows only from actual `--summary` output of the commands above.
+
+| Model | Condition | Sample size (tasks x repeats) | Pass rate | Spread | Mean seconds |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 9B (`huihui_ai/qwen3.5-abliterated:9b`) | `baseline` | pending (28 x 3) | pending | pending | pending |
+| 9B (`huihui_ai/qwen3.5-abliterated:9b`) | `retry` (1200s budget, up to 6 tries) | pending (28 x 3) | pending | pending | pending |
+| 9B (`huihui_ai/qwen3.5-abliterated:9b`) | `factory` | pending (28 x 3) | pending | pending | pending |
+| 9B (`huihui_ai/qwen3.5-abliterated:9b`) | `swarm` | pending (28 x 3) | pending | pending | pending |
+| 30B (`huihui_ai/qwen3-coder-abliterated:30b`) | `baseline` | pending (28 x 3) | pending | pending | pending |
+| 30B (`huihui_ai/qwen3-coder-abliterated:30b`) | `retry` (1200s budget, up to 6 tries) | pending (28 x 3) | pending | pending | pending |
+| 30B (`huihui_ai/qwen3-coder-abliterated:30b`) | `factory` | pending (28 x 3) | pending | pending | pending |
+| 30B (`huihui_ai/qwen3-coder-abliterated:30b`) | `swarm` | pending (28 x 3) | pending | pending | pending |
+
+Still needed: real 9B and 30B runs for all four conditions with `--repeat 3` (84 samples per model/condition pair) to replace the pending cells with measured pass rates, spread and mean seconds.
 
 ## License
 
