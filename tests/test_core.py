@@ -411,6 +411,12 @@ class SavedChats(Base):
             saved = sessions.save_disk_session({"id": "s-1", "messages": msgs})["messages"]
             self.assertEqual((len(saved), saved[0]["content"], saved[-1]["content"]), (kept, "m0", f"m{total - 1}"))
 
+    def test_saving_messages_clears_a_stale_running_flag(self):
+        sessions.save_disk_session({"id": "s-1", "messages": [{"role": "user", "content": "hi"}]})
+        sessions.save_run("s-1", [{"role": "user", "content": "hi"}], True)
+        self.assertTrue(sessions.save_disk_session({"id": "s-1"})["running"])
+        self.assertFalse(sessions.save_disk_session({"id": "s-1", "messages": []})["running"])
+
 
 class UiServer(Base):
     def get(self, path):
@@ -804,6 +810,18 @@ class LongRuns(RunBase):
         self.assertLess(orchestrator._chars(convo), orchestrator.COMPACT_AT_CHARS)
         self.assertTrue(convo[1]["content"].startswith("goal"))
         self.assertIn("No summary", convo[2]["content"])
+
+    async def test_compaction_fits_with_attached_file_and_long_goal(self):
+        convo = [
+            {"role": "system", "content": "sys\nAttached session file (big.txt):\n\n" + "x" * 32000},
+            {"role": "user", "content": "goal " + "g" * 20000},
+            *[{"role": "assistant", "content": f"step {i} " + "z" * 10000} for i in range(3)],
+            {"role": "user", "content": "request " + "r" * 20000},
+        ]
+        with mock.patch.object(orchestrator, "summarize", return_value="a summary"):
+            await orchestrator._compact_context(convo, convo[-1], "m")
+        self.assertLessEqual(orchestrator._chars(convo), orchestrator.COMPACT_AT_CHARS)
+        self.assertIn("a summary", json.dumps(convo))
 
 
 if __name__ == "__main__":
