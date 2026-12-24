@@ -2,18 +2,20 @@
 """Hidden-test benchmark: the Factory worker loop vs. the same local model without it.
 
   python3 evals/run.py --check                 # self-check: reference solutions pass their hidden tests
-  python3 evals/run.py --model huihui_ai/qwen3.5-abliterated:9b
+  python3 evals/run.py --conditions baseline,retry,factory --repeat 3
   python3 evals/run.py --summary evals/results/<file>.jsonl
 
 `baseline`: one Ollama chat call, no tools; the code block in the reply becomes solution.py.
-`retry`:    the same calls with the worker's time budget: up to 6 tries, fed the errors from the
-            example printed in the prompt. Shows whether tools help beyond extra attempts.
+`retry`:    the same calls with the worker's time budget (WORKER_TIMEOUT, 1200s) and up to
+            RETRY_TRIES (6) tries, fed the errors from the example printed in the prompt.
+            Shows whether tools help beyond extra attempts.
 `factory`:  swarm/worker.py (the real Factory worker, tool loop with run_shell/write_file)
             in a fresh git repo under a Seatbelt jail that cannot read $HOME or this repo (so no
             peeking at evals/tasks.py) and can write only its own temp dir.
 `swarm`:    the whole product: ui/server.py on a throwaway workspace, where the Orchestrator plans,
             spawns jailed workers and merges their branches. Default models only.
-Hidden tests are then run, also inside the jail, against solution.py.
+Hidden tests are then run, also inside the jail, against solution.py. Each task and condition is
+repeated --repeat times (default 3); rows carry a `repeat` index and resume respects it.
 """
 
 import argparse
@@ -40,6 +42,7 @@ PY = "/usr/bin/python3"  # system python lives outside $HOME, so it still runs i
 OLLAMA = "127.0.0.1:11434"
 SUFFIX = "\n\nWrite the complete implementation to `solution.py` in the current directory. Python 3.9, standard library only."
 WORKER_TIMEOUT = 1200  # seconds per factory attempt; whatever solution.py exists then is still graded
+RETRY_TRIES = 6  # maximum retry-baseline attempts inside the same WORKER_TIMEOUT budget
 BASELINE_SYSTEM = "You are an expert Python programmer. Reply with the complete contents of solution.py in a single ```python code block."
 
 
@@ -144,7 +147,7 @@ def run_retry(model: str, task: dict) -> dict:
     """Same time budget as the worker, no tools: run the prompt's own example and feed errors back."""
     deadline = time.monotonic() + WORKER_TIMEOUT
     messages, log, code, tries, timed_out = first_messages(task), [], "", 0, False
-    while tries < 6:
+    while tries < RETRY_TRIES:
         tries += 1
         try:
             code, text, reply = ask(model, messages, max(1, deadline - time.monotonic()))
@@ -157,7 +160,8 @@ def run_retry(model: str, task: dict) -> dict:
             break
         messages = first_messages(task) + [{"role": "assistant", "content": text},
                                            {"role": "user", "content": f"The example fails:\n{err}\nReply with the corrected solution.py."}]
-    return {"solution": code, "tool_calls": tries, "timed_out": timed_out, "log": "\n\n".join(log)}
+    return {"solution": code, "tool_calls": tries, "timed_out": timed_out, "log": "\n\n".join(log),
+            "time_budget": WORKER_TIMEOUT, "max_attempts": RETRY_TRIES}
 
 
 def run_factory(model: str, task: dict) -> dict:
@@ -168,7 +172,8 @@ def run_factory(model: str, task: dict) -> dict:
         code, out = run_jailed(tmp, [PY, "-u", WORKER, model, task["prompt"] + SUFFIX], WORKER_TIMEOUT)
         path = os.path.join(tmp, "solution.py")
         src = open(path).read() if os.path.exists(path) else ""
-        return {"solution": src, "tool_calls": out.count("\n[Tool] "), "timed_out": code is None, "log": out}
+        return {"solution": src, "tool_calls": out.count("\n[Tool] "), "timed_out": code is None,
+                "log": out, "time_budget": WORKER_TIMEOUT}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -246,35 +251,72 @@ def run_swarm(model: str, task: dict) -> dict:
 CONDITIONS = {"baseline": run_baseline, "retry": run_retry, "factory": run_factory, "swarm": run_swarm}
 
 
+def repeat_of(row: dict) -> int:
+    """Repeat index for new rows (`repeat`) and older rows (`run`)."""
+    return row.get("repeat", row.get("run", 1))
+
+
+def load_done(path: str) -> set:
+    """Completed (task, condition, repeat) keys. A single repeat does not mark the others done."""
+    if not os.path.exists(path):
+        return set()
+    return {(r["task"], r["condition"], repeat_of(r)) for r in map(json.loads, open(path))}
+
+
 def summarize(path: str) -> None:
     rows = [json.loads(line) for line in open(path)]
-    print(f"\n{path}  ({len({r['task'] for r in rows})} tasks)")
-    print(f"{'condition':<10} {'pass@1':>12} {'mean s':>8} {'mean tools':>11} {'timeouts':>9}")
+    tasks = sorted({r["task"] for r in rows})
+    repeats = sorted({repeat_of(r) for r in rows})
+    print(f"\n{path}  ({len(tasks)} tasks, {len(repeats)} repeat(s), {len(rows)} rows)")
+    print(f"{'condition':<10} {'sample':>6} {'pass rate':>10} {'repeat spread':>15} "
+          f"{'tasks min/mean/max':>19} {'mean s':>7} {'tools':>6} {'timeouts':>8} {'budget':>8}")
     for cond in CONDITIONS:
         rs = [r for r in rows if r["condition"] == cond]
-        if rs:
-            p = sum(r["passed"] for r in rs)
-            print(f"{cond:<10} {p:>3}/{len(rs):<3}{100*p/len(rs):>5.0f}% "
-                  f"{sum(r['seconds'] for r in rs)/len(rs):>8.0f} {sum(r['tool_calls'] for r in rs)/len(rs):>11.1f} "
-                  f"{sum(r.get('timed_out', False) for r in rs):>9}")
-            runs = {}
-            for r in rs:
-                runs.setdefault(r.get("run", 1), []).append(r["passed"])
-            if len(runs) > 1:
-                rates = [100 * sum(v) / len(v) for v in runs.values()]
-                print(f"{'':<10} per run: {min(rates):.0f}% to {max(rates):.0f}% over {len(rates)} runs")
+        if not rs:
+            continue
+        n = len(rs)
+        passed = sum(bool(r["passed"]) for r in rs)
+        by_repeat = {}
+        for r in rs:
+            by_repeat.setdefault(repeat_of(r), []).append(bool(r["passed"]))
+        if len(by_repeat) > 1:
+            rates = [100 * sum(v) / len(v) for _, v in sorted(by_repeat.items())]
+            spread = f"{min(rates):.0f}%-{max(rates):.0f}%"
+        else:
+            spread = "-"
+        per_task = []
+        for t in tasks:
+            trs = [r for r in rs if r["task"] == t]
+            if trs:
+                per_task.append(sum(bool(r["passed"]) for r in trs) / len(trs))
+        task_spread = f"{min(per_task):.1f}/{sum(per_task)/len(per_task):.1f}/{max(per_task):.1f}"
+        budgets = sorted({r["time_budget"] for r in rs if r.get("time_budget") is not None})
+        budget = ",".join(f"{b:.0f}s" for b in budgets) if budgets else "-"
+        print(f"{cond:<10} {n:>6} {passed:>3}/{n:<3}{100*passed/n:>4.0f}% {spread:>15} "
+              f"{task_spread:>19} {sum(r['seconds'] for r in rs)/n:>7.0f} "
+              f"{sum(r['tool_calls'] for r in rs)/n:>6.1f} "
+              f"{sum(r.get('timed_out', False) for r in rs):>8} {budget:>8}")
+        if cond == "retry":
+            attempts = max((r.get("max_attempts") or 0) for r in rs)
+            print(f"{'':<10} retry: budget {budget} wall clock, up to {attempts} attempt(s)")
     by = {}
     for r in rows:
-        by.setdefault(r["task"], {}).setdefault(r["condition"], []).append(r["passed"])
-    for t, c in by.items():
-        print(f"  {t:<18} " + "  ".join(f"{k} {sum(v)}/{len(v)}" for k, v in c.items()))
+        by.setdefault(r["task"], {}).setdefault(r["condition"], []).append(bool(r["passed"]))
+    for t in tasks:
+        parts = []
+        for cond in CONDITIONS:
+            if cond in by.get(t, {}):
+                vals = by[t][cond]
+                parts.append(f"{cond} {sum(vals)}/{len(vals)}")
+        print(f"  {t:<22} " + "  ".join(parts))
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="huihui_ai/qwen3.5-abliterated:9b")
     ap.add_argument("--conditions", default="baseline,factory", help="any of baseline, retry, factory, swarm")
-    ap.add_argument("--runs", type=int, default=1, help="attempts per task and condition")
+    ap.add_argument("--repeat", "--runs", dest="repeat", type=int, default=3,
+                    help="attempts per task and condition (default 3; use 1 for a quick run)")
     ap.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     ap.add_argument("--out", default="")
     ap.add_argument("--check", action="store_true")
@@ -314,31 +356,36 @@ def main() -> int:
     out = a.out or os.path.join(ROOT, "evals", "results",
                                 f"{a.model.replace('/', '_').replace(':', '-')}-{time.strftime('%Y%m%d-%H%M')}.jsonl")
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    done = set()
-    if os.path.exists(out):  # resume an interrupted run
-        done = {(r["task"], r["condition"], r.get("run", 1)) for r in map(json.loads, open(out))}
-    for t, run in [(t, run) for run in range(1, a.runs + 1) for t in tasks]:
-        for cond in a.conditions.split(","):
-            if (t["id"], cond, run) in done:
-                continue
-            t0 = time.monotonic()
-            try:
-                res = CONDITIONS[cond](a.model, t)
-            except Exception as exc:  # a crashed attempt counts as a fail, not an aborted run
-                res = {"solution": "", "tool_calls": 0, "error": str(exc)}
-            log_dir = os.path.join(ROOT, "evals", "logs", os.path.basename(out).removesuffix(".jsonl"))
-            os.makedirs(log_dir, exist_ok=True)
-            with open(os.path.join(log_dir, f"{t['id']}-{cond}-{run}.log"), "w") as f:
-                f.write(res.get("log", "") + "\n\n=== solution.py ===\n" + res["solution"])
-            seconds = round(time.monotonic() - t0, 1)
-            passed, err = grade(res["solution"], t["tests"], files=t.get("files", {}))
-            row = {"task": t["id"], "condition": cond, "run": run, "model": a.model, "passed": passed,
-                   "seconds": seconds, "tool_calls": res["tool_calls"],
-                   "timed_out": res.get("timed_out", False),
-                   "error": res.get("error") or ("" if passed else err)}
-            with open(out, "a") as f:
-                f.write(json.dumps(row) + "\n")
-            print(f"{t['id']:<18} {cond:<9} {'PASS' if passed else 'fail'}  {row['seconds']}s  tools={row['tool_calls']}", flush=True)
+    if a.repeat < 1:
+        ap.error("--repeat must be at least 1")
+    done = load_done(out)  # resume an interrupted run, one (task, condition, repeat) at a time
+    for repeat in range(1, a.repeat + 1):
+        for t in tasks:
+            for cond in a.conditions.split(","):
+                if (t["id"], cond, repeat) in done:
+                    continue
+                t0 = time.monotonic()
+                try:
+                    res = CONDITIONS[cond](a.model, t)
+                except Exception as exc:  # a crashed attempt counts as a fail, not an aborted run
+                    res = {"solution": "", "tool_calls": 0, "error": str(exc)}
+                log_dir = os.path.join(ROOT, "evals", "logs", os.path.basename(out).removesuffix(".jsonl"))
+                os.makedirs(log_dir, exist_ok=True)
+                with open(os.path.join(log_dir, f"{t['id']}-{cond}-{repeat}.log"), "w") as f:
+                    f.write(res.get("log", "") + "\n\n=== solution.py ===\n" + res["solution"])
+                seconds = round(time.monotonic() - t0, 1)
+                passed, err = grade(res["solution"], t["tests"], files=t.get("files", {}))
+                row = {"task": t["id"], "condition": cond, "repeat": repeat, "run": repeat,
+                       "model": a.model, "passed": passed, "seconds": seconds,
+                       "tool_calls": res["tool_calls"],
+                       "timed_out": res.get("timed_out", False),
+                       "time_budget": res.get("time_budget", WORKER_TIMEOUT if cond in ("retry", "factory") else None),
+                       "max_attempts": res.get("max_attempts", RETRY_TRIES if cond == "retry" else None),
+                       "error": res.get("error") or ("" if passed else err)}
+                with open(out, "a") as f:
+                    f.write(json.dumps(row) + "\n")
+                print(f"{t['id']:<18} {cond:<9} r{repeat} {'PASS' if passed else 'fail'}  "
+                      f"{row['seconds']}s  tools={row['tool_calls']}", flush=True)
     summarize(out)
     return 0
 
