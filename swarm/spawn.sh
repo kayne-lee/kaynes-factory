@@ -255,7 +255,7 @@ cat > "$PROFILE" <<EOF
 EOF
 
 OC_MODEL="$MODEL"
-[[ "$OC_MODEL" == */* ]] || OC_MODEL="lmstudio/$OC_MODEL"
+[[ "$OC_MODEL" == lmstudio/* ]] || OC_MODEL="lmstudio/$OC_MODEL"
 if [[ -n "$TASK_PROMPT" ]]; then
   OC_CONFIG="{\"model\":\"$OC_MODEL\",\"plugins\":[]}"
 else
@@ -281,6 +281,7 @@ CLEAN_ENV=(
   "FACTORY_MODE=$MODE"
   "FACTORY_MODEL=$MODEL"
   "FACTORY_WORKER=$WORKER"
+  "FACTORY_CONTEXT_TOKENS=${FACTORY_CONTEXT_TOKENS:-8192}"
   "FACTORY_BOARD=$BOARD_FILE"
   "FACTORY_SESSION_ID=${FACTORY_SESSION_ID:-}"
 )

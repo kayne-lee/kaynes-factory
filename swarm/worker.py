@@ -34,8 +34,9 @@ WORKTREE_ROOT = os.path.realpath(os.getcwd())
 BOARD_PATH = os.environ.get("FACTORY_BOARD", "")
 WORKER_NAME = os.environ.get("FACTORY_WORKER", "worker")
 SESSION_ID = os.environ.get("FACTORY_SESSION_ID", "")
-# shortcut: assumes 3 characters per token and leaves about 4k tokens for the reply; use real token counts if that proves off.
-MAX_CONTEXT_CHARS = 36_000
+CONTEXT_TOKENS = int(os.environ.get("FACTORY_CONTEXT_TOKENS", "8192") or "8192")
+# shortcut: assumes 3 characters per token and leaves room for tool schemas and the reply inside LM Studio's default 8192 context.
+MAX_CONTEXT_CHARS = int(CONTEXT_TOKENS * 0.45 * 3)
 READ_LIMIT = 24 * 1024
 SHELL_TIMEOUT = 60
 COMMAND_GROUPS: set = set()
@@ -502,6 +503,23 @@ def main() -> int:
                     tool_calls = [entry for _, entry in sorted(tool_by_index.items())]
                 succeeded = True
                 break
+            except urllib.error.HTTPError as exc:
+                try:
+                    detail = exc.read().decode("utf-8", "replace")[:400]
+                except Exception:
+                    detail = str(exc)
+                if exc.code == 400 and "context" in detail.lower():
+                    print(
+                        f"\n[Worker error: LM Studio rejected the request: {detail} "
+                        "Raise the loaded model's context length (for example with lms load) or shorten the task]",
+                        flush=True,
+                    )
+                    checkpoint_worktree("context limit")
+                    return 1
+                last_err = f"HTTP {exc.code}: {detail or exc.reason}"
+                wait_s = 3 * (2 ** attempt)
+                print(f"\n[Model error ({attempt + 1}/4): {last_err}. Retrying in {wait_s}s...]", flush=True)
+                time.sleep(wait_s)
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 last_err = str(exc)
                 wait_s = 3 * (2 ** attempt)

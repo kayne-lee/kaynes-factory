@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
 from config import (
+    CONTEXT_TOKENS,
     DEFAULT_LIGHT_MODEL,
     LM_STUDIO_URL,
     MAX_CHAT_BYTES,
@@ -44,8 +45,9 @@ from sessions import (
 )
 import workers as wk
 
-NUM_CTX = 32768
-COMPACT_AT_CHARS = int(NUM_CTX * 0.7 * 3)  # about 3 characters per token, with room left for tools and the reply
+NUM_CTX = CONTEXT_TOKENS
+# Leave room for the tool schemas and the reply inside LM Studio's default loaded context.
+COMPACT_AT_CHARS = int(NUM_CTX * 0.45 * 3)  # about 3 characters per token
 MAX_STALLS = 8
 
 ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
@@ -216,6 +218,8 @@ async def generate_intake_questions(body: dict[str, Any]) -> dict[str, Any]:
                         },
                         {"role": "user", "content": prompt[:3000]},
                     ],
+                    "max_tokens": 1024,
+                    "response_format": {"type": "json_object"},
                 },
             )
             if resp.status_code == 200:
@@ -559,10 +563,11 @@ def _cut_middle(text: str, limit: int) -> str:
 async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any], model: str) -> None:
     """Shrink convo in place: keep the system prompt, goal, current request and newest steps, and summarize the rest."""
     pinned = [convo[0], convo[1], request]
+    pin_limit = min(16_000, max(1000, COMPACT_AT_CHARS // 3))
     for m in pinned[1:]:
-        m["content"] = _cut_middle(m["content"], 16_000)
+        m["content"] = _cut_middle(m["content"], pin_limit)
     body = [m for m in convo if not any(m is p for p in pinned)]
-    budget = max(12_000, COMPACT_AT_CHARS // 2 - _chars(pinned))
+    budget = max(1000, int((COMPACT_AT_CHARS - _chars(pinned)) * 0.75))
     cut = len(body)
     for i in range(len(body) - 1, -1, -1):
         if body[i]["role"] == "tool":
@@ -573,7 +578,7 @@ async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any],
     older, recent = body[:cut], body[cut:]
     if _chars(recent) > budget:
         for m in recent:
-            m["content"] = _cut_middle(m["content"], budget // len(recent))
+            m["content"] = _cut_middle(m["content"], max(1, budget // len(recent)))
     if not older:
         return
     try:
@@ -589,8 +594,13 @@ async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any],
     except (httpx.HTTPError, ValueError):
         summary = "(No summary is available. Use list_files, read_board and list_workers to see what is done.)"
     keep = {id(m) for m in (request, *recent)}
-    note = {"role": "user", "content": f"[System] Summary of the earlier steps in this run:\n{summary[:8000]}"}
+    summary_limit = max(0, COMPACT_AT_CHARS - _chars(pinned) - _chars(recent) - 200)
+    note = {"role": "user", "content": f"[System] Summary of the earlier steps in this run:\n{summary[:min(8000, summary_limit)]}"}
     convo[:] = [convo[0], convo[1], note, *(m for m in convo[2:] if id(m) in keep)]
+
+
+def _context_limit_error(status: int, text: str) -> bool:
+    return status == 400 and "context" in text.lower()
 
 
 async def _orchestrate(
@@ -599,15 +609,13 @@ async def _orchestrate(
     """Yield the run's events. The last one is the model's final status or an error."""
     request = convo[-1]
     stalls = 0  # token-limit stops since the last step that worked
-    used_tokens = 0
     timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         while True:
             # Make room before the prompt gets too long for the model's context window.
-            if used_tokens > NUM_CTX * 0.7 or _chars(convo) > COMPACT_AT_CHARS:
+            if _chars(convo) > COMPACT_AT_CHARS:
                 yield {"status_update": "Context is nearly full. Summarizing earlier steps and continuing..."}
                 await _compact_context(convo, request, model)
-                used_tokens = 0
             payload = {
                 "model": use_model(model),
                 "messages": convo,
@@ -620,18 +628,22 @@ async def _orchestrate(
             last_done_reason = ""
             round_ok = False
             last_model_err = ""
+            fatal_model_err = ""
             for attempt in range(4):
                 round_content = ""
                 round_tool_calls = []
                 last_done = {"done": True, "done_reason": "stop"}
                 last_done_reason = ""
                 tool_by_index: dict[int, dict[str, Any]] = {}
-                usage: dict[str, Any] = {}
                 try:
                     async with client.stream("POST", f"{LM_STUDIO_URL}/v1/chat/completions", json=payload) as resp:
                         if resp.status_code != 200:
                             err = await resp.aread()
-                            last_model_err = f"LM Studio error ({resp.status_code}): {err.decode('utf-8', 'replace')[:200]}"
+                            err_text = err.decode("utf-8", "replace")[:300]
+                            if _context_limit_error(resp.status_code, err_text):
+                                fatal_model_err = err_text
+                                break
+                            last_model_err = f"LM Studio error ({resp.status_code}): {err_text[:200]}"
                             raise httpx.HTTPError(last_model_err)
                         async for raw_line in resp.aiter_lines():
                             line = raw_line.strip()
@@ -647,8 +659,6 @@ async def _orchestrate(
                                 continue
                             if chunk.get("error"):
                                 raise httpx.HTTPError(f"LM Studio error: {chunk['error']}")
-                            if isinstance(chunk.get("usage"), dict):
-                                usage = chunk["usage"]
                             choices = chunk.get("choices") or []
                             if not choices:
                                 continue
@@ -690,11 +700,17 @@ async def _orchestrate(
                     yield {"status_update": f"LM Studio hiccup ({attempt + 1}/4). Retrying in {wait_s}s..."}
                     await asyncio.sleep(wait_s)
 
+            if fatal_model_err:
+                yield {"error": (
+                    f"LM Studio rejected the request: {fatal_model_err} "
+                    f"Raise the loaded model's context length (for example: lms load {model} --context-length 32768) "
+                    "or start a shorter chat."
+                )}
+                return
             if not round_ok:
                 yield {"error": f"Cannot reach local LM Studio after 4 retries: {last_model_err}"}
                 return
 
-            used_tokens = usage.get("prompt_tokens") or 0
             if not round_tool_calls:
                 if last_done_reason == "length" and stalls < MAX_STALLS:
                     stalls += 1
@@ -702,7 +718,6 @@ async def _orchestrate(
                         convo.append({"role": "assistant", "content": round_content})
                     yield {"status_update": "Hit the token limit mid-turn. Summarizing earlier steps and continuing..."}
                     await _compact_context(convo, request, model)
-                    used_tokens = 0
                     convo.append({
                         "role": "user",
                         "content": (

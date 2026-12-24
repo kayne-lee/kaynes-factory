@@ -17,6 +17,7 @@ Hidden tests are then run, also inside the jail, against solution.py.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -36,8 +37,17 @@ sys.path.insert(0, os.path.join(ROOT, "evals"))
 from tasks import PRELUDE, TASKS  # noqa: E402
 
 WORKER = os.path.join(ROOT, "swarm", "worker.py")
+_spec = importlib.util.spec_from_file_location("factory_worker", WORKER)
+worker_tools = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(worker_tools)
 PY = "/usr/bin/python3"  # system python lives outside $HOME, so it still runs inside the jail
-LM_STUDIO = "127.0.0.1:1234"
+LM_STUDIO = os.environ.get("LM_STUDIO_HOST") or "127.0.0.1:1234"
+
+
+def lm_studio_base() -> str:
+    return worker_tools.lm_studio_url(LM_STUDIO)
+
+
 SUFFIX = "\n\nWrite the complete implementation to `solution.py` in the current directory. Python 3.9, standard library only."
 WORKER_TIMEOUT = 1200  # seconds per factory attempt; whatever solution.py exists then is still graded
 BASELINE_SYSTEM = "You are an expert Python programmer. Reply with the complete contents of solution.py in a single ```python code block."
@@ -64,7 +74,7 @@ def run_jailed(tmp: str, argv: list, timeout: int) -> tuple:
         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "eval", "GIT_AUTHOR_EMAIL": "eval@localhost",
         "GIT_COMMITTER_NAME": "eval", "GIT_COMMITTER_EMAIL": "eval@localhost",
-        "FACTORY_WORKER": "eval",
+        "FACTORY_WORKER": "eval", "LM_STUDIO_HOST": LM_STUDIO,
     }
     # Output goes to a file and the whole process group is killed: with pipes, a surviving
     # grandchild keeps the pipe open and the timeout never returns.
@@ -108,7 +118,7 @@ def grade(solution_src: str, tests: str, timeout: int = 30, files: dict = {}) ->
 def ask(model: str, messages: list, timeout: float) -> tuple:
     """One chat call. Returns (code from the reply, reply text, raw reply)."""
     payload = json.dumps({"model": model, "stream": False, "messages": messages}).encode()
-    req = urllib.request.Request(f"http://{LM_STUDIO}/v1/chat/completions", data=payload,
+    req = urllib.request.Request(f"{lm_studio_base()}/v1/chat/completions", data=payload,
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         reply = json.loads(resp.read())
@@ -284,6 +294,7 @@ def main() -> int:
         summarize(a.summary)
         return 0
     if a.check:
+
         def problems(t: dict) -> list:
             files = t.get("files", {})
             checks = [("reference solution failed", grade(t["ref"], t["tests"], files=files)[0]),

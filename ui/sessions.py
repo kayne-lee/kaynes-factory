@@ -251,6 +251,7 @@ async def generate_session_title(sid: str, prompt: str, model_id: str) -> str:
                             },
                             {"role": "user", "content": prompt[:1200]},
                         ],
+                        "max_tokens": 128,
                     },
                 )
                 if resp.status_code == 200:

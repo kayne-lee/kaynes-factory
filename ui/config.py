@@ -30,6 +30,7 @@ MAX_CHAT_MESSAGES = 100
 MAX_CHAT_BYTES = 128 * 1024
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_RUN_SECONDS = 8 * 3600
+CONTEXT_TOKENS = int(os.environ.get("FACTORY_CONTEXT_TOKENS", "8192") or "8192")
 MAX_REPLY_CHARS = 400_000  # shortcut: a longer reply loses its start; save replies in parts if runs ever write this much
 MAX_CONCURRENT_WORKERS = int(os.environ.get("FACTORY_MAX_WORKERS", "0") or "0")
 BOARD_MAX_LINES = 80
@@ -231,13 +232,27 @@ def installed_models() -> list[str] | None:
         try:
             resp = httpx.get(f"{LM_STUDIO_URL}/api/v0/models", timeout=1.0)
             resp.raise_for_status()
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                raise ValueError("models response is not an object")
+            data = payload.get("data")
+            if not isinstance(data, list):
+                raise ValueError("models response data is not a list")
             names = []
-            for m in resp.json().get("data") or []:
+            for m in data:
+                if not isinstance(m, dict):
+                    continue
                 caps = m.get("capabilities")
                 mid = m.get("id")
-                if isinstance(mid, str) and mid and not (isinstance(caps, list) and caps and "tool_use" not in caps):
-                    names.append(mid)
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                if not isinstance(mid, str) or not mid:
+                    continue
+                if isinstance(caps, list) and caps:
+                    if "tool_use" not in caps:
+                        continue
+                elif m.get("type") not in ("llm", "vlm"):
+                    continue  # embeddings and other non-chat models lack capabilities
+                names.append(mid)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
             names = None
         _INSTALLED_CACHE = (time.monotonic(), LM_STUDIO_URL, names)
     return names

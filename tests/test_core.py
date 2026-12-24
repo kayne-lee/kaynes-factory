@@ -19,6 +19,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.error
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -98,6 +99,17 @@ def sse(chunks):
         if delta or finish:
             out.append("data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]}) + "\n\n")
     out.append("data: [DONE]\n\n")
+    return "".join(out).encode()
+
+
+def raw_sse(*chunks):
+    """Build an SSE payload from raw top-level chunk dicts (already in OpenAI streaming shape)."""
+    out = []
+    for chunk in chunks:
+        if chunk == "[DONE]":
+            out.append("data: [DONE]\n\n")
+        else:
+            out.append("data: " + json.dumps(chunk) + "\n\n")
     return "".join(out).encode()
 
 
@@ -331,6 +343,63 @@ class WorkerLoop(Base):
     CUT = {"message": {"content": ""}, "done_reason": "length"}
     TOOL = {"message": {"tool_calls": [{"function": {"name": "list_files", "arguments": {}}}]}}
 
+    def test_context_limit_400_is_not_retried(self):
+        calls = []
+
+        def urlopen(req, timeout=0):
+            calls.append(req)
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", {},
+                io.BytesIO(b'{"error":"request (10010 tokens) exceeds the available context size (8192 tokens), try increasing it"}'),
+            )
+
+        with mock.patch.object(worker.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(sys, "argv", ["w", "m", "TASK"]), \
+                mock.patch.object(worker.signal, "signal"), \
+                mock.patch.object(worker.atexit, "register"), \
+                mock.patch("builtins.print") as out:
+            code = worker.main()
+        self.assertEqual((code, len(calls)), (1, 1))
+        printed = " ".join(str(c.args[0]) for c in out.call_args_list if c.args)
+        self.assertIn("context", printed.lower())
+
+    def test_fragmented_parallel_tool_calls_and_reasoning(self):
+        raw = raw_sse(
+            {"choices": [{"delta": {"reasoning_content": "thinking "}, "finish_reason": None}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_a", "type": "function", "function": {"name": "list_files", "arguments": "{\"pa"}}]}, "finish_reason": None}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "call_b", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\""}}]}, "finish_reason": None}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "th\": \".\"}"}}]}, "finish_reason": None}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"arguments": ": \"x\"}"}}]}, "finish_reason": None}]},
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            "[DONE]",
+        )
+        final = sse([{"message": {"content": "done"}}, {"done": True}])
+        bodies = []
+
+        def urlopen(req, timeout=0):
+            bodies.append(json.loads(req.data))
+            return io.BytesIO(raw if len(bodies) == 1 else final)
+
+        with mock.patch.object(worker.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(sys, "argv", ["w", "m", "TASK"]), \
+                mock.patch.object(worker.signal, "signal"), \
+                mock.patch.object(worker.atexit, "register"), \
+                mock.patch("builtins.print") as out:
+            code = worker.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(bodies), 2)
+        self.assertNotIn("options", bodies[0])
+        self.assertNotIn("keep_alive", bodies[0])
+        assistant = [m for m in bodies[1]["messages"] if m["role"] == "assistant"][-1]
+        self.assertEqual([tc["function"]["name"] for tc in assistant["tool_calls"]], ["list_files", "read_file"])
+        self.assertEqual(json.loads(assistant["tool_calls"][0]["function"]["arguments"]), {"path": "."})
+        self.assertEqual(json.loads(assistant["tool_calls"][1]["function"]["arguments"]), {"path": "x"})
+        tool_msgs = [m for m in bodies[1]["messages"] if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in tool_msgs], ["call_a", "call_b"])
+        printed = " ".join(str(c.args[0]) for c in out.call_args_list if c.args)
+        self.assertIn("[Reasoning]", printed)
+        self.assertIn("thinking ", printed)
+
     def test_cut_off_reply_is_retried_then_fails(self):
         code, sent = self.run_main(self.CUT)
         self.assertEqual((code, len(sent)), (1, 4))
@@ -526,11 +595,14 @@ class SessionWorkers(Base):
         self.assertIn("same", workers.SESSIONS)
 
 
+_UNSET = object()
+
+
 class FakeLMStudio:
     """A stub LM Studio on a random port. Queue /v1/chat/completions replies in `chats`: lists of chunks, or an int status."""
 
-    def __init__(self, installed=()):
-        self.installed, self.chats, self.requests = list(installed), [], []
+    def __init__(self, installed=(), models_payload=_UNSET):
+        self.installed, self.models_payload, self.chats, self.requests = list(installed), models_payload, [], []
         stub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -545,9 +617,15 @@ class FakeLMStudio:
 
             def do_GET(self):
                 if self.path == "/api/v0/models":
-                    self.send_json({"data": [{"id": n, "capabilities": ["tool_use"]} for n in stub.installed]})
+                    if stub.models_payload is not _UNSET:
+                        return self.send_json(stub.models_payload)
+                    models = [
+                        m if isinstance(m, dict) else {"id": m, "type": "llm", "capabilities": ["tool_use"]}
+                        for m in stub.installed
+                    ]
+                    self.send_json({"data": models})
                 else:
-                    self.send_json({"data": [{"id": n} for n in stub.installed]})
+                    self.send_json({"data": [{"id": n} for n in stub.installed if isinstance(n, str)]})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -556,9 +634,17 @@ class FakeLMStudio:
                     return self.send_json({"choices": [{"message": {"content": "a summary"}, "finish_reason": "stop"}]})
                 chat = stub.chats.pop(0) if stub.chats else [{"message": {"content": "ok"}}, {"done": True}]
                 chat = chat() if callable(chat) else chat
+                if isinstance(chat, tuple):
+                    status, message = chat
+                    return self.send_json({"error": message}, status=status)
                 if isinstance(chat, int):
                     return self.send_json({"error": "stub error"}, status=chat)
-                payload = sse(chat)
+                if isinstance(chat, str):
+                    payload = chat.encode()
+                elif isinstance(chat, bytes):
+                    payload = chat
+                else:
+                    payload = sse(chat)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -638,7 +724,20 @@ class ModelUnload(Base):
 
 class ModelList(Base):
     def test_installed_models_can_be_picked(self):
-        with FakeLMStudio(installed=[config.DEFAULT_LIGHT_MODEL, "extra-model"]):
+        with FakeLMStudio(installed=[
+            config.DEFAULT_LIGHT_MODEL,
+            "extra-model",
+            {"id": "text-embedding-nomic", "type": "embeddings", "capabilities": []},
+            {"id": "embed-without-caps", "type": "embeddings"},
+            {"id": "chat-without-caps", "type": "llm"},
+            {"id": "no-tool-use", "type": "llm", "capabilities": ["vision"]},
+        ]):
+            ids = {m["id"] for m in config.load_models()}
+            self.assertIn("extra-model", ids)
+            self.assertIn("chat-without-caps", ids)
+            self.assertNotIn("text-embedding-nomic", ids)
+            self.assertNotIn("embed-without-caps", ids)
+            self.assertNotIn("no-tool-use", ids)
             models = {m["id"]: m for m in config.load_models()}
             self.assertTrue(models["extra-model"]["installed"])
             self.assertTrue(models[config.DEFAULT_LIGHT_MODEL]["installed"])
@@ -648,6 +747,30 @@ class ModelList(Base):
                 with self.assertRaises(HTTPException) as ctx:
                     call()
                 self.assertIn(f"lms load {config.DEFAULT_OVERNIGHT_MODEL}", ctx.exception.detail)
+
+    def test_malformed_models_payload_does_not_break_state(self):
+        for payload in (None, [], "nope", {"data": None}, {"data": [None, 3, {"id": 7}]}):
+            with FakeLMStudio(models_payload=payload):
+                models = {m["id"]: m for m in config.load_models()}
+                self.assertIn(config.DEFAULT_LIGHT_MODEL, models)
+                if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                    self.assertTrue(all(m["installed"] is False for m in models.values()), payload)
+                else:
+                    self.assertTrue(all(m["installed"] is None for m in models.values()), payload)
+                state = server.get_state()
+                self.assertTrue(state["models"])
+
+    def test_intake_and_title_send_token_limits(self):
+        stub = FakeLMStudio(installed=[config.DEFAULT_LIGHT_MODEL])
+        with stub:
+            res = asyncio.run(orchestrator.generate_intake_questions({"session_id": "s-1", "prompt": "goal"}))
+            self.assertIn("questions", res)
+            asyncio.run(sessions.generate_session_title("s-1", "goal", config.DEFAULT_LIGHT_MODEL))
+        bodies = [b for p, b in stub.requests if p == "/v1/chat/completions"]
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(bodies[0]["response_format"], {"type": "json_object"})
+        self.assertEqual(bodies[0]["max_tokens"], 1024)
+        self.assertEqual(bodies[1]["max_tokens"], 128)
 
     def test_lm_studio_down_is_not_reported_as_missing(self):
         with mock.patch("config.httpx.get", side_effect=httpx.ConnectError("down")) as get:
@@ -734,6 +857,43 @@ class Runs(RunBase):
         await self.start()
         await self.finish(workers.ACTIVE_RUN)
         self.assertEqual((await self.events(await self.start("again")))[-1], {"done": True, "done_reason": "stop"})
+
+    async def test_context_limit_400_is_not_retried(self):
+        self.stub.chats = [(400, "request (10010 tokens) exceeds the available context size (8192 tokens), try increasing it")]
+        events = await self.events(await self.start())
+        self.assertEqual(len(self.stub.requests), 1)
+        self.assertFalse(any("hiccup" in (e.get("status_update") or "") for e in events))
+        err = events[-1]["error"]
+        self.assertIn("context", err.lower())
+        self.assertIn("--context-length", err)
+
+    async def test_fragmented_parallel_tool_calls_and_reasoning(self):
+        raw = raw_sse(
+            {"choices": [{"delta": {"reasoning_content": "plan"}, "finish_reason": None}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_a", "type": "function", "function": {"name": "post_board", "arguments": "{\"mess"}}]}, "finish_reason": None}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "call_b", "type": "function", "function": {"name": "list_files", "arguments": "{"}}]}, "finish_reason": None}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "age\": \"hi\"}"}}]}, "finish_reason": None}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"arguments": "}"}}]}, "finish_reason": None}]},
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            "[DONE]",
+        )
+        self.stub.chats = [raw]
+        events = await self.events(await self.start())
+        self.assertTrue(any((e.get("message") or {}).get("thinking") == "plan" for e in events))
+        calls = [e["tool_call"] for e in events if "tool_call" in e]
+        self.assertEqual([(c["name"], c["args"]) for c in calls], [("post_board", {"message": "hi"}), ("list_files", {})])
+        self.assertTrue(events[-1]["done"])
+        streamed = [b for p, b in self.stub.requests if p == "/v1/chat/completions" and b["stream"]]
+        self.assertEqual(len(streamed), 2)
+        body = streamed[1]
+        self.assertNotIn("options", body)
+        self.assertNotIn("keep_alive", body)
+        assistant = [m for m in body["messages"] if m["role"] == "assistant"][-1]
+        self.assertEqual([tc["function"]["name"] for tc in assistant["tool_calls"]], ["post_board", "list_files"])
+        self.assertEqual(json.loads(assistant["tool_calls"][0]["function"]["arguments"]), {"message": "hi"})
+        self.assertEqual(json.loads(assistant["tool_calls"][1]["function"]["arguments"]), {})
+        tool_msgs = [m for m in body["messages"] if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in tool_msgs], ["call_a", "call_b"])
 
     async def test_run_continues_after_the_page_leaves(self):
         self.stub.chats = [self.tool("post_board", message="hi"), self.blocked("all done")]

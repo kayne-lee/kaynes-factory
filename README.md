@@ -23,6 +23,8 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
   - Overnight mode (optional): `gpt-oss-20b-abliterated`
 
   Install the `lms` CLI from LM Studio (usually `~/.lmstudio/bin/lms`) and add it to your `PATH` so idle models can be unloaded. Any other tool-calling model you have installed in LM Studio also shows up in the model list for the Orchestrator. Set `LM_STUDIO_HOST` if LM Studio isn't on its default host/port.
+
+  LM Studio's default JIT-loaded context is 8192 tokens, which is what the Orchestrator and worker budgets assume. For longer chats or larger tasks, load the model with a larger context first, for example `lms load huihui-qwen3.5-9b-abliterated --context-length 32768`, then start the app with a matching `FACTORY_CONTEXT_TOKENS=32768` so compaction budgets scale with it.
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`)
 - [GitHub CLI](https://cli.github.com) logged in with `gh auth login`, for syncing to a private GitHub vault
 
