@@ -563,11 +563,12 @@ def _cut_middle(text: str, limit: int) -> str:
 async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any], model: str) -> None:
     """Shrink convo in place: keep the system prompt, goal, current request and newest steps, and summarize the rest."""
     pinned = [convo[0], convo[1], request]
-    pin_limit = min(16_000, max(1000, COMPACT_AT_CHARS // 3))
-    for m in pinned[1:]:
-        m["content"] = _cut_middle(m["content"], pin_limit)
+    for m in pinned:
+        # Include the system prompt (which may carry a 32KB attached file) in the limit.
+        m["content"] = _cut_middle(m["content"], 15_000)
     body = [m for m in convo if not any(m is p for p in pinned)]
-    budget = max(1000, int((COMPACT_AT_CHARS - _chars(pinned)) * 0.75))
+    note_reserve = 8_400  # JSON size of the summary note below
+    budget = max(10_000, COMPACT_AT_CHARS - _chars(pinned) - note_reserve)
     cut = len(body)
     for i in range(len(body) - 1, -1, -1):
         if body[i]["role"] == "tool":
@@ -578,7 +579,7 @@ async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any],
     older, recent = body[:cut], body[cut:]
     if _chars(recent) > budget:
         for m in recent:
-            m["content"] = _cut_middle(m["content"], max(1, budget // len(recent)))
+            m["content"] = _cut_middle(m["content"], max(200, budget // max(1, len(recent))))
     if not older:
         return
     try:
@@ -594,9 +595,14 @@ async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any],
     except (httpx.HTTPError, ValueError):
         summary = "(No summary is available. Use list_files, read_board and list_workers to see what is done.)"
     keep = {id(m) for m in (request, *recent)}
-    summary_limit = max(0, COMPACT_AT_CHARS - _chars(pinned) - _chars(recent) - 200)
-    note = {"role": "user", "content": f"[System] Summary of the earlier steps in this run:\n{summary[:min(8000, summary_limit)]}"}
+    note = {"role": "user", "content": f"[System] Summary of the earlier steps in this run:\n{summary[:8000]}"}
     convo[:] = [convo[0], convo[1], note, *(m for m in convo[2:] if id(m) in keep)]
+    while _chars(convo) > COMPACT_AT_CHARS:
+        target = max(convo, key=lambda m: len(str(m.get("content", ""))))
+        text = str(target.get("content", ""))
+        if len(text) <= 200:
+            break
+        target["content"] = _cut_middle(text, max(200, len(text) - (_chars(convo) - COMPACT_AT_CHARS) - 64))
 
 
 def _context_limit_error(status: int, text: str) -> bool:

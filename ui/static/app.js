@@ -53,6 +53,48 @@ async function apiPost(url, payload) {
   return data;
 }
 
+// Keep the chat body under the server's 8MB request cap without dropping the goal or newest messages.
+const MAX_CHAT_MESSAGES = 500;
+const MAX_CHAT_REQUEST_BYTES = 6 * 1024 * 1024;
+
+function utf8Length(s) {
+  let n = 0;
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+  }
+  return n;
+}
+
+function truncateUtf8(s, maxBytes) {
+  let n = 0, out = "";
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    const b = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+    if (n + b > maxBytes) break;
+    out += ch;
+    n += b;
+  }
+  return out;
+}
+
+function fitChat(messages, maxMessages = MAX_CHAT_MESSAGES, maxBytes = MAX_CHAT_REQUEST_BYTES) {
+  if (!messages.length) return messages;
+  const sizes = messages.map(m => utf8Length(String(m.content ?? "")));
+  if (messages.length <= maxMessages && sizes.reduce((a, b) => a + b, 0) <= maxBytes) return messages;
+  const lastSize = sizes[sizes.length - 1];
+  let room = maxBytes - lastSize;
+  if (room < 0 || messages.length === 1) return [messages[messages.length - 1]];
+  const firstContent = truncateUtf8(String(messages[0].content ?? ""), room);
+  room -= utf8Length(firstContent);
+  let start = messages.length - 1;
+  while (start > 1 && messages.length - start < maxMessages - 1 && sizes[start - 1] <= room) {
+    start--;
+    room -= sizes[start];
+  }
+  return [{ ...messages[0], content: firstContent }, ...messages.slice(start)];
+}
+
 function renderMarkdownInto(el, raw) {
   if (window.marked && window.DOMPurify) {
     el.className = "md-body";
@@ -181,7 +223,7 @@ function persistChat() {
       }
     }
     document.getElementById("session-crumb").textContent = s.title;
-    apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages, intake_done: Boolean(s.intake_done) })
+    apiPost("/api/sessions", { id: s.id, title: s.title, messages: fitChat(s.messages), intake_done: Boolean(s.intake_done) })
       .then(res => {
         if (res?.session) {
           s.workers = res.session.workers || s.workers || [];
@@ -326,7 +368,7 @@ async function restoreChat() {
       }
       // Migrate browser sessions to disk immediately
       for (const s of sessions) {
-        apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages || [] }).catch(() => {});
+        apiPost("/api/sessions", { id: s.id, title: s.title, messages: fitChat(s.messages || []) }).catch(() => {});
       }
     } catch {
       const s = makeSession("Orchestrator 1", []);
@@ -575,7 +617,7 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
     session_id: currentSessionId,
     mode,
     model: document.getElementById("model-select").value,
-    messages: chatHistory,
+    messages: fitChat(chatHistory),
     context: attachedFile
   });
   await followRun(text, signal => fetch("/api/chat", {
@@ -1294,7 +1336,7 @@ document.getElementById("sync-btn").onclick = async () => {
   notify("Syncing to private GitHub...");
   try {
     const s = currentSession();
-    if (s) await apiPost("/api/sessions", { id: s.id, title: s.title, messages: chatHistory });
+    if (s) await apiPost("/api/sessions", { id: s.id, title: s.title, messages: fitChat(chatHistory) });
     const d = await apiPost("/api/sessions/sync", { reason: s?.title || "manual sync" });
     notify(d.message || "Synced");
   } catch (err) {
@@ -1324,7 +1366,7 @@ document.getElementById("compact-chat-btn").onclick = async () => {
   try {
     const data = await apiPost("/api/chat/compact", {
       model: document.getElementById("model-select").value,
-      messages: chatHistory
+      messages: fitChat(chatHistory)
     });
     chatHistory = data.messages || [];
     persistChat();

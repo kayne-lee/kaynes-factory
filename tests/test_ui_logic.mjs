@@ -307,6 +307,31 @@ const tests = {
     document.listeners.keydown.forEach(fn => fn({ key: "Escape" }));
     assert.equal($("file-drawer").inert, true);
     assert.equal(document.activeElement, card());
+  },
+  async "a chat over 8MB is trimmed below the request cap (#63)"() {
+    const page = makePage({ chat: hangingChat("ok") });
+    await settle();
+    const makeHistory = "chatHistory = Array.from({ length: 500 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'm' + i + 'x'.repeat(20000) }))";
+    page.run(makeHistory);
+    page.run("persistChat()");
+    await settle();
+    const saved = page.calls.filter(c => c.url === "/api/sessions").at(-1);
+    assert.ok(JSON.stringify(saved.body).length < 8 * 1024 * 1024, "saved chat exceeds request cap");
+    assert.equal(saved.body.messages[0].content.startsWith("m0"), true, "goal was lost");
+
+    page.$("compact-chat-btn").onclick();
+    await settle();
+    const compact = page.calls.filter(c => c.url === "/api/chat/compact").at(-1);
+    assert.ok(JSON.stringify(compact.body).length < 8 * 1024 * 1024, "compact exceeds request cap");
+    assert.equal(compact.body.messages[0].content.startsWith("m0"), true, "compact lost the goal");
+
+    page.run(makeHistory);
+    page.$("chat-input").value = "next";
+    page.$("send-chat-btn").onclick();
+    await settle();
+    const sent = page.calls.filter(c => c.url === "/api/chat").at(-1);
+    assert.ok(JSON.stringify(sent.body).length < 8 * 1024 * 1024, "send exceeds request cap");
+    assert.equal(sent.body.messages[0].content.startsWith("m0"), true, "send lost the goal");
   }
 };
 
