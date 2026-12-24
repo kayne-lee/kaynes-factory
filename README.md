@@ -9,6 +9,7 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 
 - **Zero API cost, 100% local Ollama:** Switch between **Light mode** (`9B`, ~6.6 GB RAM, `nice -n 10` so your laptop stays snappy) and **Overnight mode** (`30B`, ~18 GB RAM, `caffeinate -i`). Idle Ollama models auto-unload (`keep_alive: 0`) when a run finishes or when you click **Stop all**.
 - **Clarify upfront, then run autonomously:** New sessions start with an interactive **Clarifying Questions** card (clickable options + custom input + `Skip and run`) so the Orchestrator gathers constraints once, then spawns parallel subagents, waits, merges branches, reads outputs, and loops across waves on its own.
+- **Runs outlive the browser tab:** A run belongs to the server. Close or reload the page and it keeps going; reopen it to pick up the live view. It ends when the goal is done, when you click **Stop all**, or after 8 hours.
 - **Session-isolated workspaces:** Every session owns one self-contained directory (`sessions/<id>/{session.json, board.md, files/}`). Deleting a session cleanly removes its chat history, tied workers/branches, board, and files.
 - **Hardened macOS Seatbelt + Git worktrees:** Every subagent runs in its own `git worktree` (`worker/<name>`) inside a `sandbox-exec` jail that blocks `$HOME` reads, `.git/hooks` / `.git/config` writes, and env leaks.
 - **Public framework, private vault:** Point `FACTORY_WORKSPACE` at your own private GitHub repo. Sessions auto-commit and push only when GitHub confirms the vault is private (checked with `gh`), and refuse (`403`) otherwise.
@@ -17,7 +18,11 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 
 ### Prerequisites
 - macOS Apple Silicon (any unified memory size; scales to your hardware, with optional `FACTORY_MAX_WORKERS` cap)
-- [Ollama](https://ollama.com) with at least one tool-calling model pulled (e.g. `qwen3.5:9b` or `qwen3-coder:30b`)
+- [Ollama](https://ollama.com), running, with the default models pulled:
+  - Light mode: `ollama pull huihui_ai/qwen3.5-abliterated:9b`
+  - Overnight mode (optional): `ollama pull huihui_ai/qwen3-coder-abliterated:30b`
+
+  Any other tool-calling model you have pulled also shows up in the model list for the Orchestrator. Set `OLLAMA_HOST` if Ollama isn't on its default port.
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`)
 - [GitHub CLI](https://cli.github.com) logged in with `gh auth login`, for syncing to a private GitHub vault
 
@@ -41,10 +46,10 @@ FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
 | Path | Responsibility |
 | :--- | :--- |
 | `ui/server.py` | Localhost-only FastAPI app, Host/Origin/CSRF/CSP middleware, HTTP & WebSocket routes |
-| `ui/orchestrator.py` | Orchestrator tools, start-of-session intake questions, streaming auto-continue loop, retries |
+| `ui/orchestrator.py` | Orchestrator tools, start-of-session intake questions, detachable runs with an auto-continue loop, retries |
 | `ui/workers.py` | Sandboxed PTY `WorkerSession`, line-buffered progress parser, git merge/cleanup, Ollama unload |
 | `ui/sessions.py` | Disk-backed `sessions/<id>/` storage, auto-naming, per-session boards, private GitHub sync |
-| `ui/config.py` | Workspace paths, validators, model loader, symlink/traversal guards |
+| `ui/config.py` | Workspace paths, validators, Ollama address (`OLLAMA_HOST`), model loader, symlink/traversal guards |
 | `ui/index.html`, `ui/static/` | Frosted dark-glass 3-pane UI (zero build step) |
 | `swarm/spawn.sh` | Isolated git worktree + macOS Seatbelt (`--native`) or Docker `sbx` launcher |
 | `swarm/worker.py` | Zero-dependency Python stdlib headless worker with DuckDuckGo web search, URL fetch, file/shell tools, crash checkpointing |

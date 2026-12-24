@@ -52,7 +52,7 @@ function makePage({ files = {}, chat }) {
     addEventListener: (type, fn) => { (document.listeners[type] ||= []).push(fn); }
   });
 
-  const page = { calls: [], document, $: id => byId[id], timers: [], server: { sessions: [], files: ["a.md"], workers: [], live: [], active: null } };
+  const page = { calls: [], document, $: id => byId[id], timers: [], server: { sessions: [], files: ["a.md"], workers: [], live: [], active: null, models: [], run: [] } };
   const json = (data, ok = true) => ({ ok, status: ok ? 200 : 500, json: async () => structuredClone(data) });
   const fetch = async (url, opts = {}) => {
     const body = opts.body && JSON.parse(opts.body);
@@ -60,7 +60,15 @@ function makePage({ files = {}, chat }) {
     const { server } = page;
     if (url === "/api/chat") return chat(page, opts);
     if (url === "/api/chat/intake") return new Promise(r => { page.answerIntake = () => r(json({ questions: [] })); });
-    if (url.startsWith("/api/state")) return json({ files: server.files, workers: server.workers, live_sessions: server.live, models: [], active_coordinator: server.active });
+
+    if (url.startsWith("/api/chat/stream")) {
+      const id = new URLSearchParams(url.split("?")[1]).get("session_id");
+      if (server.active === id) return hanging(...server.run)(page, opts);
+      const s = server.sessions.find(x => x.id === id);
+      return s ? hanging({ history: s.messages, active: false, interrupted: Boolean(s.running) })(page, opts) : json({ detail: "Session not found" }, false);
+    }
+    if (url === "/api/sessions/stop_all") { server.active = null; page.push?.({ done: true, done_reason: "stopped" }); return json({ message: "Stopped" }); }
+    if (url.startsWith("/api/state")) return json({ files: server.files, workers: server.workers, live_sessions: server.live, models: server.models, default_models: { light: "m-light", overnight: "m-night" }, active_coordinator: server.active });
     if (url.startsWith("/api/sessions?")) return json({ sessions: [] });
     if (url === "/api/sessions" && body) { server.saved = body; return json({ session: {} }); }
     if (url === "/api/sessions") return json({ sessions: server.sessions });
@@ -83,13 +91,24 @@ const settle = () => new Promise(r => setTimeout(r, 20));
 const encode = obj => new TextEncoder().encode(JSON.stringify(obj) + "\n");
 const chatCalls = page => page.calls.filter(c => c.url === "/api/chat").length;
 
-// Sends some text, then stays open until aborted
-const hangingChat = text => async (_page, { signal }) => {
-  let sent = !text;
-  return { ok: true, body: { getReader: () => ({ read: () => sent
-    ? new Promise((_, reject) => signal.addEventListener("abort", () => reject(new DOMException("stopped", "AbortError"))))
-    : (sent = true, Promise.resolve({ value: encode({ message: { content: text } }) })) }) } };
+// Sends some events, then stays open for page.push(event) or page.drop() until aborted
+const hanging = (...events) => async (page, { signal }) => {
+  const queue = [...events];
+  let wake = () => {};
+  let dropped = false;
+  page.push = ev => { queue.push(ev); wake(); };
+  page.drop = () => { dropped = true; wake(); };
+  signal.addEventListener("abort", () => wake());
+  return { ok: true, body: { getReader: () => ({ async read() {
+    while (true) {
+      if (signal.aborted) throw new DOMException("stopped", "AbortError");
+      if (queue.length) return { value: encode(queue.shift()) };
+      if (dropped) throw new TypeError("network lost");
+      await new Promise(r => { wake = r; });
+    }
+  } }) } };
 };
+const hangingChat = text => hanging(...(text ? [{ message: { content: text } }] : []));
 const droppedChat = async () => { throw new TypeError("network lost"); };
 
 async function start(page, text = "go") {
@@ -117,6 +136,23 @@ const tests = {
     }
   },
 
+  async "the model list follows Ollama and keeps the user's choice (#56)"() {
+    const page = makePage({});
+    await settle();
+    const sel = page.$("model-select");
+    Object.defineProperty(sel, "options", { get: () => sel.children });
+    page.server.models = [{ id: "m-light", name: "Light", installed: false }, { id: "m-night", name: "Night", installed: true }];
+    await page.run("fetchState()");
+    assert.equal(sel.value, "m-light");
+    assert.deepEqual(sel.children.map(o => o.textContent), ["Light (not installed)", "Night"]);
+    page.$("mode-overnight").onclick();
+    assert.equal(sel.value, "m-night");
+    sel.value = "m-light";
+    page.server.models = [...page.server.models, { id: "new", name: "New", installed: true }];
+    await page.run("fetchState()");
+    assert.equal(sel.children.length, 3);
+    assert.equal(sel.value, "m-light");
+  },
   async "clearing mid-run leaves an empty chat (#61)"() {
     for (const text of ["partial reply", ""]) {
       const page = makePage({ chat: hangingChat(text) });
@@ -136,7 +172,7 @@ const tests = {
     assert.equal(page.run("chatAbort.signal.aborted"), false);
     await page.$("stop-all-btn").onclick();
     await settle();
-    assert.equal(page.server.saved.messages.at(-1).content, "partial reply");
+    assert.equal(page.run("chatHistory.at(-1).content"), "partial reply");
     assert.ok(page.calls.some(c => c.url === "/api/sessions/stop_all" && c.body.session_id === "s-1"));
     assert.ok(!page.$("send-chat-btn").classList.contains("hidden"));
     assert.ok(page.$("run-banner").classList.contains("hidden"));
@@ -145,7 +181,10 @@ const tests = {
     for (const [action, expected] of [["", 2], ["switchSession('s-2')", 1], ["document.getElementById('clear-chat-btn').onclick()", 1]]) {
       const page = makePage({ chat: droppedChat });
       await start(page);
+      page.server.sessions[0].messages = [{ role: "user", content: "go" }];
+      page.server.sessions[0].running = true; // the server restarted mid-run
       page.run(action);
+      await settle();
       page.wake();
       await settle();
       assert.equal(chatCalls(page), expected, action || "same session");
@@ -157,7 +196,61 @@ const tests = {
     await page.run("deleteSessionById('s-2')");
     await page.$("stop-all-btn").onclick();
     await settle();
-    assert.equal(page.server.saved.messages.at(-1).content, "partial reply");
+    assert.equal(page.run("chatHistory.at(-1).content"), "partial reply");
+  },
+  async "a reloaded page follows the active run, and the server saves it (#67)"() {
+    const page = makePage({});
+    const history = [{ role: "user", content: "goal" }];
+    page.server.active = "s-2"; // not the first session in the list
+    page.server.sessions[1].messages = [...history, { role: "assistant", content: "old checkpoint" }];
+    page.server.run = [{ history, active: true, elapsed_sec: 60 }, { status_update: "Spawned worker `a`" }, { message: { content: "so far" } }];
+    await settle();
+    assert.equal(page.run("currentSessionId"), "s-2");
+    assert.equal(page.run("chatStreaming"), true);
+    assert.equal(page.run("chatHistory.length"), 1, "the checkpoint is replaced by the live reply");
+    page.server.active = null;
+    page.push({ message: { content: ", done" } });
+    page.push({ done: true });
+    await settle();
+    assert.deepEqual(JSON.parse(page.run("JSON.stringify(chatHistory.at(-1))")), { role: "assistant", content: "so far, done", updates: ["Spawned worker `a`"] });
+    assert.equal(page.run("chatStreaming"), false);
+    assert.equal(page.server.saved, undefined, "the page must not write the chat");
+  },
+  async "a dropped connection reattaches without repeating text (#67)"() {
+    const page = makePage({ chat: hangingChat("one ") });
+    await start(page);
+    page.server.active = "s-1";
+    page.server.run = [{ history: [{ role: "user", content: "go" }], active: true, elapsed_sec: 5 }, { message: { content: "one two" } }];
+    page.drop();
+    await settle();
+    page.wake();
+    await settle();
+    page.server.active = null;
+    page.push({ done: true });
+    await settle();
+    assert.equal(page.run("chatHistory.at(-1).content"), "one two");
+    assert.equal(chatCalls(page), 1);
+  },
+  async "switching sessions leaves the run going and loads the saved chat (#67)"() {
+    const page = makePage({ chat: hangingChat("partial") });
+    await start(page);
+    page.server.active = "s-1";
+    page.server.sessions[1].messages = [{ role: "user", content: "newer on disk" }];
+    page.server.saved = undefined;
+    page.run("switchSession('s-2')");
+    await settle();
+    assert.equal(page.run("chatHistory[0].content"), "newer on disk");
+    assert.equal(page.run("chatStreaming"), false);
+    assert.equal(page.server.saved, undefined);
+    assert.ok(!page.calls.some(c => c.url === "/api/sessions/stop_all"));
+  },
+  async "a message that never reached the server goes back in the box"() {
+    const page = makePage({ chat: droppedChat });
+    await start(page);
+    page.wake();
+    await settle();
+    assert.equal(page.$("chat-input").value, "go");
+    assert.equal(page.run("chatHistory.length"), 0);
   },
   async "a truncated or unreadable file cannot be edited (#60)"() {
     const files = {
@@ -214,6 +307,31 @@ const tests = {
     document.listeners.keydown.forEach(fn => fn({ key: "Escape" }));
     assert.equal($("file-drawer").inert, true);
     assert.equal(document.activeElement, card());
+  },
+  async "a chat over 8MB is trimmed below the request cap (#63)"() {
+    const page = makePage({ chat: hangingChat("ok") });
+    await settle();
+    const makeHistory = "chatHistory = Array.from({ length: 500 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'm' + i + 'x'.repeat(20000) }))";
+    page.run(makeHistory);
+    page.run("persistChat()");
+    await settle();
+    const saved = page.calls.filter(c => c.url === "/api/sessions").at(-1);
+    assert.ok(JSON.stringify(saved.body).length < 8 * 1024 * 1024, "saved chat exceeds request cap");
+    assert.equal(saved.body.messages[0].content.startsWith("m0"), true, "goal was lost");
+
+    page.$("compact-chat-btn").onclick();
+    await settle();
+    const compact = page.calls.filter(c => c.url === "/api/chat/compact").at(-1);
+    assert.ok(JSON.stringify(compact.body).length < 8 * 1024 * 1024, "compact exceeds request cap");
+    assert.equal(compact.body.messages[0].content.startsWith("m0"), true, "compact lost the goal");
+
+    page.run(makeHistory);
+    page.$("chat-input").value = "next";
+    page.$("send-chat-btn").onclick();
+    await settle();
+    const sent = page.calls.filter(c => c.url === "/api/chat").at(-1);
+    assert.ok(JSON.stringify(sent.body).length < 8 * 1024 * 1024, "send exceeds request cap");
+    assert.equal(sent.body.messages[0].content.startsWith("m0"), true, "send lost the goal");
   }
 };
 

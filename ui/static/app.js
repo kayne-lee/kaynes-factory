@@ -1,12 +1,8 @@
 const TOKEN = document.querySelector('meta[name="factory-token"]')?.content || "";
 const SESSIONS_STORAGE_KEY = "kaynes_factory_sessions_v1";
 const LEGACY_CHAT_KEY = "kaynes_factory_chat_v1";
-const MODE_DEFAULTS = {
-  light: "ollama/huihui_ai/qwen3.5-abliterated:9b",
-  overnight: "ollama/huihui_ai/qwen3-coder-abliterated:30b"
-};
 
-let state = { files: [], workers: [], live_sessions: [], models: [], active_coordinator: null };
+let state = { files: [], workers: [], live_sessions: [], models: [], default_models: {}, active_coordinator: null };
 let mode = "light";
 let activeInsp = "swarm";
 let sessions = [];
@@ -57,6 +53,48 @@ async function apiPost(url, payload) {
   return data;
 }
 
+// Keep the chat body under the server's 8MB request cap without dropping the goal or newest messages.
+const MAX_CHAT_MESSAGES = 500;
+const MAX_CHAT_REQUEST_BYTES = 6 * 1024 * 1024;
+
+function utf8Length(s) {
+  let n = 0;
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+  }
+  return n;
+}
+
+function truncateUtf8(s, maxBytes) {
+  let n = 0, out = "";
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    const b = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+    if (n + b > maxBytes) break;
+    out += ch;
+    n += b;
+  }
+  return out;
+}
+
+function fitChat(messages, maxMessages = MAX_CHAT_MESSAGES, maxBytes = MAX_CHAT_REQUEST_BYTES) {
+  if (!messages.length) return messages;
+  const sizes = messages.map(m => utf8Length(String(m.content ?? "")));
+  if (messages.length <= maxMessages && sizes.reduce((a, b) => a + b, 0) <= maxBytes) return messages;
+  const lastSize = sizes[sizes.length - 1];
+  let room = maxBytes - lastSize;
+  if (room < 0 || messages.length === 1) return [messages[messages.length - 1]];
+  const firstContent = truncateUtf8(String(messages[0].content ?? ""), room);
+  room -= utf8Length(firstContent);
+  let start = messages.length - 1;
+  while (start > 1 && messages.length - start < maxMessages - 1 && sizes[start - 1] <= room) {
+    start--;
+    room -= sizes[start];
+  }
+  return [{ ...messages[0], content: firstContent }, ...messages.slice(start)];
+}
+
 function renderMarkdownInto(el, raw) {
   if (window.marked && window.DOMPurify) {
     el.className = "md-body";
@@ -86,8 +124,12 @@ function setMode(next) {
   mode = next;
   document.getElementById("mode-light").classList.toggle("active", mode === "light");
   document.getElementById("mode-overnight").classList.toggle("active", mode === "overnight");
+  selectModel(state.default_models[mode]);
+}
+
+function selectModel(id) {
   const sel = document.getElementById("model-select");
-  if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) sel.value = MODE_DEFAULTS[mode];
+  if ([...sel.options].some(o => o.value === id)) sel.value = id;
 }
 
 function switchInsp(insp) {
@@ -144,6 +186,7 @@ async function deleteSessionById(id) {
       chatHistory = [...(cur.messages || [])];
       document.getElementById("session-crumb").textContent = cur.title;
       renderChatMessages();
+      attachRun();
     }
     try { localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions })); } catch {}
     renderSessions();
@@ -162,15 +205,15 @@ function renameSessionById(id) {
   if (!next || !next.trim()) return;
   target.title = next.trim().slice(0, 60);
   if (currentSessionId === id) document.getElementById("session-crumb").textContent = target.title;
-  apiPost("/api/sessions", { id: target.id, title: target.title, messages: target.messages || [] }).catch(() => {});
+  apiPost("/api/sessions", { id: target.id, title: target.title }).catch(() => {});
   try { localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions })); } catch {}
   renderSessions();
 }
 
-function persistChat(syncToGithub = false) {
+function persistChat() {
   const s = currentSession();
   if (s) {
-    s.messages = chatHistory.slice(-60);
+    s.messages = [...chatHistory];
     const needsAutoTitle = (s.title === "New orchestrator" || s.title === "Orchestrator 1" || s.title === "New coordinator" || s.title === "Coordinator 1") && chatHistory.length;
     if (needsAutoTitle) {
       const firstUser = chatHistory.find(m => m.role === "user");
@@ -180,15 +223,12 @@ function persistChat(syncToGithub = false) {
       }
     }
     document.getElementById("session-crumb").textContent = s.title;
-    apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages, intake_done: Boolean(s.intake_done) })
+    apiPost("/api/sessions", { id: s.id, title: s.title, messages: fitChat(s.messages), intake_done: Boolean(s.intake_done) })
       .then(res => {
         if (res?.session) {
           s.workers = res.session.workers || s.workers || [];
           s.completed_workers = res.session.completed_workers || s.completed_workers || [];
           renderFilesList();
-        }
-        if (syncToGithub) {
-          return apiPost("/api/sessions/sync", { reason: s.title }).catch(() => {});
         }
       })
       .catch(() => {});
@@ -272,9 +312,9 @@ function closeSessionMenu() {
 }
 
 function switchSession(id) {
-  if (chatStreaming) { notify("Stop the active Orchestrator before switching sessions"); return; }
   const target = sessions.find(s => s.id === id);
   if (!target) return;
+  detachRun();
   intakePending = false;
   attachedFile = null;
   document.getElementById("context-pill").textContent = "No file attached";
@@ -282,8 +322,11 @@ function switchSession(id) {
   closeFileDrawer();
   currentSessionId = target.id;
   chatHistory = [...(target.messages || [])];
-  persistChat();
+  document.getElementById("session-crumb").textContent = target.title;
+  try { localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ currentSessionId, sessions })); } catch {}
+  renderSessions();
   renderChatMessages();
+  attachRun();
   fetchState();
   if (activeInsp === "board") loadBoard();
 }
@@ -296,6 +339,8 @@ async function restoreChat() {
       if (Array.isArray(data.sessions) && data.sessions.length) {
         sessions = data.sessions;
         currentSessionId = sessions[0].id;
+        const last = JSON.parse(localStorage.getItem(SESSIONS_STORAGE_KEY) || "{}").currentSessionId;
+        if (sessions.some(s => s.id === last)) currentSessionId = last;
       }
     }
   } catch {}
@@ -323,7 +368,7 @@ async function restoreChat() {
       }
       // Migrate browser sessions to disk immediately
       for (const s of sessions) {
-        apiPost("/api/sessions", { id: s.id, title: s.title, messages: s.messages || [] }).catch(() => {});
+        apiPost("/api/sessions", { id: s.id, title: s.title, messages: fitChat(s.messages || []) }).catch(() => {});
       }
     } catch {
       const s = makeSession("Orchestrator 1", []);
@@ -351,16 +396,7 @@ function renderChatMessages() {
       const slot = appendChatBubble("assistant", m.content);
       slot.dot.classList.remove("pulsing");
       slot.statusText.textContent = "Saved";
-      slot.rawText = m.content;
-      if (Array.isArray(m.updates) && m.updates.length) {
-        slot.statusFeed.classList.remove("hidden");
-        for (const u of m.updates) {
-          const row = document.createElement("div");
-          row.className = "status-item";
-          row.textContent = u;
-          slot.statusFeed.appendChild(row);
-        }
-      }
+      if (Array.isArray(m.updates)) m.updates.forEach(u => addUpdate(slot, u));
       renderMarkdownInto(slot.body, m.content);
     }
   }
@@ -413,7 +449,7 @@ function appendChatBubble(role, text) {
     wrap.append(meta, activityBox, thinkBox, statusFeed, body);
     col.appendChild(wrap);
     maybeScrollChat();
-    return { body, dot, statusText, activityBox, activitySummary, toolsBox, thinkBox, thinkBody, statusFeed, rawText: text, lastChip: null, toolCount: 0, updates: [] };
+    return { body, dot, statusText, activityBox, activitySummary, toolsBox, thinkBox, thinkBody, statusFeed, lastChip: null, toolCount: 0, updates: [] };
   }
 
   wrap.appendChild(body);
@@ -573,212 +609,194 @@ async function sendChat(overrideText = null, isAutoResume = false, skipIntake = 
     autoResumeCount = 0;
   }
   autoScrollChat = true;
-  chatStreaming = true;
-  chatAbort = new AbortController();
-  updateRunBanner();
   document.getElementById("chat-empty").classList.add("hidden");
-
-  // Clearing the chat or switching sessions replaces chatHistory, so this run must not touch the new one.
-  const history = chatHistory;
-  const finish = (reply, sync = false) => {
-    if (chatHistory !== history) return;
-    if (reply) history.push(reply);
-    else history.pop();
-    persistChat(sync);
-  };
-  history.push({ role: "user", content: text });
+  chatHistory.push({ role: "user", content: text });
   persistChat();
   appendChatBubble("user", text);
-  const slot = appendChatBubble("assistant", "");
-  let shouldAutoResume = false;
-  const t0 = performance.now();
-  let phase = "Loading model";
-  const tick = setInterval(() => {
-    const secs = ((performance.now() - t0) / 1000).toFixed(1);
-    slot.statusText.textContent = `${phase} (${secs}s)`;
-  }, 150);
+  const body = JSON.stringify({
+    session_id: currentSessionId,
+    mode,
+    model: document.getElementById("model-select").value,
+    messages: fitChat(chatHistory),
+    context: attachedFile
+  });
+  await followRun(text, signal => fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Factory-Token": TOKEN },
+    signal,
+    body
+  }));
+}
 
+function addUpdate(slot, text) {
+  slot.updates.push(text);
+  slot.statusFeed.classList.remove("hidden");
+  const row = document.createElement("div");
+  row.className = "status-item";
+  row.textContent = text;
+  slot.statusFeed.appendChild(row);
+}
+
+// Stop watching. The run goes on in the server.
+function detachRun() {
+  chatAbort?.abort();
+  chatAbort = null;
+  chatStreaming = false;
+}
+
+// Load the current session's saved chat and follow its run if it has one
+function attachRun() {
+  return followRun(null);
+}
+
+// Show a run until it ends, reconnecting when the connection drops. The server owns the run and saves the chat.
+async function followRun(sentText, open = null) {
+  detachRun();
+  const abort = chatAbort = new AbortController();
+  const sid = currentSessionId;
+  const mine = () => chatAbort === abort;
+  const attach = signal => fetch(`/api/chat/stream?session_id=${encodeURIComponent(sid)}`, { signal });
+  let slot = null, full = "", thinking = "", phase = "", t0 = 0, resume = false;
+
+  const begin = elapsedSec => {
+    chatStreaming = true;
+    slot = appendChatBubble("assistant", "");
+    full = thinking = "";
+    phase = "Loading model";
+    t0 = performance.now() - elapsedSec * 1000;
+    updateRunBanner();
+  };
+  const secs = () => ((performance.now() - t0) / 1000).toFixed(1);
+  const tick = setInterval(() => { if (slot) slot.statusText.textContent = `${phase} (${secs()}s)`; }, 150);
+  const unsent = message => {
+    chatHistory.pop();
+    persistChat();
+    renderChatMessages();
+    document.getElementById("chat-input").value ||= sentText;
+    notify(message);
+  };
+
+  // Returns true when there is nothing more to follow
+  const handle = ev => {
+    if (ev.history) {
+      if (!ev.active && intakePending) return true;
+      const started = ev.interrupted || ev.active || ev.history.at(-1)?.role === "assistant";
+      if (sentText && !started) { unsent("The message was not sent. Try again."); return true; }
+      chatHistory = ev.history;
+      const s = currentSession();
+      if (s) s.messages = [...chatHistory];
+      slot = null;
+      renderChatMessages();
+      if (ev.active) begin(ev.elapsed_sec);
+      else if (ev.interrupted && sentText) resume = true;
+      else if (ev.interrupted) notify("The server stopped during this run. Send 'continue' to resume.");
+      return !ev.active;
+    }
+    if (ev.tool_call) {
+      if (thinking) slot.thinkBox.open = false;
+      phase = `Running ${ev.tool_call.name}`;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "tool-chip";
+      const target = ev.tool_call.args?.name || ev.tool_call.args?.path || "";
+      chip.textContent = target ? `${ev.tool_call.name}: ${target}` : ev.tool_call.name;
+      if (ev.tool_call.name === "spawn_worker" && target) {
+        chip.onclick = () => openAgentDrawer(target);
+      } else if ((ev.tool_call.name === "write_file" || ev.tool_call.name === "read_file") && ev.tool_call.args?.path) {
+        const p = ev.tool_call.args.path.replace(/^\/+/, "");
+        chip.onclick = () => openFileDrawer(p);
+      }
+      slot.toolCount += 1;
+      slot.activitySummary.textContent = `Activity (${slot.toolCount} ${slot.toolCount === 1 ? "action" : "actions"})`;
+      slot.activityBox.classList.remove("hidden");
+      slot.toolsBox.appendChild(chip);
+      slot.lastChip = chip;
+    }
+    if (ev.tool_result?.result?.error && slot.lastChip) {
+      slot.lastChip.classList.add("err");
+      slot.lastChip.title = ev.tool_result.result.error;
+    }
+    if (ev.status_update) addUpdate(slot, ev.status_update);
+    if (ev.message?.thinking) {
+      phase = "Thinking";
+      thinking += ev.message.thinking;
+      slot.thinkBox.classList.remove("hidden");
+      const near = (slot.thinkBody.scrollHeight - slot.thinkBody.scrollTop - slot.thinkBody.clientHeight) < 32;
+      slot.thinkBody.textContent = thinking;
+      if (near) slot.thinkBody.scrollTop = slot.thinkBody.scrollHeight;
+    }
+    if (ev.message?.content) {
+      if (!full && thinking) slot.thinkBox.open = false;
+      phase = "Streaming";
+      full += ev.message.content;
+      renderMarkdownInto(slot.body, full);
+    }
+    if (!ev.done && !ev.error) return false;
+
+    clearInterval(tick);
+    const labels = { stopped: "Stopped", time_limit: "Time limit reached", length: "Truncated" };
+    const tps = ev.eval_count && ev.eval_duration ? ` (${(ev.eval_count / (ev.eval_duration / 1e9)).toFixed(1)} tok/s)` : "";
+    slot.statusText.textContent = ev.error ? "Error" : `${labels[ev.done_reason] || "Done"} after ${secs()}s${tps}`;
+    slot.dot.classList.remove("pulsing");
+    if (ev.error && !full) slot.body.textContent = ev.error;
+    chatHistory.push({ role: "assistant", content: full, updates: slot.updates.slice(-50) });
+    const s = currentSession();
+    if (s) s.messages = [...chatHistory];
+    return true;
+  };
+
+  if (sentText) begin(0);
   try {
-    const res = await fetch("/api/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Factory-Token": TOKEN },
-      signal: chatAbort.signal,
-      body: JSON.stringify({
-        session_id: currentSessionId,
-        mode,
-        model: document.getElementById("model-select").value,
-        messages: chatHistory.map(m => ({ role: m.role, content: m.content })),
-        context: attachedFile
-      })
-    });
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      slot.body.textContent = errData.detail || errData.error || `Request failed (${res.status})`;
-      slot.dot.classList.remove("pulsing");
-      slot.statusText.textContent = "Error";
-      finish(null);
-      return;
-    }
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let full = "";
-    let thinking = "";
-    let buf = "";
-    let hadError = false;
-    let evalStats = "";
-    let doneReason = "";
-
-    const handleLine = (ln) => {
-      if (!ln.trim()) return;
-      const parsed = JSON.parse(ln);
-      if (parsed.error) {
-        hadError = true;
-        full = parsed.error;
-        slot.body.textContent = full;
-        return;
-      }
-      if (parsed.tool_call) {
-        if (thinking) slot.thinkBox.open = false;
-        phase = `Running ${parsed.tool_call.name}`;
-        const chip = document.createElement("button");
-        chip.type = "button";
-        chip.className = "tool-chip";
-        const target = parsed.tool_call.args?.name || parsed.tool_call.args?.path || "";
-        chip.textContent = target ? `${parsed.tool_call.name}: ${target}` : parsed.tool_call.name;
-        if (parsed.tool_call.name === "spawn_worker" && target) {
-          chip.onclick = () => openAgentDrawer(target);
-        } else if ((parsed.tool_call.name === "write_file" || parsed.tool_call.name === "read_file") && parsed.tool_call.args?.path) {
-          const p = parsed.tool_call.args.path.replace(/^\/+/, "");
-          chip.onclick = () => openFileDrawer(p);
+    while (mine()) {
+      try {
+        const res = await (open || attach)(abort.signal);
+        if (!mine()) return;
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          if (sentText) unsent(err.detail || err.error || `Request failed (${res.status})`);
+          return;
         }
-        slot.toolCount += 1;
-        slot.activitySummary.textContent = `Activity (${slot.toolCount} ${slot.toolCount === 1 ? "action" : "actions"})`;
-        slot.activityBox.classList.remove("hidden");
-        slot.toolsBox.appendChild(chip);
-        slot.lastChip = chip;
-        fetchState();
-      }
-      if (parsed.tool_result) {
-        if (parsed.tool_result.result?.error && slot.lastChip) {
-          slot.lastChip.classList.add("err");
-          slot.lastChip.title = parsed.tool_result.result.error;
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (!mine()) return;
+          if (done) break;
+          const lines = (buf + dec.decode(value, { stream: true })).split("\n");
+          buf = lines.pop();
+          let refresh = false;
+          for (const ln of lines) {
+            if (!ln) continue;
+            const ev = JSON.parse(ln);
+            if (handle(ev)) return;
+            refresh ||= Boolean(ev.tool_call || ev.tool_result);
+          }
+          if (refresh) fetchState();
+          maybeScrollChat();
         }
-        fetchState();
+      } catch (err) {
+        if (!mine()) return;
+        console.warn("Run connection lost", err);
       }
-      if (parsed.status_update) {
-        slot.updates.push(parsed.status_update);
-        slot.statusFeed.classList.remove("hidden");
-        const row = document.createElement("div");
-        row.className = "status-item";
-        row.textContent = parsed.status_update;
-        slot.statusFeed.appendChild(row);
-        // Checkpoint in-progress updates to disk so restarts never lose state
-        const s = currentSession();
-        if (s && chatHistory === history) {
-          const snap = [...history, { role: "assistant", content: full, updates: slot.updates }].slice(-60);
-          apiPost("/api/sessions", { id: s.id, title: s.title, messages: snap }).catch(() => {});
-        }
-        maybeScrollChat();
-      }
-      if (parsed.message && parsed.message.thinking) {
-        phase = "Thinking";
-        thinking += parsed.message.thinking;
-        slot.thinkBox.classList.remove("hidden");
-        const near = (slot.thinkBody.scrollHeight - slot.thinkBody.scrollTop - slot.thinkBody.clientHeight) < 32;
-        slot.thinkBody.textContent = thinking;
-        if (near) slot.thinkBody.scrollTop = slot.thinkBody.scrollHeight;
-      }
-      if (parsed.message && parsed.message.content) {
-        if (!full && thinking) slot.thinkBox.open = false;
-        phase = "Streaming";
-        full += parsed.message.content;
-        slot.rawText = full;
-        renderMarkdownInto(slot.body, full);
-      }
-      if (parsed.done) {
-        doneReason = parsed.done_reason || "";
-        if (parsed.eval_count && parsed.eval_duration) {
-          const tps = (parsed.eval_count / (parsed.eval_duration / 1e9)).toFixed(1);
-          evalStats = ` (${tps} tok/s)`;
-        }
-      }
-    };
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      const lines = buf.split("\n");
-      buf = lines.pop() || "";
-      for (const ln of lines) {
-        handleLine(ln);
-        if (hadError) break;
-      }
-      maybeScrollChat();
-      if (hadError) break;
-    }
-    if (!hadError && buf.trim()) handleLine(buf);
-    const totalSecs = ((performance.now() - t0) / 1000).toFixed(1);
-    slot.dot.classList.remove("pulsing");
-    if (hadError) {
-      slot.statusText.textContent = "Error";
-      finish(null);
-    } else if (doneReason === "length") {
-      slot.statusText.textContent = `Truncated (${totalSecs}s)${evalStats}`;
-      finish({ role: "assistant", content: full, updates: slot.updates }, true);
-    } else {
-      slot.statusText.textContent = `Done in ${totalSecs}s${evalStats}`;
-      finish({ role: "assistant", content: full, updates: slot.updates }, true);
-    }
-  } catch (err) {
-    slot.dot.classList.remove("pulsing");
-    if (err.name === "AbortError") {
-      slot.statusText.textContent = "Stopped";
-      const partial = slot.rawText || slot.updates.length;
-      finish(partial ? { role: "assistant", content: slot.rawText, updates: slot.updates } : null);
-    } else {
-      slot.statusText.textContent = "Reconnecting";
-      const note = `Connection interrupted (${err.message}). Keeping progress and attempting to resume...`;
-      slot.updates.push(note);
-      slot.statusFeed.classList.remove("hidden");
-      const row = document.createElement("div");
-      row.className = "status-item";
-      row.textContent = note;
-      slot.statusFeed.appendChild(row);
-      finish({ role: "assistant", content: slot.rawText || "", updates: slot.updates });
-      if (autoResumeCount < 3) {
-        autoResumeCount += 1;
-        shouldAutoResume = true;
-      }
+      open = null;
+      phase = "Reconnecting";
+      await new Promise(r => setTimeout(r, 2500));
     }
   } finally {
     clearInterval(tick);
-    chatStreaming = false;
-    chatAbort = null;
-    renderSessions();
-    updateRunBanner();
-    fetchState();
-  }
-  if (shouldAutoResume) {
-    const len = history.length;
-    // Resume only if this same chat is still open and nobody has written in it since.
-    const moved = () => chatHistory !== history || history.length !== len;
-    for (let i = 0; i < 6; i++) {
-      await new Promise(r => setTimeout(r, 2500));
-      if (moved()) return;
-      try {
-        const stRes = await fetch("/api/state");
-        if (stRes.ok) {
-          const st = await stRes.json();
-          if (moved()) return;
-          if (!st.active_coordinator) {
-            sendChat("Connection was briefly interrupted. Check list_workers and BOARD.md first so you do not duplicate work, then pick up right where you left off and continue until finished.", true);
-            return;
-          }
-        }
-      } catch {}
+    if (mine()) {
+      maybeScrollChat();
+      chatAbort = null;
+      chatStreaming = false;
+      renderSessions();
+      updateRunBanner();
+      fetchState();
+      if (resume && autoResumeCount < 3) {
+        autoResumeCount += 1;
+        sendChat("Connection was briefly interrupted. Check list_workers and read_board first so you do not duplicate work, then pick up right where you left off and continue until finished.", true);
+      }
     }
-    notify("Server did not come back in time. Send 'continue' to resume.");
   }
 }
 
@@ -795,15 +813,16 @@ async function fetchState() {
   } catch { return; }
 
   const sel = document.getElementById("model-select");
-  if (!sel.options.length) {
+  const picked = sel.value || state.default_models[mode];
+  rebuild(sel, state.models, () => {
     for (const m of state.models) {
       const opt = document.createElement("option");
       opt.value = m.id;
-      opt.textContent = m.name.replace(" (Local)", "");
+      opt.textContent = m.name.replace(" (Local)", "") + (m.installed === false ? " (not installed)" : "");
       sel.appendChild(opt);
     }
-    if ([...sel.options].some(o => o.value === MODE_DEFAULTS[mode])) sel.value = MODE_DEFAULTS[mode];
-  }
+    selectModel(picked);
+  });
 
   try {
     const sRes = await fetch(`/api/sessions${q}`);
@@ -823,6 +842,7 @@ async function fetchState() {
   renderAgentCards();
   renderFilesList();
   updateRunBanner();
+  if (state.active_coordinator === currentSessionId && currentSessionId && !chatAbort) attachRun();
   if (drawerWorker) renderAgentDrawer(drawerWorker);
   if (activeInsp === "board") loadBoard();
 }
@@ -1285,7 +1305,7 @@ document.getElementById("chat-input").addEventListener("keydown", (e) => {
 });
 
 document.getElementById("new-session-btn").onclick = () => {
-  if (chatStreaming) { notify("Stop the active Orchestrator before starting a new session"); return; }
+  detachRun();
   intakePending = false;
   attachedFile = null;
   document.getElementById("context-pill").textContent = "No file attached";
@@ -1303,7 +1323,6 @@ document.getElementById("new-session-btn").onclick = () => {
 };
 
 document.getElementById("stop-all-btn").onclick = async () => {
-  if (chatStreaming && chatAbort) chatAbort.abort();
   try {
     const d = await apiPost("/api/sessions/stop_all", { session_id: currentSessionId });
     notify(d.message || "Stopped all");
@@ -1317,7 +1336,7 @@ document.getElementById("sync-btn").onclick = async () => {
   notify("Syncing to private GitHub...");
   try {
     const s = currentSession();
-    if (s) await apiPost("/api/sessions", { id: s.id, title: s.title, messages: chatHistory.slice(-60) });
+    if (s) await apiPost("/api/sessions", { id: s.id, title: s.title, messages: fitChat(chatHistory) });
     const d = await apiPost("/api/sessions/sync", { reason: s?.title || "manual sync" });
     notify(d.message || "Synced");
   } catch (err) {
@@ -1325,8 +1344,15 @@ document.getElementById("sync-btn").onclick = async () => {
   }
 };
 
-document.getElementById("clear-chat-btn").onclick = () => {
-  if (chatStreaming && chatAbort) chatAbort.abort();
+document.getElementById("clear-chat-btn").onclick = async () => {
+  if (chatStreaming) {
+    // The run saves its chat when it ends, so it has to end first.
+    const history = chatHistory;
+    try { await apiPost("/api/sessions/stop_all", { session_id: currentSessionId }); }
+    catch (err) { notify(err.message); return; }
+    if (chatHistory !== history) return;
+  }
+  detachRun();
   intakePending = false;
   chatHistory = [];
   persistChat();
@@ -1340,7 +1366,7 @@ document.getElementById("compact-chat-btn").onclick = async () => {
   try {
     const data = await apiPost("/api/chat/compact", {
       model: document.getElementById("model-select").value,
-      messages: chatHistory
+      messages: fitChat(chatHistory)
     });
     chatHistory = data.messages || [];
     persistChat();
@@ -1425,5 +1451,8 @@ function pollTick() {
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) fetchState(); });
 
-restoreChat().then(fetchState);
+restoreChat().then(fetchState).then(() => {
+  const active = state.active_coordinator;
+  if (active !== currentSessionId && sessions.some(s => s.id === active)) switchSession(active);
+});
 setInterval(pollTick, 4000);

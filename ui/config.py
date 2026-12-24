@@ -1,6 +1,7 @@
 """Shared constants, per-session workspace path helpers, and request utilities for Kayne's Factory."""
 
 import hmac
+import importlib.util
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+import httpx
 from fastapi import HTTPException, Request
 
 FRAMEWORK_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
@@ -26,12 +28,34 @@ FORBIDDEN_FILE_RE = re.compile(
 MAX_FILE_BYTES = 512 * 1024
 MAX_CHAT_MESSAGES = 100
 MAX_CHAT_BYTES = 128 * 1024
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
+MAX_RUN_SECONDS = 8 * 3600
+MAX_REPLY_CHARS = 400_000  # shortcut: a longer reply loses its start; save replies in parts if runs ever write this much
 MAX_CONCURRENT_WORKERS = int(os.environ.get("FACTORY_MAX_WORKERS", "0") or "0")
 BOARD_MAX_LINES = 80
-OLLAMA_URL = "http://127.0.0.1:11434"
+
+# Workers run this file alone in their sandbox, so shared helpers live there and are loaded from here.
+_spec = importlib.util.spec_from_file_location("factory_worker", os.path.join(FRAMEWORK_ROOT, "swarm", "worker.py"))
+worker_tools = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(worker_tools)
+
+OLLAMA_URL = worker_tools.ollama_url(os.environ.get("OLLAMA_HOST", ""))
+USED_MODELS: set[str] = set()  # Ollama names this server has loaded, so it never unloads another app's model
 DEFAULT_LIGHT_MODEL = "ollama/huihui_ai/qwen3.5-abliterated:9b"
 DEFAULT_OVERNIGHT_MODEL = "ollama/huihui_ai/qwen3-coder-abliterated:30b"
-DEFAULT_OLLAMA_MODEL = "huihui_ai/qwen3.5-abliterated:9b"
+DEFAULT_MODELS = {"light": DEFAULT_LIGHT_MODEL, "overnight": DEFAULT_OVERNIGHT_MODEL}
+DEFAULT_OLLAMA_MODEL = DEFAULT_LIGHT_MODEL.removeprefix("ollama/")
+
+
+def tagged(name: str) -> str:
+    """Ollama reports untagged names as :latest."""
+    return name if ":" in name else f"{name}:latest"
+
+
+def use_model(name: str) -> str:
+    """Record that this server is about to load a model."""
+    USED_MODELS.add(tagged(name))
+    return name
 
 
 def run_git(*args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -49,9 +73,14 @@ def tokens_match(provided: str, expected: str) -> bool:
 
 
 async def read_json_object(request: Request) -> dict[str, Any]:
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_REQUEST_BYTES:
+            raise HTTPException(status_code=413, detail="Request too large")
     try:
-        body = await request.json()
-    except Exception:
+        body = json.loads(raw)
+    except ValueError:
         raise HTTPException(status_code=400, detail="Invalid JSON")
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="JSON body must be an object")
@@ -196,18 +225,59 @@ def safe_session_file_path(session_id: str, rel: str, must_exist: bool = True) -
     return target_real
 
 
-def load_models() -> list[dict[str, str]]:
+_INSTALLED_CACHE: tuple[float, str, list[str] | None] = (0.0, "", None)
+
+
+def installed_models() -> list[str] | None:
+    """Names Ollama has pulled, or None when it can't be reached. Cached briefly because the UI polls this."""
+    global _INSTALLED_CACHE
+    checked, url, names = _INSTALLED_CACHE
+    if url != OLLAMA_URL or time.monotonic() - checked > 5:
+        try:
+            resp = httpx.get(f"{OLLAMA_URL}/api/tags", timeout=1.0)
+            resp.raise_for_status()
+            names = [m["name"] for m in resp.json()["models"]]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            names = None
+        _INSTALLED_CACHE = (time.monotonic(), OLLAMA_URL, names)
+    return names
+
+
+def load_models() -> list[dict[str, Any]]:
+    """The models in opencode.json and the two defaults, then anything else Ollama has installed."""
+    named: dict[str, str] = {}
     for base in (REPO_ROOT, FRAMEWORK_ROOT):
         cfg_path = os.path.join(base, "opencode.json")
         if os.path.isfile(cfg_path):
             try:
                 with open(cfg_path, encoding="utf-8") as f:
                     cfg = json.load(f)
-                ollama_models = cfg.get("provider", {}).get("ollama", {}).get("models", {})
-                return [
-                    {"id": f"ollama/{mid}", "ollama_name": mid, "name": meta.get("name", mid)}
-                    for mid, meta in ollama_models.items()
-                ]
+                named = {
+                    mid: meta.get("name", mid)
+                    for mid, meta in cfg.get("provider", {}).get("ollama", {}).get("models", {}).items()
+                }
+                break
             except Exception:
                 continue
-    return []
+    for mid in DEFAULT_MODELS.values():
+        name = mid.removeprefix("ollama/")
+        named.setdefault(name, name)
+    installed = installed_models()
+    known = {tagged(n) for n in named}
+    for name in installed or []:
+        if name not in known:
+            named[name] = name
+    return [
+        {"id": f"ollama/{n}", "ollama_name": n, "name": label, "installed": None if installed is None else tagged(n) in installed}
+        for n, label in named.items()
+    ]
+
+
+def require_model(model_id: Any) -> str:
+    """Return the Ollama name for a model ID, or fail with a message that says how to fix it."""
+    model = next((m for m in load_models() if m["id"] == model_id), None)
+    if model is None:
+        raise HTTPException(status_code=400, detail="Unknown local model")
+    if model["installed"] is False:
+        raise HTTPException(status_code=400, detail=f"This model is not installed. Run: ollama pull {model['ollama_name']}")
+    return model["ollama_name"]

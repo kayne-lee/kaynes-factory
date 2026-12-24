@@ -6,6 +6,7 @@
 """Core logic tests. Uses a throwaway workspace repo and never contacts a real Ollama."""
 
 import asyncio
+import http.server
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -402,6 +404,20 @@ class VaultPrivacy(Base):
             self.assert_refused("public framework repo")
 
 
+class SavedChats(Base):
+    def test_saved_chat_keeps_the_goal(self):
+        for total, kept in ((120, 120), (700, 500)):
+            msgs = [{"role": "user", "content": f"m{i}"} for i in range(total)]
+            saved = sessions.save_disk_session({"id": "s-1", "messages": msgs})["messages"]
+            self.assertEqual((len(saved), saved[0]["content"], saved[-1]["content"]), (kept, "m0", f"m{total - 1}"))
+
+    def test_saving_messages_clears_a_stale_running_flag(self):
+        sessions.save_disk_session({"id": "s-1", "messages": [{"role": "user", "content": "hi"}]})
+        sessions.save_run("s-1", [{"role": "user", "content": "hi"}], True)
+        self.assertTrue(sessions.save_disk_session({"id": "s-1"})["running"])
+        self.assertFalse(sessions.save_disk_session({"id": "s-1", "messages": []})["running"])
+
+
 class UiServer(Base):
     def get(self, path):
         async def call():
@@ -441,6 +457,371 @@ class UiServer(Base):
         self.assertGreater(len(urls), 7)
         for url in urls:
             self.assertEqual(self.get(url).status_code, 200, url)
+
+
+def fake_worker(name, sid, status="exited", exit_code=0):
+    """A WorkerSession with full buffers and no process behind it."""
+    s = workers.WorkerSession.__new__(workers.WorkerSession)
+    s.__dict__.update(
+        name=name, session_id=sid, mode="light", model="m", task="t" * 2000, status=status, exit_code=exit_code,
+        started_at=0, finished_at=5, last_event="event", last_line="line", events=["e" * 160] * 60,
+        output_lines=["o" * 200] * 200, reasoning_lines=["r" * 200] * 300, recent_lines=["l" * 240] * 400,
+        fd=-1, _lock=threading.Lock(), stop=lambda wait_timeout=0: setattr(s, "status", "exited"))
+    workers.SESSIONS[name] = s
+    return s
+
+
+class SessionWorkers(Base):
+    def test_model_gets_short_records_for_its_own_session(self):
+        for i in range(8):
+            fake_worker(f"mine{i}", "s-1", exit_code=i)
+        fake_worker("other", "s-2")
+        add_worker("before-restart")
+        sessions.record_session_worker("s-1", "before-restart")
+        sessions.record_session_worker("s-1", "other")  # an old worker of this session had the same name
+        for tool in ("list_workers", "wait_for_workers"):
+            res = orchestrator._execute_tool(tool, {}, "s-1", "light")
+            self.assertEqual({w["name"] for w in res["workers"]}, {f"mine{i}" for i in range(8)} | {"before-restart"})
+            self.assertLess(len(json.dumps(res)), 6000)
+        self.assertEqual(res["workers"][4]["exit_code"], 3)
+
+    def test_wait_ignores_other_sessions(self):
+        fake_worker("other", "s-2", status="running")
+        res = orchestrator._execute_tool("wait_for_workers", {}, "s-1", "light")
+        self.assertEqual(res["status"], "no_running_workers")
+
+    def test_stop_all_leaves_a_reused_name_alone(self):
+        other = fake_worker("same", "s-2", status="running")
+        sessions.record_session_worker("s-1", "same")
+        self.assertEqual(workers.stop_all_for_session("s-1")["stopped_workers"], [])
+        workers.delete_session_and_resources("s-1")
+        self.assertEqual(other.status, "running")
+        self.assertIn("same", workers.SESSIONS)
+
+
+class FakeOllama:
+    """A stub Ollama on a random port. Queue /api/chat replies in `chats`: lists of chunks, or an int status."""
+
+    def __init__(self, loaded=(), installed=()):
+        self.loaded, self.installed, self.chats, self.requests = list(loaded), list(installed), [], []
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def send(self, *chunks, status=200):
+                self.send_response(status)
+                self.end_headers()
+                for chunk in chunks:
+                    self.wfile.write(json.dumps(chunk).encode() + b"\n")
+
+            def do_GET(self):
+                names = stub.loaded if self.path == "/api/ps" else stub.installed
+                self.send({"models": [{"name": n} for n in names]})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                stub.requests.append((self.path, body))
+                if self.path == "/api/generate":
+                    stub.loaded.remove(body["model"])
+                    return self.send({})
+                if not body["stream"]:
+                    return self.send({"message": {"content": "a summary"}})
+                chat = stub.chats.pop(0) if stub.chats else [{"message": {"content": "ok"}}, {"done": True}]
+                chat = chat() if callable(chat) else chat
+                self.send(*(chat if isinstance(chat, list) else []), status=chat if isinstance(chat, int) else 200)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.patches = [mock.patch.object(m, "OLLAMA_URL", self.url) for m in (config, orchestrator, sessions, workers)]
+        for p in self.patches:
+            p.start()
+        return self
+
+    def __exit__(self, *_exc):
+        for p in self.patches:
+            p.stop()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ModelUnload(Base):
+    def setUp(self):
+        super().setUp()
+        config.USED_MODELS.clear()
+        config.use_model("ours")
+        self.ollama = self.enterContext(FakeOllama(loaded=["ours:latest", "other-app:7b"]))
+
+    def test_other_apps_models_stay_loaded(self):
+        self.assertEqual(workers.stop_all_for_session("s-1")["unloaded_models"], ["ours:latest"])
+        self.assertEqual(self.ollama.loaded, ["other-app:7b"])
+
+    def test_nothing_is_unloaded_while_other_work_runs(self):
+        fake_worker("other", "s-2", status="running")
+        self.assertEqual(workers.stop_all_for_session("s-1")["unloaded_models"], [])
+        workers.SESSIONS.clear()
+        with mock.patch.object(workers, "ACTIVE_RUN", types.SimpleNamespace(session_id="s-2")):
+            self.assertEqual(workers.stop_all_for_session("s-1")["unloaded_models"], [])
+        self.assertIn("ours:latest", self.ollama.loaded)
+
+
+class ModelList(Base):
+    def test_installed_models_can_be_picked(self):
+        with FakeOllama(installed=["qwen3.5:9b", config.DEFAULT_OLLAMA_MODEL]):
+            models = {m["id"]: m for m in config.load_models()}
+            self.assertTrue(models["ollama/qwen3.5:9b"]["installed"])
+            self.assertTrue(models[config.DEFAULT_LIGHT_MODEL]["installed"])
+            self.assertEqual(config.require_model("ollama/qwen3.5:9b"), "qwen3.5:9b")
+            for call in (lambda: asyncio.run(orchestrator.start_run({"model": config.DEFAULT_OVERNIGHT_MODEL})),
+                         lambda: workers.start_worker_session("w", "overnight", task="t")):
+                with self.assertRaises(HTTPException) as ctx:
+                    call()
+                self.assertIn("ollama pull huihui_ai/qwen3-coder-abliterated:30b", ctx.exception.detail)
+
+    def test_ollama_down_is_not_reported_as_missing(self):
+        with mock.patch("config.httpx.get", side_effect=httpx.ConnectError("down")) as get:
+            config._INSTALLED_CACHE = (0.0, "", None)
+            state = server.get_state()
+            server.get_state()
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual({m["installed"] for m in state["models"]}, {None})
+        self.assertEqual(set(state["default_models"].values()) - {m["id"] for m in state["models"]}, set())
+
+
+class LongChats(Base):
+    def fit(self, *contents):
+        out = orchestrator.fit_history([{"role": "user", "content": c} for c in contents])
+        self.assertLessEqual(len(out), config.MAX_CHAT_MESSAGES)
+        self.assertLessEqual(sum(len(m["content"].encode()) for m in out), config.MAX_CHAT_BYTES)
+        return [m["content"] for m in out]
+
+    def test_first_and_newest_messages_are_kept(self):
+        many = [str(i) for i in range(250)]
+        self.assertEqual(self.fit(*many), ["0", *many[-99:]])
+        big = ["goal", *(f"{i}" + "\u00e9" * 15000 for i in range(10)), "newest"]
+        kept = self.fit(*big)
+        self.assertEqual(kept, ["goal", *big[-4 - 1:]])
+        self.assertEqual(self.fit("a", "b"), ["a", "b"])
+
+    def test_huge_messages(self):
+        self.assertEqual(self.fit("\u00e9" * 65535, "middle", "newest")[1:], ["newest"])
+        with self.assertRaises(HTTPException) as ctx:
+            self.fit("goal", "x" * (config.MAX_CHAT_BYTES + 1))
+        self.assertEqual(ctx.exception.status_code, 413)
+
+    def test_request_size_is_capped(self):
+        async def stream():
+            for _ in range(20):
+                yield b" " * 1024 * 1024
+
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(config.read_json_object(types.SimpleNamespace(stream=stream)))
+        self.assertEqual(ctx.exception.status_code, 413)
+
+
+class RunBase(Base, unittest.IsolatedAsyncioTestCase):
+    """Helpers for running the Orchestrator loop against a stub Ollama."""
+
+    def setUp(self):
+        super().setUp()
+        self.ollama = self.enterContext(FakeOllama(installed=[config.DEFAULT_OLLAMA_MODEL]))
+        self.gate = threading.Event()
+        self.addCleanup(self.gate.set)
+        self.enterContext(mock.patch.object(orchestrator, "sync_private_vault"))
+
+    def blocked(self, text):
+        """A chat reply that arrives only once the test opens the gate."""
+        def chat():
+            self.gate.wait(10)
+            return [{"message": {"content": text}}, {"done": True}]
+        return chat
+
+    async def start(self, text="goal", sid="s-1"):
+        messages = [{"role": "user", "content": text}]
+        return await orchestrator.start_run({"session_id": sid, "messages": messages})
+
+    async def events(self, response, until=None):
+        out = []
+        async for line in response.body_iterator:
+            out.append(json.loads(line))
+            if until and until(out[-1]):
+                break
+        return out
+
+    async def finish(self, run):
+        self.assertTrue(await asyncio.to_thread(run.finished.wait, 10))
+
+    def saved(self, sid="s-1"):
+        return json.loads(read(f"sessions/{sid}/session.json"))
+
+    def tool(self, name, **args):
+        return [{"message": {"content": f"using {name}. ", "tool_calls": [{"function": {"name": name, "arguments": args}}]}}, {"done": True}]
+
+
+class Runs(RunBase):
+    async def test_unread_response_does_not_hold_the_slot(self):
+        await self.start()
+        await self.finish(workers.ACTIVE_RUN)
+        self.assertEqual((await self.events(await self.start("again")))[-1], {"done": True})
+
+    async def test_run_continues_after_the_page_leaves(self):
+        self.ollama.chats = [self.tool("post_board", message="hi"), self.blocked("all done")]
+        response = await self.start()
+        run = workers.ACTIVE_RUN
+        await self.events(response, until=lambda e: "status_update" in e)
+        await response.body_iterator.aclose()
+        self.assertEqual(run._watchers, set())
+
+        with self.assertRaises(HTTPException) as ctx:
+            await self.start(sid="s-2")
+        self.assertEqual(ctx.exception.status_code, 409)
+        while len(self.saved()["messages"]) < 2:
+            await asyncio.sleep(0.02)
+        self.assertTrue(self.saved()["running"])
+        self.assertEqual(self.saved()["messages"][1]["content"], "using post_board. ")
+
+        attached = await orchestrator.attach_run("s-1")
+        self.gate.set()
+        events = await self.events(attached)
+        self.assertEqual(events[0]["history"], [{"role": "user", "content": "goal"}])
+        self.assertEqual(events[1]["tool_call"]["name"], "post_board")
+        self.assertIn({"status_update": "Posted a progress update to the Board."}, events)
+        self.assertEqual("".join((e.get("message") or {}).get("content", "") for e in events), "using post_board. all done")
+        self.assertTrue(events[-1]["done"])
+        self.assertFalse(self.saved()["running"])
+        self.assertEqual(self.saved()["messages"][1]["content"], "using post_board. all done")
+        self.assertIsNone(workers.ACTIVE_RUN)
+
+        done = (await self.events(await orchestrator.attach_run("s-1")))[0]
+        self.assertEqual((done["active"], done["interrupted"], len(done["history"])), (False, False, 2))
+
+    async def test_stop_all_ends_the_run_and_its_workers(self):
+        self.ollama.chats = [self.tool("wait_for_workers", timeout_sec=60)]
+        w = fake_worker("busy", "s-1", status="running")
+        response = await self.start()
+        await self.events(response, until=lambda e: "tool_call" in e)
+        t0 = time.monotonic()
+        res = await asyncio.to_thread(workers.stop_all_for_session, "s-1")
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual((res["stopped_workers"], w.status), (["busy"], "exited"))
+        self.assertIsNone(workers.ACTIVE_RUN)
+        self.assertEqual(self.saved()["messages"][-1]["updates"][-1], "Stopped.")
+        self.assertFalse(self.saved()["running"])
+
+    async def test_stop_all_interrupts_a_silent_model(self):
+        self.ollama.chats = [self.blocked("late")]
+        response = await self.start()
+        while not self.ollama.requests:
+            await asyncio.sleep(0.02)
+        await asyncio.to_thread(workers.stop_all_for_session, "s-1")
+        self.assertEqual((await self.events(response))[-1]["done_reason"], "stopped")
+
+    async def test_time_limit_saves_syncs_and_says_so(self):
+        self.ollama.chats = [self.tool("post_board", message="hi"), self.blocked("late")]
+        w = fake_worker("busy", "s-1", status="running")
+        with mock.patch.object(orchestrator, "MAX_RUN_SECONDS", 0.5):
+            events = await self.events(await self.start())
+        self.assertEqual(events[-1]["done_reason"], "time_limit")
+        self.assertIn("limit", events[-2]["status_update"])
+        self.assertIn("and synced", events[-2]["status_update"])
+        self.assertEqual(w.status, "exited")
+        self.assertIn(events[-2]["status_update"], self.saved()["messages"][-1]["updates"])
+        orchestrator.sync_private_vault.assert_called()
+
+    async def test_shutdown_marks_the_run_as_interrupted(self):
+        self.ollama.chats = [self.blocked("late")]
+        await self.start()
+        run = workers.ACTIVE_RUN
+        await asyncio.sleep(0.1)
+        run.task.cancel()
+        await self.finish(run)
+        self.assertTrue((await self.events(await orchestrator.attach_run("s-1")))[0]["interrupted"])
+
+    async def test_a_page_cannot_overwrite_a_running_chat(self):
+        self.ollama.chats = [self.blocked("done")]
+        await self.start()
+        run = workers.ACTIVE_RUN
+        await asyncio.sleep(0.1)
+        body = {"id": "s-1", "title": "New title", "messages": []}
+        with mock.patch.object(server, "read_json_object", mock.AsyncMock(return_value=body)):
+            await server.save_session_api(None)
+        self.assertEqual(len(self.saved()["messages"]), 1)
+        self.gate.set()
+        await self.finish(run)
+        self.assertEqual((self.saved()["title"], len(self.saved()["messages"])), ("New title", 2))
+
+    async def test_a_page_that_stops_reading_is_dropped(self):
+        self.ollama.chats = [[*[{"message": {"content": "x"}}] * 6000, {"done": True}]]
+        response = await self.start()
+        run = workers.ACTIVE_RUN
+        await anext(response.body_iterator)
+        await self.finish(run)
+        self.assertNotIn("done", (await self.events(response))[-1])
+        self.assertEqual(len(self.saved()["messages"][1]["content"]), 6000)
+
+
+class LongRuns(RunBase):
+    def limit(self, text="partial "):
+        return [{"message": {"content": text}}, {"done": True, "done_reason": "length"}]
+
+    def prompts(self):
+        return [b["messages"] for p, b in self.ollama.requests if p == "/api/chat" and b["stream"]]
+
+    async def test_many_token_limits_do_not_end_a_run_that_makes_progress(self):
+        self.ollama.chats = [*[self.limit()] * 5, self.tool("post_board", message="wave 1"), *[self.limit()] * 8]
+        events = await self.events(await self.start())
+        self.assertEqual(len(self.prompts()), 15)
+        self.assertEqual(events[-1], {"done": True})
+
+    async def test_endless_token_limits_end_the_run(self):
+        self.ollama.chats = [self.limit(), self.tool("no_such_tool")] * 50
+        events = await self.events(await self.start())
+        self.assertEqual(events[-1]["done_reason"], "length")
+        self.assertIn("without completing a step", events[-2]["status_update"])
+        self.assertLess(len(self.prompts()), 25)
+
+    async def test_full_context_is_summarized_and_keeps_the_goal(self):
+        write("sessions/s-1/files/big.txt", "x" * 30000)
+        self.ollama.chats = [self.tool("read_file", path="big.txt")] * 12
+        messages = [{"role": "user", "content": "THE GOAL"}, {"role": "assistant", "content": "earlier"}, {"role": "user", "content": "THE REQUEST"}]
+        await self.events(await orchestrator.start_run({"session_id": "s-1", "messages": messages}))
+        self.assertEqual(len(self.prompts()), 13)
+        for prompt in self.prompts():
+            self.assertLess(orchestrator._chars(prompt), orchestrator.COMPACT_AT_CHARS)
+            self.assertEqual([prompt[1]["content"], sum(m["content"] == "THE REQUEST" for m in prompt)], ["THE GOAL", 1])
+            for i, m in enumerate(prompt):
+                if m["role"] == "tool":
+                    self.assertIn(prompt[i - 1]["role"], ("assistant", "tool"))
+        self.assertIn("a summary", json.dumps(self.prompts()[-1]))
+        summaries = [b for p, b in self.ollama.requests if p == "/api/chat" and not b["stream"]]
+        self.assertIn("big.txt", json.dumps(summaries))
+
+    async def test_failed_summary_and_huge_messages_still_shrink(self):
+        convo = [{"role": "system", "content": "sys"}, {"role": "user", "content": "goal " + "g" * 90000},
+                 {"role": "assistant", "content": "old"}, {"role": "user", "content": "request"},
+                 {"role": "assistant", "content": "z" * 90000}]
+        with mock.patch.object(orchestrator, "summarize", side_effect=httpx.ConnectError("down")):
+            await orchestrator._compact_context(convo, convo[3], "m")
+        self.assertLess(orchestrator._chars(convo), orchestrator.COMPACT_AT_CHARS)
+        self.assertTrue(convo[1]["content"].startswith("goal"))
+        self.assertIn("No summary", convo[2]["content"])
+
+    async def test_compaction_fits_with_attached_file_and_long_goal(self):
+        convo = [
+            {"role": "system", "content": "sys\nAttached session file (big.txt):\n\n" + "x" * 32000},
+            {"role": "user", "content": "goal " + "g" * 20000},
+            *[{"role": "assistant", "content": f"step {i} " + "z" * 10000} for i in range(3)],
+            {"role": "user", "content": "request " + "r" * 20000},
+        ]
+        with mock.patch.object(orchestrator, "summarize", return_value="a summary"):
+            await orchestrator._compact_context(convo, convo[-1], "m")
+        self.assertLessEqual(orchestrator._chars(convo), orchestrator.COMPACT_AT_CHARS)
+        self.assertIn("a summary", json.dumps(convo))
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from config import (
     run_git,
     session_dir,
     sessions_root,
+    use_model,
     vault_refusal,
 )
 
@@ -134,6 +135,11 @@ def _write_session_unlocked(sid: str, data: dict[str, Any]) -> None:
     atomic_write(target, json.dumps(data, indent=2))
 
 
+def recorded_workers(sid: str) -> list[str]:
+    with SESSION_FILE_LOCK:
+        return [w for w in (_read_session_unlocked(sid).get("workers") or []) if isinstance(w, str)]
+
+
 def record_session_worker(sid: str, worker: str) -> None:
     if not isinstance(sid, str) or not SESSION_ID_RE.match(sid) or not WORKER_RE.match(worker):
         return
@@ -166,23 +172,45 @@ def record_completed_worker(sid: str, summary: dict[str, Any]) -> None:
         _write_session_unlocked(sid, data)
 
 
+def clean_chat(raw: list[Any]) -> list[dict[str, Any]]:
+    clean = []
+    if len(raw) > 500:
+        raw = [raw[0], *raw[-499:]]  # the first message holds the goal
+    for m in raw:
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
+            entry: dict[str, Any] = {"role": m["role"], "content": m["content"]}
+            if isinstance(m.get("updates"), list):
+                entry["updates"] = [str(u)[:300] for u in m["updates"][-50:]]
+            clean.append(entry)
+    return clean
+
+
+def read_session(sid: str) -> dict[str, Any]:
+    if not os.path.isfile(_session_json_path(sid)):
+        raise HTTPException(status_code=404, detail="Session not found")
+    with SESSION_FILE_LOCK:
+        return _read_session_unlocked(sid)
+
+
+def save_run(sid: str, messages: list[dict[str, Any]], running: bool) -> None:
+    """Save a run's chat. `running` stays set if the server dies, which shows that the run was cut off."""
+    with SESSION_FILE_LOCK:
+        data = _read_session_unlocked(sid)
+        data.update(messages=clean_chat(messages), running=running, intake_done=True, updated_at=time.time())
+        _write_session_unlocked(sid, data)
+
+
 def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
     sid = session.get("id")
     if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
         raise HTTPException(status_code=400, detail="Invalid session id")
     title = str(session.get("title", "Orchestrator"))[:80]
-    raw_msgs = session.get("messages", [])
-    if not isinstance(raw_msgs, list):
+    raw_msgs = session.get("messages")
+    if raw_msgs is not None and not isinstance(raw_msgs, list):
         raise HTTPException(status_code=400, detail="messages must be a list")
-    clean_msgs = []
-    for m in raw_msgs[-60:]:
-        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
-            entry: dict[str, Any] = {"role": m["role"], "content": str(m["content"])}
-            if isinstance(m.get("updates"), list):
-                entry["updates"] = [str(u)[:300] for u in m["updates"][-50:]]
-            clean_msgs.append(entry)
     with SESSION_FILE_LOCK:
         prev = _read_session_unlocked(sid)
+        clean_msgs = prev["messages"] if raw_msgs is None else clean_chat(raw_msgs)
         workers = [str(w) for w in (prev.get("workers") or []) if isinstance(w, str)]
         completed = [c for c in (prev.get("completed_workers") or []) if isinstance(c, dict)]
         for w in (session.get("workers") or []):
@@ -194,6 +222,8 @@ def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
             "title": title,
             "updated_at": time.time(),
             "intake_done": intake_done,
+            # A save without messages comes from the active run, so keep a crash's running flag only then.
+            "running": bool(prev.get("running")) and raw_msgs is None,
             "messages": clean_msgs,
             "workers": workers,
             "completed_workers": completed[-40:],
@@ -214,7 +244,7 @@ async def generate_session_title(sid: str, prompt: str, model_id: str) -> str:
                 resp = await client.post(
                     f"{OLLAMA_URL}/api/chat",
                     json={
-                        "model": ollama_model,
+                        "model": use_model(ollama_model),
                         "stream": False,
                         "think": False,
                         "messages": [
@@ -306,7 +336,7 @@ def append_board_entry(sender: str, message: str, session_id: str = "") -> str:
     return line.strip()
 
 
-def summarize(model_name: str, instruction: str, entries: list[str], timeout: float = 60.0) -> str:
+def summarize(model_name: str, instruction: str, entries: list[str], timeout: float = 60.0, num_ctx: int = 8192) -> str:
     """Summarize every entry, in chunks that fit the context window. Raises if the model returns nothing."""
     chunks = [""]
     for entry in entries:
@@ -319,11 +349,11 @@ def summarize(model_name: str, instruction: str, entries: list[str], timeout: fl
         resp = httpx.post(
             f"{OLLAMA_URL}/api/chat",
             json={
-                "model": model_name,
+                "model": use_model(model_name),
                 "stream": False,
                 "think": False,
                 "messages": [{"role": "system", "content": instruction}, {"role": "user", "content": content}],
-                "options": {"num_ctx": 8192},
+                "options": {"num_ctx": num_ctx},
             },
             timeout=timeout,
         )
