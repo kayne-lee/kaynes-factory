@@ -522,7 +522,9 @@ def start_worker_session(
         raise HTTPException(status_code=400, detail="Invalid parent worker name")
 
     model = model or DEFAULT_MODELS[mode]
-    lm_studio.ensure_model(model)
+    ensured = lm_studio.ensure_model(model)
+    if isinstance(ensured, dict) and ensured.get("model"):
+        model = str(ensured["model"])
     require_model(model)
     estimate = hardware.estimate_workers(mode)
     cap = estimate["max_workers"]

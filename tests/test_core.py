@@ -1279,6 +1279,7 @@ class LMLifecycle(Base):
         super().setUp()
         self.reachable = False
         self.loaded = []
+        self.kinds = {}
         self.calls = []
         self.enterContext(mock.patch.object(lm_studio, "ENABLED", True))
         self.enterContext(mock.patch.object(lm_studio, "IDLE_SECONDS", 300.0))
@@ -1298,7 +1299,11 @@ class LMLifecycle(Base):
             self.reachable = True
             return ok()
         if args[:2] == ["ps", "--json"]:
-            return ok(json.dumps([{"modelKey": name} for name in self.loaded]))
+            return ok(json.dumps([
+                {"modelKey": name, "type": self.kinds.get(name, "llm"),
+                 "trainedForToolUse": self.kinds.get(name, "llm") in ("llm", "vlm")}
+                for name in self.loaded
+            ]))
         if args[0] == "load":
             self.loaded.append(args[1])
             return ok()
@@ -1314,7 +1319,10 @@ class LMLifecycle(Base):
 
     def test_cold_prompt_starts_server_and_loads_model(self):
         res = lm_studio.ensure_model("model-a")
-        self.assertEqual(res, {"enabled": True, "model": "model-a", "started_server": True})
+        self.assertEqual(res, {
+            "enabled": True, "model": "model-a", "requested_model": "model-a",
+            "started_server": True, "reused_loaded_model": False,
+        })
         self.assertEqual(self.loaded, ["model-a"])
         self.assertEqual([cmd[1:] for cmd in self.calls], [
             ["server", "start"],
@@ -1332,12 +1340,32 @@ class LMLifecycle(Base):
         self.assertEqual([cmd[1:] for cmd in self.calls], [["ps", "--json"]])
         self.assertEqual(self.loaded, ["model-a"])
 
-    def test_reachable_server_loads_missing_model_without_restart(self):
+    def test_reachable_server_loads_selected_model_when_no_model_is_loaded(self):
+        self.reachable = True
+        res = lm_studio.ensure_model("model-a")
+        self.assertEqual(self.loaded, ["model-a"])
+        self.assertFalse(res["reused_loaded_model"])
+        self.assertNotIn(["server", "start"], [cmd[1:] for cmd in self.calls])
+
+    def test_reachable_server_reuses_already_loaded_tool_model(self):
         self.reachable = True
         self.loaded = ["other"]
-        lm_studio.ensure_model("model-a")
-        self.assertEqual(self.loaded, ["other", "model-a"])
+        res = lm_studio.ensure_model("model-a")
+        self.assertEqual(res["model"], "other")
+        self.assertEqual(res["requested_model"], "model-a")
+        self.assertTrue(res["reused_loaded_model"])
+        self.assertEqual(self.loaded, ["other"])
+        self.assertNotIn(["load", "model-a"], [cmd[1:3] for cmd in self.calls])
         self.assertNotIn(["server", "start"], [cmd[1:] for cmd in self.calls])
+        self.assertIn("other", config.USED_MODELS)
+
+    def test_loaded_embedding_model_is_not_reused(self):
+        self.reachable = True
+        self.loaded = ["embed"]
+        self.kinds["embed"] = "embeddings"
+        res = lm_studio.ensure_model("model-a")
+        self.assertEqual(res["model"], "model-a")
+        self.assertEqual(self.loaded, ["embed", "model-a"])
 
     def test_missing_lms_cli_and_server_down_is_actionable(self):
         with mock.patch.object(lm_studio, "_lms_bin", return_value=None):
@@ -1708,6 +1736,18 @@ class Runs(RunBase):
         with mock.patch.object(lm_studio, "ensure_model", return_value={"enabled": False}) as ensure:
             await self.events(await self.start())
         ensure.assert_called_once_with(config.DEFAULT_MODEL)
+
+    async def test_start_run_uses_and_reports_the_reused_loaded_model(self):
+        ensured = {"enabled": True, "model": "other-loaded", "requested_model": config.DEFAULT_MODEL,
+                   "reused_loaded_model": True}
+        with mock.patch.object(lm_studio, "ensure_model", return_value=ensured), \
+                mock.patch.object(orchestrator, "require_model", side_effect=lambda m: m):
+            events = await self.events(await self.start())
+        self.assertEqual(self.stub.requests[0][1]["model"], "other-loaded")
+        self.assertTrue(any(
+            "reusing already-loaded model 'other-loaded'" in e.get("status_update", "")
+            for e in events
+        ))
 
     async def test_propose_plan_waits_for_approval_then_continues(self):
         step = {"name": "scout-1", "role": "scout", "task": "map the market"}

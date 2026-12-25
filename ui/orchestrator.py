@@ -379,7 +379,9 @@ async def generate_intake_questions(body: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Prompt is required")
 
     model = await asyncio.to_thread(resolve_model, model_id)
-    await asyncio.to_thread(lm_studio.ensure_model, model)
+    ensured = await asyncio.to_thread(lm_studio.ensure_model, model)
+    if isinstance(ensured, dict) and ensured.get("model"):
+        model = str(ensured["model"])
     questions: list[dict[str, Any]] = []
 
     try:
@@ -557,7 +559,9 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
 
 async def compact_chat_messages(body: dict[str, Any]) -> dict[str, Any]:
     model_id = body.get("model", DEFAULT_LIGHT_MODEL)
-    await asyncio.to_thread(lm_studio.ensure_model, model_id)
+    ensured = await asyncio.to_thread(lm_studio.ensure_model, model_id)
+    if isinstance(ensured, dict) and ensured.get("model"):
+        model_id = str(ensured["model"])
     model = await asyncio.to_thread(require_model, model_id)
     raw_messages = body.get("messages")
     if not isinstance(raw_messages, list) or len(raw_messages) < 3:
@@ -1033,11 +1037,14 @@ async def start_run(body: dict[str, Any]) -> StreamingResponse:
     else:
         session_id = session_id.strip()
 
-    model_id = body.get("model", DEFAULT_LIGHT_MODEL)
+    requested_model_id = body.get("model", DEFAULT_LIGHT_MODEL)
+    model_id = requested_model_id
     chat_mode = body.get("mode", "light")
     if not isinstance(chat_mode, str) or chat_mode not in ("light", "overnight"):
         chat_mode = "light"
-    await asyncio.to_thread(lm_studio.ensure_model, model_id)
+    ensured = await asyncio.to_thread(lm_studio.ensure_model, model_id)
+    if isinstance(ensured, dict) and ensured.get("model"):
+        model_id = str(ensured["model"])
     model = await asyncio.to_thread(require_model, model_id)
 
     raw_messages = body.get("messages")
@@ -1126,6 +1133,10 @@ async def start_run(body: dict[str, Any]) -> StreamingResponse:
     convo: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}, *clean_messages]
 
     run = OrchestratorRun(session_id, clean_chat(raw_messages))
+    if isinstance(ensured, dict) and ensured.get("reused_loaded_model"):
+        run._updates.append(
+            f"Model '{requested_model_id}' wasn't loaded; reusing already-loaded model '{model_id}'."
+        )
     with wk.ORCHESTRATOR_LOCK:
         if wk.ACTIVE_RUN is not None:
             raise HTTPException(

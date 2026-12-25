@@ -73,7 +73,7 @@ def _wait_reachable(seconds: float) -> bool:
         time.sleep(0.25)
 
 
-def _lms_loaded() -> list[str] | None:
+def _lms_ps() -> list[dict[str, Any]] | None:
     lms = _lms_bin()
     if not lms:
         return None
@@ -86,14 +86,34 @@ def _lms_loaded() -> list[str] | None:
         return None
     if not isinstance(data, list):
         return None
-    names: list[str] = []
+    models: list[dict[str, Any]] = []
     for item in data:
         if not isinstance(item, dict):
             continue
         name = item.get("modelKey") or item.get("identifier")
         if isinstance(name, str) and name:
-            names.append(name)
-    return names
+            models.append({
+                "name": name,
+                "type": str(item.get("type") or "llm"),
+                "tool_use": item.get("trainedForToolUse") is not False,
+            })
+    return models
+
+
+def _lms_loaded() -> list[str] | None:
+    models = _lms_ps()
+    return None if models is None else [m["name"] for m in models]
+
+
+def _pick_loaded(models: list[dict[str, Any]], requested: str) -> str | None:
+    chat = [m for m in models if m["type"] in ("llm", "vlm")]
+    for m in chat:
+        if m["name"] == requested:
+            return m["name"]
+    for m in chat:
+        if m["tool_use"]:
+            return m["name"]
+    return chat[0]["name"] if chat else None
 
 
 def _work_active() -> bool:
@@ -127,21 +147,34 @@ def ensure_model(model: str) -> dict[str, Any]:
             if not _wait_reachable(30.0):
                 raise HTTPException(status_code=503, detail="Started LM Studio server but it did not become reachable.")
             started = True
-        config.use_model(model)
-        loaded = _lms_loaded() if lms else None
-        if loaded is not None and model not in loaded:
-            res = _run(
-                [lms, "load", model, "--context-length", str(config.CONTEXT_TOKENS), "--parallel", str(PARALLEL)],
-                timeout=MODEL_LOAD_TIMEOUT,
-            )
-            if res is None or res.returncode != 0:
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"Could not load model '{model}' in LM Studio: {_error_text(res)}",
-                )
+        actual = model
+        loaded_models = _lms_ps() if lms else None
+        if loaded_models is not None:
+            loaded = [m["name"] for m in loaded_models]
+            if model not in loaded:
+                reused = _pick_loaded(loaded_models, model)
+                if reused:
+                    actual = reused
+                else:
+                    res = _run(
+                        [lms, "load", model, "--context-length", str(config.CONTEXT_TOKENS), "--parallel", str(PARALLEL)],
+                        timeout=MODEL_LOAD_TIMEOUT,
+                    )
+                    if res is None or res.returncode != 0:
+                        raise HTTPException(
+                            status_code=503,
+                            detail=f"Could not load model '{model}' in LM Studio: {_error_text(res)}",
+                        )
+        config.use_model(actual)
         config.clear_model_cache()
         _LAST_ACTIVITY = time.monotonic()
-        return {"enabled": True, "model": model, "started_server": started}
+        return {
+            "enabled": True,
+            "model": actual,
+            "requested_model": model,
+            "started_server": started,
+            "reused_loaded_model": actual != model,
+        }
 
 
 def _shutdown_locked() -> bool:
