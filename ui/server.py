@@ -74,8 +74,9 @@ async def lifespan(_app: FastAPI):
             run.task.cancel()
             await asyncio.wait([run.task], timeout=5)
         with wk.SESSIONS_LOCK:
-            active = [s for s in wk.SESSIONS.values() if s is not None]
+            active = [s for s in wk.SESSIONS.values() if s is not None and hasattr(s, "stop")]
             wk.SESSIONS.clear()
+            wk.SPAWN_QUEUE.clear()
         for sess in active:
             sess.stop(wait_timeout=1.5)
 
@@ -137,14 +138,20 @@ def get_index():
 def get_state(session_id: str = ""):
     with wk.SESSIONS_LOCK:
         live = [s.to_dict() for s in wk.SESSIONS.values() if s is not None]
-        running = sum(1 for s in wk.SESSIONS.values() if s is None or s.status == "running")
+        running_names = sorted(n for n, s in wk.SESSIONS.items() if s is not None and s.status == "running")
+        starting_names = sorted(n for n, s in wk.SESSIONS.items() if s is None)
+        queued_names = sorted(n for n, s in wk.SESSIONS.items() if s is not None and s.status == "queued")
     with wk.ORCHESTRATOR_LOCK:
         active_orch = wk.ACTIVE_RUN.session_id if wk.ACTIVE_RUN else None
     hw = hardware.probe_hardware()
     estimates = {}
     for mode_name in ("light", "overnight"):
         estimate = hardware.estimate_workers(mode_name, hw)
-        estimate["running_workers"] = running
+        estimate["running_workers"] = len(running_names)
+        estimate["starting_workers"] = len(starting_names)
+        estimate["active_workers"] = [*running_names, *starting_names]
+        estimate["queued_workers"] = len(queued_names)
+        estimate["queued_worker_names"] = queued_names
         estimates[mode_name] = estimate
     return {
         "repo": os.path.basename(REPO_ROOT),
@@ -380,7 +387,7 @@ async def cleanup_worker(request: Request):
 
     with wk.SESSIONS_LOCK:
         session = wk.SESSIONS.get(worker)
-    if session is not None and session.status in ("running", "waiting"):
+    if session is not None and session.status in ("running", "waiting", "queued"):
         await asyncio.to_thread(wk.stop_worker, worker)
 
     cmd = [os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), worker]

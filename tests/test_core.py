@@ -137,6 +137,7 @@ class Base(unittest.TestCase):
         git("add", "-A")
         git("commit", "-qm", "init")
         workers.SESSIONS.clear()
+        workers.clear_spawn_queue()
 
 
 class WorkerBranches(Base):
@@ -863,11 +864,18 @@ class UiServer(Base):
         self.assertEqual(state["worker_estimates"]["light"]["max_workers"], 1)
         self.assertEqual(state["worker_estimates"]["overnight"]["max_workers"], 3)
         self.assertIn("running_workers", state["worker_estimates"]["light"])
+        self.assertIn("queued_workers", state["worker_estimates"]["light"])
+        self.assertIn("active_workers", state["worker_estimates"]["light"])
+        self.assertEqual(state["worker_estimates"]["light"]["limiting_factor"], "parallel_slots")
+        self.assertIn("40%", state["worker_estimates"]["light"]["limiting_detail"])
+
+
+REAL_WORKER_SESSION = workers.WorkerSession
 
 
 def fake_worker(name, sid, status="exited", exit_code=0):
     """A WorkerSession with full buffers and no process behind it."""
-    s = workers.WorkerSession.__new__(workers.WorkerSession)
+    s = REAL_WORKER_SESSION.__new__(REAL_WORKER_SESSION)
     s.__dict__.update(
         name=name, session_id=sid, mode="light", model="m", task="t" * 2000, status=status, exit_code=exit_code,
         started_at=0, finished_at=5, last_event="event", last_line="line", events=["e" * 160] * 60,
@@ -1484,18 +1492,19 @@ class ModelUnload(Base):
         self.assertIn(self.model_name, self.loaded_now())
 
 
-    def test_hardware_budget_blocks_spawn_with_clear_429(self):
+    def test_hardware_budget_queues_spawn_with_clear_message(self):
         fake_worker("busy", "s-1", status="running")
         estimate = {"mode": "light", "budget_pct": 40.0, "max_workers": 1, "parallel_slots": 4,
                     "gpu_util_pct": 50.0, "ram_free_pct": 60.0,
-                    "limits": {"gpu": 1, "ram": 10, "cpu": 4, "env": None}}
+                    "limits": {"gpu": 1, "ram": 10, "cpu": 4, "env": None},
+                    "limiting_factor": "gpu",
+                    "limiting_detail": "GPU 50% leaves 1 of 4 slots"}
         with mock.patch.object(workers, "require_model", return_value="m"), \
                 mock.patch.object(hardware, "estimate_workers", return_value=estimate):
-            with self.assertRaises(HTTPException) as ctx:
-                workers.start_worker_session("next", "light", task="t")
-        self.assertEqual(ctx.exception.status_code, 429)
-        detail = ctx.exception.detail
-        for part in ("light", "1/1", "40%", "GPU 50%", "RAM 60%", "parallel 4"):
+            res = workers.start_worker_session("next", "light", task="t")
+        self.assertEqual(res["status"], "queued")
+        detail = res["message"]
+        for part in ("light", "1/1", "40%", "GPU 50%", "RAM 60%", "parallel 4", "gpu", "busy", "queued"):
             self.assertIn(part, detail)
 
     def test_starting_worker_counts_against_hardware_budget(self):
@@ -1505,9 +1514,9 @@ class ModelUnload(Base):
                     "limits": {"gpu": 1, "ram": 10, "cpu": 4, "env": None}}
         with mock.patch.object(workers, "require_model", return_value="m"), \
                 mock.patch.object(hardware, "estimate_workers", return_value=estimate):
-            with self.assertRaises(HTTPException) as ctx:
-                workers.start_worker_session("next", "light", task="t")
-        self.assertEqual(ctx.exception.status_code, 429)
+            res = workers.start_worker_session("next", "light", task="t")
+        self.assertEqual(res["status"], "queued")
+        self.assertIn("starting", res["message"])
 
     def test_zero_budget_message_mentions_budget_env(self):
         estimate = {"mode": "light", "budget_pct": 40.0, "max_workers": 0, "parallel_slots": 4,
@@ -1521,6 +1530,8 @@ class ModelUnload(Base):
         detail = ctx.exception.detail
         self.assertIn("0 concurrent workers", detail)
         self.assertIn("FACTORY_LIGHT_BUDGET", detail)
+        self.assertIn("limiting factor: gpu", detail)
+        self.assertIn("65%", detail)
         self.assertNotIn("Wait for one to finish", detail)
 
     def test_busy_gpu_from_inference_does_not_block_spawn_with_cap_zero(self):
@@ -1781,6 +1792,144 @@ class ModelList(Base):
         self.assertEqual(set(state["default_models"].values()) - {m["id"] for m in state["models"]}, set())
 
 
+class SpawnQueue(Base):
+    ESTIMATE = {
+        "mode": "light", "budget_pct": 40.0, "max_workers": 1, "parallel_slots": 4,
+        "gpu_util_pct": 0.0, "ram_free_pct": 60.0,
+        "limits": {"gpu": 1, "ram": 19, "cpu": 4, "env": None},
+        "limiting_factor": "parallel_slots",
+        "limiting_detail": "40% of 4 parallel slots = 1",
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+
+        def make(worker, mode, model, proc, fd, task="", session_id="", role="general", parent="orchestrator", **kw):
+            self.calls.append({"name": worker, "mode": mode, "model": model, "task": task,
+                               "session_id": session_id, "role": role, "parent": parent, **kw})
+            s = types.SimpleNamespace(name=worker, status="running", session_id=session_id, mode=mode,
+                                      model=model, task=task, role=role, parent=parent, exit_code=None)
+            s.to_dict = lambda: {"name": worker, "status": s.status, "session_id": session_id,
+                                 "mode": mode, "model": model, "task": task, "role": role, "parent": parent}
+            return s
+
+        self.pty = mock.Mock(side_effect=lambda: (os.open(os.devnull, os.O_RDONLY), os.open(os.devnull, os.O_RDWR)))
+        self.popen = mock.Mock(return_value=types.SimpleNamespace(pid=12345))
+        self.enterContext(mock.patch.object(workers, "require_model", return_value="m"))
+        self.enterContext(mock.patch.object(workers.lm_studio, "ensure_model", return_value=None))
+        self.enterContext(mock.patch.object(hardware, "estimate_workers", return_value=self.ESTIMATE))
+        self.enterContext(mock.patch.object(workers.pty, "openpty", self.pty))
+        self.enterContext(mock.patch.object(workers, "subprocess", types.SimpleNamespace(Popen=self.popen)))
+        self.enterContext(mock.patch.object(workers, "WorkerSession", side_effect=make))
+
+    def spawn(self, name, *, mode="light", model="m", task="t", sid="s-1", role="general", parent="orchestrator", output_files=None):
+        kwargs = {"output_files": output_files} if output_files else {}
+        res = workers.start_worker_session(name, mode, model, task, session_id=sid, role=role, parent=parent, **kwargs)
+        return res
+
+    def test_at_cap_spawn_queues_visible_then_drains_in_order(self):
+        busy = fake_worker("busy", "s-1", status="running")
+        res1 = self.spawn("q1", task="first", role="scout", output_files=["files/a.md"])
+        self.assertEqual((res1["status"], res1["name"], res1["queue_position"]), ("queued", "q1", 1))
+        self.assertEqual(res1["session"]["status"], "queued")
+        self.assertEqual(res1["session"]["output_files"], ["files/a.md"])
+        self.assertEqual(res1["session"]["task"], "first")
+        self.pty.assert_not_called()
+        self.popen.assert_not_called()
+        # starting placeholders also hold a slot
+        workers.SESSIONS["starting"] = None
+        res2 = self.spawn("q2", mode="overnight", task="second", role="analyst")
+        self.assertEqual((res2["status"], res2["queue_position"]), ("queued", 2))
+        self.pty.assert_not_called()
+        del workers.SESSIONS["starting"]
+        listed = {w["name"]: w for w in workers.list_workers()}
+        self.assertEqual(listed["q1"]["session"]["status"], "queued")
+        self.assertEqual(listed["q2"]["session"]["status"], "queued")
+        self.assertEqual(listed["q1"]["role"], "scout")
+        briefs = {b["name"]: b for b in workers.worker_briefs("s-1")}
+        self.assertEqual((briefs["q1"]["status"], briefs["q2"]["status"]), ("queued", "queued"))
+
+        # finish the busy worker; queue drains one at a time, FIFO
+        busy.status = "exited"
+        workers.drain_queue()
+        self.assertEqual(workers.SESSIONS["q1"].status, "running")
+        self.assertEqual(workers.SESSIONS["q2"].status, "queued")
+        self.assertEqual([c["name"] for c in self.calls], ["q1"])
+        self.assertEqual(self.calls[0]["task"], "first")
+        self.assertEqual(self.calls[0]["role"], "scout")
+        self.assertEqual(self.calls[0]["output_files"], ["files/a.md"])
+        self.assertEqual(self.pty.call_count, 1)
+
+        workers.SESSIONS["q1"].status = "exited"
+        workers.drain_queue()
+        self.assertEqual(workers.SESSIONS["q2"].status, "running")
+        self.assertEqual([c["name"] for c in self.calls], ["q1", "q2"])
+        self.assertEqual(len(workers.SPAWN_QUEUE), 0)
+
+    def test_stop_worker_cancels_queued_entry(self):
+        fake_worker("busy", "s-1", status="running")
+        res = self.spawn("q1")
+        self.assertEqual(res["status"], "queued")
+        self.assertTrue(workers.stop_worker("q1", "s-1"))
+        self.assertNotIn("q1", workers.SESSIONS)
+        self.assertEqual(len(workers.SPAWN_QUEUE), 0)
+        self.assertFalse(workers.stop_worker("q1", "s-1"))
+        workers.SESSIONS["busy"].status = "exited"
+        workers.drain_queue()
+        self.assertEqual(self.calls, [])
+
+    def test_drain_drops_queued_child_when_requester_disappears(self):
+        add_worker("planner-1")
+        busy = fake_worker("busy", "s-1", status="running")
+        planner = fake_worker("planner-1", "s-1", status="running")
+        planner.role = "planner"
+        sessions.record_session_worker("s-1", "planner-1", {"role": "planner", "parent": "orchestrator"})
+        res = self.spawn("q-child", role="scout", parent="planner-1")
+        self.assertEqual(res["status"], "queued")
+        planner.status = "exited"
+        busy.status = "exited"
+        workers.drain_queue()
+        self.assertNotIn("q-child", workers.SESSIONS)
+        self.assertEqual(len(workers.SPAWN_QUEUE), 0)
+        self.assertEqual(self.calls, [])
+        failed = [c for c in sessions.read_session("s-1")["completed_workers"] if c["name"] == "q-child"]
+        self.assertTrue(failed)
+        self.assertEqual(failed[-1]["status"], "failed")
+
+    def test_wait_for_workers_drains_queue_and_state_reports_holders(self):
+        busy = fake_worker("busy", "s-1", status="running")
+        res = self.spawn("q1")
+        self.assertEqual(res["status"], "queued")
+        with mock.patch.object(hardware, "probe_hardware", return_value=HardwareBudget.HW), \
+             mock.patch.object(server, "load_models", return_value=[]):
+            state = server.get_state("s-1")
+        est = state["worker_estimates"]["light"]
+        self.assertEqual(est["running_workers"], 1)
+        self.assertEqual(est["queued_workers"], 1)
+        self.assertEqual(est["active_workers"], ["busy"])
+        self.assertEqual(est["queued_worker_names"], ["q1"])
+        self.assertEqual(est["limiting_factor"], "parallel_slots")
+        self.assertIn("q1", [w["name"] for w in state["workers"] if w["session"]["status"] == "queued"])
+
+        def free_busy():
+            time.sleep(0.2)
+            busy.status = "exited"
+            workers.drain_queue()
+        threading.Thread(target=free_busy, daemon=True).start()
+        waited = orchestrator._execute_tool("wait_for_workers", {"timeout_sec": 5}, "s-1", "light")
+        self.assertEqual(waited["status"], "updated")
+        self.assertEqual(workers.SESSIONS["q1"].status, "running")
+        self.assertEqual([c["name"] for c in self.calls], ["q1"])
+        self.assertEqual(len(workers.SPAWN_QUEUE), 0)
+
+    def test_spawn_status_line_reports_queued(self):
+        res = {"name": "q1", "status": "queued", "message": "queued behind busy"}
+        line = orchestrator._status_line("spawn_worker", {"name": "q1", "mode": "light"}, res, "light")
+        self.assertIn("Queued", line)
+        self.assertIn("q1", line)
+
+
 class HardwareBudget(Base):
     HW = {
         "gpu_util_pct": 0,
@@ -1889,6 +2038,34 @@ class HardwareBudget(Base):
         config.MAX_CONCURRENT_WORKERS = 1
         result = hardware.estimate_workers("overnight", self.hw())
         self.assertEqual((result["max_workers"], result["limits"]["env"]), (1, 1))
+        self.assertEqual(result["limiting_factor"], "env")
+        self.assertIn("FACTORY_MAX_WORKERS", result["limiting_detail"])
+
+    def test_estimate_exposes_limiting_factor_and_computed_numbers(self):
+        light = hardware.estimate_workers("light", self.hw())
+        self.assertEqual(light["limiting_factor"], "parallel_slots")
+        self.assertIn("parallel_slots", light["limiting_factors"])
+        self.assertIn("40%", light["limiting_detail"])
+        self.assertIn("4", light["limiting_detail"])
+        self.assertIn("= 1", light["limiting_detail"])
+        ram = hardware.estimate_workers("light", self.hw(ram_free_pct=2.0))
+        self.assertEqual(ram["max_workers"], 0)
+        self.assertEqual(ram["limiting_factor"], "ram")
+        self.assertIn("2%", ram["limiting_detail"])
+        self.assertIn("GiB", ram["limiting_detail"])
+        loaded10 = [{**self.HW["loaded_models"][0], "parallel": 10}]
+        cpu = hardware.estimate_workers("light", self.hw(cpu_cores=3, loaded_models=loaded10))
+        self.assertEqual(cpu["limiting_factor"], "cpu")
+        self.assertIn("3 cores", cpu["limiting_detail"])
+        gpu = hardware.estimate_workers("light", self.hw(gpu_util_pct=65))
+        self.assertEqual(gpu["limiting_factor"], "gpu")
+        self.assertIn("65%", gpu["limiting_detail"])
+        self.assertIn("baseline", gpu["limiting_detail"])
+        self.assertIn("1-slot", gpu["limiting_detail"])
+        # #98 floor stays intact: high GPU from the orchestrator still allows one light worker.
+        busy = hardware.estimate_workers("light", self.hw(gpu_util_pct=99, ram_free_pct=42.0))
+        self.assertGreaterEqual(busy["max_workers"], 1)
+        self.assertEqual(busy["limiting_factor"], "gpu")
 
     def test_probe_hardware_parses_and_caches(self):
         old_cache = hardware._PROBE_CACHE

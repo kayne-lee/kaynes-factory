@@ -109,6 +109,7 @@
     const summary = String(node.summary || "").replace(/\s+/g, " ").trim();
     if (node.status === "planned") return task ? `Planned: ${task}` : "Planned step";
     if (node.status === "waiting") return summary || "Waiting on helpers";
+    if (node.status === "queued") return summary || "Queued for a free slot";
     if (node.status === "running") {
       if (summary) return summary;
       return task ? `Working on: ${task}` : "Working";
@@ -381,6 +382,7 @@
       if (l) {
         if (l.status === "running") status = "running";
         else if (l.status === "waiting") status = "waiting";
+        else if (l.status === "queued") status = "queued";
         else status = l.exit_code ? "failed" : "finished";
       } else if (c) {
         if (c.status === "merged") status = "merged";
@@ -391,7 +393,7 @@
       }
       // A completed merged/failed record wins over a stale live copy after the server pops it.
       if (c && c.status === "merged") status = "merged";
-      else if (c && c.status === "failed" && status !== "running" && status !== "waiting") status = "failed";
+      else if (c && c.status === "failed" && status !== "running" && status !== "waiting" && status !== "queued") status = "failed";
       const r = roleInfo(roles, role);
       const displayColor = (r.role === "general") ? fallbackWorkerColor(name) : r.color;
       nodes.push({

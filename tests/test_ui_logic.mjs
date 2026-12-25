@@ -387,6 +387,27 @@ const tests = {
     const missing = page.$("hardware-pill").textContent;
     for (const part of ["Light 40%", "1/1 workers", "GPU ?", "RAM ?"]) assert.ok(missing.includes(part), missing);
   },
+  async "the hardware pill reports queued workers and the limiting factor"() {
+    const page = makePage({});
+    await settle();
+    page.server.estimates = {
+      light: {
+        mode: "light", budget_pct: 40, max_workers: 1, running_workers: 1, queued_workers: 2,
+        gpu_util_pct: 99, ram_free_pct: 35, parallel_slots: 4,
+        limiting_factor: "gpu", limiting_detail: "GPU 99% leaves 1 of 4 slots",
+        active_workers: ["busy"], queued_worker_names: ["q1", "q2"]
+      }
+    };
+    await page.run("fetchState()");
+    const text = page.$("hardware-pill").textContent;
+    for (const part of ["Light 40%", "1/1 running, 2 queued", "limit: gpu", "GPU 99%", "RAM 35% free"]) {
+      assert.ok(text.includes(part), text);
+    }
+    const title = page.$("hardware-pill").title;
+    assert.ok(title.includes("GPU 99% leaves 1 of 4 slots"), title);
+    assert.ok(title.includes("busy"), title);
+    assert.ok(title.includes("q1"), title);
+  },
   async "graph model maps roles, statuses, plans and parent edges"() {
     const page = makePage({});
     await settle();
