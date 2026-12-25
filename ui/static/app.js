@@ -151,8 +151,16 @@ function renderHardwarePill() {
   const gpu = est.gpu_util_pct == null ? "GPU ?" : `GPU ${Math.round(est.gpu_util_pct)}%`;
   const ram = est.ram_free_pct == null ? "RAM ?" : `RAM ${Math.round(est.ram_free_pct)}% free`;
   const running = est.running_workers ?? 0;
-  el.textContent = `${label} ${Math.round(est.budget_pct)}% | ${running}/${est.max_workers} workers | ${gpu} | ${ram}`;
-  el.title = `${label} mode allows up to ${Math.round(est.budget_pct)}% of GPU/RAM budget (max ${est.max_workers} workers; LM Studio parallel ${est.parallel_slots}). Set FACTORY_LIGHT_BUDGET or FACTORY_OVERNIGHT_BUDGET to change.`;
+  const queued = est.queued_workers ?? 0;
+  const limit = est.limiting_factor ? ` | limit: ${String(est.limiting_factor).replace(/_/g, " ")}` : "";
+  const counts = queued > 0 ? `${running}/${est.max_workers} running, ${queued} queued` : `${running}/${est.max_workers} workers`;
+  el.textContent = `${label} ${Math.round(est.budget_pct)}% | ${counts}${limit} | ${gpu} | ${ram}`;
+  let title = `${label} mode allows up to ${Math.round(est.budget_pct)}% of GPU/RAM budget (max ${est.max_workers} workers; LM Studio parallel ${est.parallel_slots}).`;
+  if (est.limiting_detail) title += ` Limiting factor: ${est.limiting_factor} (${est.limiting_detail}).`;
+  if (Array.isArray(est.active_workers) && est.active_workers.length) title += ` Active: ${est.active_workers.join(", ")}.`;
+  if (Array.isArray(est.queued_worker_names) && est.queued_worker_names.length) title += ` Queued: ${est.queued_worker_names.join(", ")}.`;
+  title += " Set FACTORY_LIGHT_BUDGET or FACTORY_OVERNIGHT_BUDGET to change.";
+  el.title = title;
 }
 
 function selectModel(id) {
@@ -1124,7 +1132,7 @@ function getSessionRunningWorkers() {
   const cur = currentSession();
   if (!cur) return [];
   const owned = new Set(cur.workers || []);
-  return state.live_sessions.filter(s => (s.status === "running" || s.status === "waiting") && (s.session_id === cur.id || owned.has(s.name)));
+  return state.live_sessions.filter(s => (s.status === "running" || s.status === "waiting" || s.status === "queued") && (s.session_id === cur.id || owned.has(s.name)));
 }
 
 function updateRunBanner() {
@@ -1138,7 +1146,10 @@ function updateRunBanner() {
   if (document.activeElement?.closest(".hidden")) document.getElementById("chat-input").focus();
   const parts = [];
   if (orchActive) parts.push("Orchestrator active");
-  if (running.length) parts.push(`${running.length} subagent${running.length === 1 ? "" : "s"} running`);
+  const queuedCount = running.filter(s => s.status === "queued").length;
+  const liveCount = running.length - queuedCount;
+  if (liveCount) parts.push(`${liveCount} subagent${liveCount === 1 ? "" : "s"} running`);
+  if (queuedCount) parts.push(`${queuedCount} queued`);
   text.textContent = parts.join(" | ");
 }
 
@@ -1150,7 +1161,7 @@ function renderAgentCards() {
 
   const runningMap = new Map();
   for (const s of state.live_sessions) {
-    if ((s.status === "running" || s.status === "waiting") && (s.session_id === cur?.id || owned.has(s.name))) {
+    if ((s.status === "running" || s.status === "waiting" || s.status === "queued") && (s.session_id === cur?.id || owned.has(s.name))) {
       runningMap.set(s.name, { name: s.name, session: s });
     }
   }
@@ -1215,7 +1226,7 @@ function buildAgentCards(box, runningList, completedList) {
       nameBox.append(dot, roleBadge(sess.role || "general", item.name), nSpan);
       const meta = document.createElement("span");
       meta.className = "agent-sub";
-      meta.textContent = `${sess.status === "waiting" ? "waiting " : ""}${sess.mode} ${sess.elapsed_sec}s`;
+      meta.textContent = `${sess.status === "running" ? "" : `${sess.status} `}${sess.mode} ${sess.elapsed_sec}s`;
       top.append(nameBox, meta);
       card.appendChild(top);
 

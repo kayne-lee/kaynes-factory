@@ -73,7 +73,8 @@ ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
                 "creator (artifacts or 3-6 divergent concepts), critic (steelman and stress-test), "
                 "synthesizer (final merged deliverable). Omit role for an ad-hoc general worker. "
                 "Model defaults to the mode's model; pass model only to override with an installed chat "
-                "model (keep mode matched to model size: mode drives the hardware budget)."
+                "model (keep mode matched to model size: mode drives the hardware budget). If the budget "
+                "is full the worker is queued with status 'queued' and starts automatically when a slot frees."
             ),
             "parameters": {
                 "type": "object",
@@ -440,6 +441,10 @@ def _status_line(tool: str, t_args: dict[str, Any], res: dict[str, Any], chat_mo
         nm = res.get("name") or t_args.get("name", "worker")
         md = t_args.get("mode") or chat_mode
         role = t_args.get("role") or GENERAL_ROLE
+        if res.get("status") == "queued":
+            pos = res.get("queue_position")
+            where = f" (queue position {pos})" if pos else ""
+            return f"Queued worker `{nm}` ({role}, {md} mode){where}; it starts automatically when a slot frees."
         return f"Spawned worker `{nm}` ({role}, {md} mode)."
     if tool == "wait_for_workers":
         ws = res.get("workers") or []
@@ -537,11 +542,13 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
         if name == "wait_for_workers":
             timeout_s = max(5, min(int(args.get("timeout_sec", 90) or 90), 120))
             deadline = time.time() + timeout_s
+            wk.drain_queue()
             initial_running = wk.active_worker_names(session_id)
             if not initial_running:
                 return {"status": "no_running_workers", "workers": wk.worker_briefs(session_id)}
             stopping = wk.ACTIVE_RUN.stopping if wk.ACTIVE_RUN else threading.Event()
             while time.time() < deadline and wk.active_worker_names(session_id) >= initial_running:
+                wk.drain_queue()
                 if stopping.wait(2):
                     break
             return {"status": "updated", "workers": wk.worker_briefs(session_id)}
@@ -1017,7 +1024,7 @@ async def _orchestrate(
                 with wk.SESSIONS_LOCK:
                     active_now = {
                         k: s for k, s in wk.SESSIONS.items()
-                        if s is not None and s.session_id == session_id and s.status in ("running", "waiting")
+                        if s is not None and s.session_id == session_id and s.status in ("running", "waiting", "queued")
                     }
                 if not active_now:
                     if last_done_reason == "length":
@@ -1034,10 +1041,11 @@ async def _orchestrate(
                 while tracked:
                     await asyncio.sleep(2)
                     done_now: list[str] = []
+                    wk.drain_queue()
                     with wk.SESSIONS_LOCK:
                         for w_name in list(tracked):
                             sess = wk.SESSIONS.get(w_name)
-                            if sess is None or sess.status not in ("running", "waiting"):
+                            if sess is not None and sess.status not in ("running", "waiting", "queued"):
                                 code = sess.exit_code if sess is not None else 0
                                 done_now.append(w_name)
                                 status_lbl = "finished" if code == 0 else f"exited with error ({code})"
@@ -1164,8 +1172,10 @@ async def start_run(body: dict[str, Any]) -> StreamingResponse:
     system_parts.append(
         f"HARDWARE BUDGET: {chat_mode} mode allows up to {est['budget_pct']:g}% of this Mac's GPU/RAM budget, "
         f"so at most {est['max_workers']} concurrent subagent workers are allowed right now "
-        f"(GPU {gpu_text}, RAM {ram_text}, LM Studio parallel slots {est['parallel_slots']}). "
-        "Do not spawn more than that at once; if the budget is full, wait for workers or do the work directly."
+        f"(GPU {gpu_text}, RAM {ram_text}, LM Studio parallel slots {est['parallel_slots']}; "
+        f"limiting factor: {est.get('limiting_factor', 'unknown')} - {est.get('limiting_detail', '')}). "
+        "If you spawn more than that, extra workers are queued automatically and start as slots free; "
+        "you can call wait_for_workers to wait for them."
     )
     ctx = body.get("context")
     if ctx is not None:

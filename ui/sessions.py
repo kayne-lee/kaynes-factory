@@ -147,13 +147,18 @@ def recorded_workers(sid: str) -> list[str]:
         return [w for w in (_read_session_unlocked(sid).get("workers") or []) if isinstance(w, str)]
 
 
-def _clean_meta(meta: dict[str, Any] | None) -> dict[str, str]:
-    out: dict[str, str] = {}
+def _clean_meta(meta: dict[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
     if isinstance(meta, dict):
         for key in ("role", "parent", "model"):
             value = meta.get(key)
             if isinstance(value, str) and value.strip():
                 out[key] = value.strip()[:80]
+        files = meta.get("output_files")
+        if isinstance(files, list):
+            cleaned = [str(f).strip()[:240] for f in files if isinstance(f, str) and f.strip()]
+            if cleaned:
+                out["output_files"] = cleaned[:20]
     return out
 
 

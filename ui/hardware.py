@@ -141,16 +141,19 @@ def estimate_workers(mode: str, hw: dict[str, Any] | None = None) -> dict[str, A
     effective_gpu = max(0.0, gpu_util_pct - GPU_BASELINE_PCT)
     # The orchestrator's own inference keeps the GPU near 100%; a busy GPU should queue a
     # worker, not collapse the budget to zero. Keep one slot; RAM/CPU/env still cap it to 0.
-    gpu_slots = max(1, math.floor(((budget_pct - effective_gpu) / 100.0) * parallel + 1e-9))
+    gpu_raw = math.floor(((budget_pct - effective_gpu) / 100.0) * parallel + 1e-9)
+    gpu_slots = max(1, gpu_raw)
     per_worker = max(int(0.5 * GIB), int(context) * KV_BYTES_PER_TOKEN)
     ram_total = _as_int(hw.get("ram_total_bytes"))
     free_pct = hw.get("ram_free_pct")
+    free_number = isinstance(free_pct, (int, float)) and not isinstance(free_pct, bool)
     if ram_total and ram_total > 0:
         allowed = ram_total * budget
-        if isinstance(free_pct, (int, float)) and not isinstance(free_pct, bool):
+        if free_number:
             allowed = min(allowed, max(0.0, ram_total * float(free_pct) / 100.0))
         ram_slots = math.floor(allowed / per_worker)
     else:
+        allowed = 0.0
         ram_slots = parallel
     cpu_slots = max(1, math.floor(cores * budget)) if cores else parallel
     env_cap = config.MAX_CONCURRENT_WORKERS
@@ -163,15 +166,52 @@ def estimate_workers(mode: str, hw: dict[str, Any] | None = None) -> dict[str, A
     choices = [gpu_slots, ram_slots, cpu_slots]
     if env_cap > 0:
         choices.append(env_cap)
+    minimum = max(0, int(min(choices)))
+    gpu_factor = "gpu" if effective_gpu > 0 else "parallel_slots"
+    gpu_detail = (
+        f"GPU {gpu_util_pct:g}% (baseline {GPU_BASELINE_PCT:g}%, {effective_gpu:g}% above baseline) "
+        f"at {budget_pct:g}% budget and {parallel} LM Studio parallel slots = {gpu_slots} slots"
+    )
+    if gpu_raw <= 0:
+        gpu_detail += " (kept 1-slot minimum)"
+    ram_detail = (
+        f"RAM {budget_pct:g}% budget allows {allowed / GIB:.1f} GiB "
+        f"({per_worker / GIB:.1f} GiB per worker) = {ram_slots} slots"
+        if ram_total and ram_total > 0
+        else f"LM Studio parallel slots = {ram_slots}"
+    )
+    if free_number:
+        ram_detail += f" ({free_pct:g}% free)"
+    details = {
+        "env": f"FACTORY_MAX_WORKERS={env_cap}",
+        "ram": ram_detail,
+        "cpu": f"CPU {cores} cores at {budget_pct:g}% budget = {cpu_slots} slots" if cores else f"{parallel} parallel slots",
+        gpu_factor: gpu_detail,
+    }
+    factors: list[str] = []
+    if env_cap > 0 and env_cap == minimum:
+        factors.append("env")
+    if ram_slots == minimum:
+        factors.append("ram")
+    if cpu_slots == minimum:
+        factors.append("cpu")
+    if gpu_slots == minimum and gpu_factor not in factors:
+        factors.append(gpu_factor)
+    if not factors:
+        factors.append("env" if env_cap > 0 and env_cap == minimum else (
+            "ram" if ram_slots == minimum else ("cpu" if cpu_slots == minimum else gpu_factor)))
     return {
         "mode": mode,
         "budget_pct": budget_pct,
-        "max_workers": max(0, int(min(choices))),
+        "max_workers": minimum,
         "gpu_util_pct": gpu_util if isinstance(gpu_util, (int, float)) and not isinstance(gpu_util, bool) else None,
         "gpu_memory_used_bytes": hw.get("gpu_memory_used_bytes"),
-        "ram_free_pct": free_pct if isinstance(free_pct, (int, float)) and not isinstance(free_pct, bool) else None,
+        "ram_free_pct": free_pct if free_number else None,
         "ram_total_bytes": ram_total,
         "parallel_slots": parallel,
         "context_tokens": context,
         "limits": limits,
+        "limiting_factor": factors[0],
+        "limiting_factors": factors,
+        "limiting_detail": details[factors[0]],
     }

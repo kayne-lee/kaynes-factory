@@ -49,10 +49,178 @@ from sessions import (
 )
 from roles import GENERAL_ROLE, role_config
 
-SESSIONS: dict[str, "WorkerSession | None"] = {}
+SESSIONS: dict[str, "WorkerSession | QueuedWorker | None"] = {}
 SESSIONS_LOCK = threading.Lock()
+_DRAIN_LOCK = threading.Lock()
+SPAWN_QUEUE: deque["QueuedWorker"] = deque()
 ORCHESTRATOR_LOCK = threading.Lock()
 ACTIVE_RUN: Any = None  # the one orchestrator.OrchestratorRun, if any
+
+
+class _QueueDeferred(Exception):
+    """Internal signal that a queued spawn still has no free slot."""
+
+
+class _QueueCancelled(Exception):
+    """Internal signal that a queued spawn was cancelled before it could start."""
+
+
+def _refresh_queue_positions_locked() -> None:
+    for idx, entry in enumerate(SPAWN_QUEUE, start=1):
+        entry.queue_position = idx
+
+
+def clear_spawn_queue() -> None:
+    with SESSIONS_LOCK:
+        for name, sess in list(SESSIONS.items()):
+            if isinstance(sess, QueuedWorker):
+                SESSIONS.pop(name, None)
+        SPAWN_QUEUE.clear()
+
+
+def _remove_queued_locked(entry: "QueuedWorker") -> bool:
+    removed = False
+    try:
+        SPAWN_QUEUE.remove(entry)
+        removed = True
+    except ValueError:
+        pass
+    if SESSIONS.get(entry.name) is entry:
+        SESSIONS.pop(entry.name, None)
+        removed = True
+    _refresh_queue_positions_locked()
+    return removed
+
+
+def cancel_queued_worker(worker: str) -> bool:
+    with SESSIONS_LOCK:
+        sess = SESSIONS.get(worker)
+        if not isinstance(sess, QueuedWorker):
+            return False
+        return _remove_queued_locked(sess)
+
+
+def _limiting_factor(estimate: dict[str, Any]) -> tuple[str, str]:
+    factor = str(estimate.get("limiting_factor") or "")
+    detail = str(estimate.get("limiting_detail") or "")
+    if not factor:
+        limits = estimate.get("limits") if isinstance(estimate.get("limits"), dict) else {}
+        candidates = {k: v for k, v in limits.items() if isinstance(v, int) and not isinstance(v, bool)}
+        if candidates:
+            key, _val = min(candidates.items(), key=lambda kv: kv[1])
+            gpu_util = estimate.get("gpu_util_pct")
+            gpu_busy = isinstance(gpu_util, (int, float)) and not isinstance(gpu_util, bool) and gpu_util > hardware.GPU_BASELINE_PCT
+            factor = ("gpu" if gpu_busy else "parallel_slots") if key == "gpu" else key
+        else:
+            factor = "gpu"
+    return factor, detail
+
+
+def _limiting_text(estimate: dict[str, Any]) -> str:
+    factor, detail = _limiting_factor(estimate)
+    return f"limiting factor: {factor}" + (f" ({detail})" if detail else "")
+
+
+def _budget_prefix(estimate: dict[str, Any], running_count: int, cap: int, running_names: list[str], mode: str) -> str:
+    budget_env = "FACTORY_LIGHT_BUDGET" if mode == "light" else "FACTORY_OVERNIGHT_BUDGET"
+    gpu = estimate.get("gpu_util_pct")
+    ram = estimate.get("ram_free_pct")
+    gpu_text = f"{gpu:g}%" if isinstance(gpu, (int, float)) and not isinstance(gpu, bool) else "unknown"
+    ram_text = f"{ram:g}% free" if isinstance(ram, (int, float)) and not isinstance(ram, bool) else "unknown"
+    numbers = (
+        f"budget {estimate.get('budget_pct', 0):g}%, GPU {gpu_text}, RAM {ram_text}, "
+        f"LM Studio parallel {estimate.get('parallel_slots', 0)}; {_limiting_text(estimate)}"
+    )
+    if cap == 0:
+        return (
+            f"Worker budget allows 0 concurrent workers for {mode} mode right now ({numbers}). "
+            f"Wait for GPU/RAM to free up, raise {budget_env}, switch to overnight mode, "
+            "or raise LM Studio --parallel."
+        )
+    holders = ", ".join(running_names) if running_names else "no workers running"
+    return (
+        f"Worker budget reached for {mode} mode: {running_count}/{cap} slots in use "
+        f"(held by {holders}; {numbers})."
+    )
+
+
+def _mark_queued_failed(entry: "QueuedWorker", reason: str) -> None:
+    if entry.session_id and SESSION_ID_RE.match(entry.session_id):
+        try:
+            record_completed_worker(entry.session_id, {
+                "name": entry.name,
+                "role": entry.role,
+                "parent": entry.parent,
+                "model": entry.model,
+                "mode": entry.mode,
+                "status": "failed",
+                "exit_code": None,
+                "elapsed_sec": int(time.time() - entry.created_at),
+                "task": entry.task[:400],
+                "summary": f"Queued spawn failed: {reason}"[:1200],
+                "events": [],
+                "reasoning": "",
+                "files": [],
+                "finished_at": time.time(),
+            })
+        except Exception:
+            pass
+
+
+class QueuedWorker:
+    """A spawn request waiting for a free hardware slot; drains FIFO in the same SESSIONS map."""
+
+    def __init__(
+        self,
+        name: str,
+        mode: str,
+        model: str,
+        task: str = "",
+        session_id: str = "",
+        role: str = GENERAL_ROLE,
+        parent: str = "orchestrator",
+        output_files: list[str] | None = None,
+    ):
+        self.name = name
+        self.mode = mode
+        self.model = model
+        self.task = task
+        self.session_id = session_id
+        self.role = role
+        self.parent = parent
+        self.output_files = list(output_files or [])
+        self.status = "queued"
+        self.exit_code: int | None = None
+        self.created_at = time.time()
+        self.finished_at: float | None = None
+        self.last_line = "Queued for a free worker slot"
+        self.last_event = "Queued for a free worker slot"
+        self.events: deque[str] = deque(maxlen=60)
+        self.output_lines: list[str] = []
+        self.reasoning_lines: list[str] = []
+        self.queue_position = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "session_id": self.session_id,
+            "role": self.role,
+            "parent": self.parent,
+            "mode": self.mode,
+            "model": self.model,
+            "task": self.task,
+            "status": "queued",
+            "exit_code": None,
+            "elapsed_sec": int(time.time() - self.created_at),
+            "last_line": self.last_event,
+            "last_event": self.last_event,
+            "events": [],
+            "final_output": "",
+            "reasoning": "",
+            "recent_output": "",
+            "output_files": list(self.output_files),
+            "queue_position": self.queue_position,
+        }
 
 
 def format_worker_tool_line(raw_line: str) -> str:
@@ -126,7 +294,7 @@ def unload_idle_lm_studio_models(stopped_sid: str = "", stopped_workers: tuple[s
             return []
     with SESSIONS_LOCK:
         # None marks a worker that is still starting; waiting workers still need the model.
-        if any(s is None or s.status in ("running", "waiting") for n, s in SESSIONS.items() if n not in stopped_workers):
+        if any(s is None or s.status in ("running", "waiting", "queued") for n, s in SESSIONS.items() if n not in stopped_workers):
             return []
     lms = _lms_bin()
     if not lms:
@@ -158,6 +326,7 @@ class WorkerSession:
         session_id: str = "",
         role: str = GENERAL_ROLE,
         parent: str = "orchestrator",
+        output_files: list[str] | None = None,
     ):
         self.name = name
         self.mode = mode
@@ -166,6 +335,7 @@ class WorkerSession:
         self.session_id = session_id
         self.role = role
         self.parent = parent
+        self.output_files = list(output_files or [])
         self.proc = proc
         self.fd = fd
         self.started_at = time.time()
@@ -323,6 +493,10 @@ class WorkerSession:
             if owner_sid and SESSION_ID_RE.match(owner_sid):
                 shutil.rmtree(os.path.join(session_dir(owner_sid), ".control", self.name), ignore_errors=True)
             self._notify_subs(None)
+            try:
+                drain_queue()
+            except Exception:
+                pass
 
     def write(self, data: str) -> None:
         with self._lock:
@@ -403,6 +577,7 @@ class WorkerSession:
                 "final_output": "\n".join(self.output_lines)[-12000:],
                 "reasoning": "\n".join(self.reasoning_lines)[-12000:],
                 "recent_output": "\n".join(self.recent_lines),
+                "output_files": list(getattr(self, "output_files", [])),
             }
 
 
@@ -444,6 +619,25 @@ def list_workers() -> list[dict[str, Any]]:
             "model": (live.get(name) or {}).get("model", ""),
             "session": live.get(name),
         })
+    with SESSIONS_LOCK:
+        queued = [s.to_dict() for s in SESSIONS.values() if isinstance(s, QueuedWorker)]
+    seen = {w["name"] for w in workers}
+    for sess in queued:
+        if sess["name"] in seen:
+            continue
+        workers.append({
+            "name": sess["name"],
+            "branch": "",
+            "commit": "",
+            "subject": f"Queued ({sess['mode']} mode)",
+            "active_worktree": False,
+            "dirty": False,
+            "changed_files": 0,
+            "role": sess.get("role", "general"),
+            "parent": sess.get("parent", "orchestrator"),
+            "model": sess.get("model", ""),
+            "session": sess,
+        })
     return workers
 
 
@@ -467,7 +661,7 @@ def active_worker_names(sid: str) -> set[str]:
     """Owned workers still doing work or waiting on helpers (used by Orchestrator waits)."""
     owned = session_worker_names(sid)
     with SESSIONS_LOCK:
-        return {n for n, s in SESSIONS.items() if n in owned and s is not None and s.status in ("running", "waiting")}
+        return {n for n, s in SESSIONS.items() if n in owned and s is not None and s.status in ("running", "waiting", "queued")}
 
 
 def worker_briefs(sid: str) -> list[dict[str, Any]]:
@@ -609,6 +803,8 @@ def start_worker_session(
     session_id: str = "",
     role: str = GENERAL_ROLE,
     parent: str = "orchestrator",
+    output_files: list[str] | None = None,
+    _queue_entry: "QueuedWorker | None" = None,
 ) -> dict[str, Any]:
     if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
@@ -633,6 +829,12 @@ def start_worker_session(
     estimate = hardware.estimate_workers(mode)
     cap = estimate["max_workers"]
 
+    if output_files is None and session_id and SESSION_ID_RE.match(session_id):
+        registered = session_worker_meta(session_id).get(worker, {}).get("output_files")
+        if isinstance(registered, list):
+            output_files = [str(p) for p in registered if isinstance(p, str) and p.strip()]
+    clean_output_files = [str(p).strip() for p in (output_files or []) if isinstance(p, str) and p.strip()]
+
     # Resolve every ref/env value before reserving a SESSIONS slot so a validation error cannot leak None there.
     parent_branch = ""
     if parent_name != "orchestrator":
@@ -654,38 +856,69 @@ def start_worker_session(
             cur_parent = meta.get(cur_parent, {}).get("parent", "orchestrator")
     can_spawn = bool(rcfg.get("can_spawn")) and depth < MAX_WORKER_DEPTH
 
+    queued_result: dict[str, Any] | None = None
     with SESSIONS_LOCK:
         existing = SESSIONS.get(worker)
-        if existing is not None and existing.status in ("running", "waiting"):
-            return {"message": f"Worker '{worker}' is already running", "session": existing.to_dict()}
-        if worker in SESSIONS and existing is None:
-            raise HTTPException(status_code=409, detail=f"Worker '{worker}' is already starting")
-        if _worker_name_taken(worker, session_id):
-            worker = _next_free_worker_name(worker, session_id)
-        running_count = sum(1 for s in SESSIONS.values() if s is None or s.status == "running")
+        if _queue_entry is not None and existing is not _queue_entry:
+            raise _QueueCancelled()
+        if _queue_entry is None or existing is not _queue_entry:
+            if existing is not None and existing.status in ("running", "waiting"):
+                return {"message": f"Worker '{worker}' is already running", "session": existing.to_dict()}
+            if existing is not None and existing.status == "queued":
+                return {"name": worker, "status": "queued", "queue_position": existing.queue_position,
+                        "message": f"Worker '{worker}' is already queued", "session": existing.to_dict()}
+            if worker in SESSIONS and existing is None:
+                raise HTTPException(status_code=409, detail=f"Worker '{worker}' is already starting")
+            if _worker_name_taken(worker, session_id):
+                worker = _next_free_worker_name(worker, session_id)
+        slot_holders = sorted(
+            n for n, s in SESSIONS.items()
+            if s is None or (s is not None and s.status == "running" and n != worker)
+        )
+        running_count = len(slot_holders)
+        display_holders = [f"{n} (starting)" if SESSIONS.get(n) is None else n for n in slot_holders]
         if running_count >= cap:
-            gpu = estimate["gpu_util_pct"]
-            ram = estimate["ram_free_pct"]
-            gpu_text = f"{gpu:g}%" if isinstance(gpu, (int, float)) else "unknown"
-            ram_text = f"{ram:g}% free" if isinstance(ram, (int, float)) else "unknown"
-            budget_env = "FACTORY_LIGHT_BUDGET" if mode == "light" else "FACTORY_OVERNIGHT_BUDGET"
-            if cap == 0:
-                advice = (
-                    f"Wait for GPU/RAM to free up, raise {budget_env}, switch to overnight mode, "
-                    "or raise LM Studio --parallel."
-                )
-                lead = f"Worker budget allows 0 concurrent workers for {mode} mode right now"
-            else:
-                advice = "Wait for one to finish, switch to overnight mode, or raise LM Studio --parallel."
-                lead = f"Worker budget reached for {mode} mode: {running_count}/{cap} workers running"
-            raise HTTPException(
-                status_code=429,
-                detail=(
-                    f"{lead} (budget {estimate['budget_pct']:g}%, GPU {gpu_text}, RAM {ram_text}, "
-                    f"LM Studio parallel {estimate['parallel_slots']}). {advice}"
-                ),
+            if _queue_entry is not None:
+                raise _QueueDeferred()
+            if cap <= 0:
+                raise HTTPException(status_code=429, detail=_budget_prefix(estimate, running_count, cap, display_holders, mode))
+            qw = QueuedWorker(
+                worker, mode, model, task, session_id=session_id, role=role_name,
+                parent=parent_name, output_files=clean_output_files,
             )
-        SESSIONS[worker] = None
+            SPAWN_QUEUE.append(qw)
+            _refresh_queue_positions_locked()
+            SESSIONS[worker] = qw
+            queued_names = sorted(n for n, s in SESSIONS.items() if isinstance(s, QueuedWorker))
+            prefix = _budget_prefix(estimate, running_count, cap, display_holders, mode)
+            queued_result = {
+                "name": worker,
+                "status": "queued",
+                "queue_position": qw.queue_position,
+                "message": (
+                    f"{prefix} Queued '{worker}' (position {qw.queue_position}; "
+                    f"{len(queued_names)} queued). It will start automatically when a slot frees."
+                ),
+                "role": role_name,
+                "parent": parent_name,
+                "model": model,
+                "depth": depth,
+                "session": qw.to_dict(),
+            }
+        else:
+            if _queue_entry is not None:
+                if _queue_entry not in SPAWN_QUEUE:
+                    raise _QueueCancelled()
+                SPAWN_QUEUE.remove(_queue_entry)
+                _refresh_queue_positions_locked()
+            SESSIONS[worker] = None
+    if queued_result is not None:
+        if session_id and SESSION_ID_RE.match(session_id):
+            meta = {"role": role_name, "parent": parent_name, "model": model}
+            if clean_output_files:
+                meta["output_files"] = clean_output_files
+            record_session_worker(session_id, worker, meta)
+        return queued_result
 
     spawn_script = os.path.join(FRAMEWORK_ROOT, "swarm", "spawn.sh")
     argv = [spawn_script, worker, "--native", "--mode", mode, "--model", model]
@@ -722,15 +955,20 @@ def start_worker_session(
         )
         os.close(slave_fd)
         slave_fd = -1
-        session = WorkerSession(
-            worker, mode, model, proc, master_fd, task=task, session_id=session_id,
-            role=role_name, parent=parent_name,
-        )
+        session_kwargs: dict[str, Any] = {
+            "task": task, "session_id": session_id, "role": role_name, "parent": parent_name,
+        }
+        if clean_output_files:
+            session_kwargs["output_files"] = clean_output_files
+        session = WorkerSession(worker, mode, model, proc, master_fd, **session_kwargs)
         master_fd = -1
         with SESSIONS_LOCK:
             SESSIONS[worker] = session
         if session_id and SESSION_ID_RE.match(session_id):
-            record_session_worker(session_id, worker, {"role": role_name, "parent": parent_name, "model": model})
+            meta = {"role": role_name, "parent": parent_name, "model": model}
+            if clean_output_files:
+                meta["output_files"] = clean_output_files
+            record_session_worker(session_id, worker, meta)
         try:
             import broker
             broker.ensure_started()
@@ -754,6 +992,44 @@ def start_worker_session(
             os.close(master_fd)
         raise HTTPException(status_code=500, detail=f"Failed to spawn worker: {exc}")
 
+
+def drain_queue() -> list[str]:
+    """Start queued spawn requests in FIFO order while slots are free. Safe to call anytime."""
+    started: list[str] = []
+    with _DRAIN_LOCK:
+        while True:
+            with SESSIONS_LOCK:
+                if not SPAWN_QUEUE:
+                    return started
+                entry = SPAWN_QUEUE[0]
+                if entry.parent != "orchestrator":
+                    parent = SESSIONS.get(entry.parent)
+                    if parent is None or parent.status not in ("running", "waiting"):
+                        _remove_queued_locked(entry)
+                        _mark_queued_failed(entry, f"requester '{entry.parent}' is no longer running")
+                        continue
+            try:
+                start_worker_session(
+                    entry.name, entry.mode, entry.model, entry.task,
+                    session_id=entry.session_id, role=entry.role, parent=entry.parent,
+                    output_files=entry.output_files, _queue_entry=entry,
+                )
+            except _QueueDeferred:
+                return started
+            except _QueueCancelled:
+                continue
+            except HTTPException as exc:
+                with SESSIONS_LOCK:
+                    _remove_queued_locked(entry)
+                _mark_queued_failed(entry, str(exc.detail))
+                continue
+            except Exception as exc:
+                with SESSIONS_LOCK:
+                    _remove_queued_locked(entry)
+                _mark_queued_failed(entry, str(exc))
+                continue
+            started.append(entry.name)
+        return started
 
 def _completed_worker_record(worker: str, session_id: str = "") -> dict[str, Any] | None:
     if isinstance(session_id, str) and SESSION_ID_RE.match(session_id):
@@ -810,8 +1086,9 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
     branch = f"worker/{worker}"
     with SESSIONS_LOCK:
         live = SESSIONS.get(worker)
-        if worker in SESSIONS and (live is None or live.status in ("running", "waiting")):
-            return 409, {"error": f"Worker '{worker}' is still running. Wait for it to finish or stop it before merging"}
+        if worker in SESSIONS and (live is None or live.status in ("running", "waiting", "queued")):
+            state = "queued" if live is not None and live.status == "queued" else "running"
+            return 409, {"error": f"Worker '{worker}' is still {state}. Wait for it to finish or stop it before merging"}
     if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
         return _missing_branch_message(worker, session_id)
     cur = run_git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
@@ -950,8 +1227,9 @@ def merge_child_into_parent(child: str, parent: str, session_id: str = "") -> tu
     with SESSIONS_LOCK:
         child_live = SESSIONS.get(child)
         parent_live = SESSIONS.get(parent)
-    if child in SESSIONS and (child_live is None or child_live.status in ("running", "waiting")):
-        return 409, {"error": f"Child '{child}' is still running. Wait for it to finish before merging"}
+    if child in SESSIONS and (child_live is None or child_live.status in ("running", "waiting", "queued")):
+        state = "queued" if child_live is not None and child_live.status == "queued" else "running"
+        return 409, {"error": f"Child '{child}' is still {state}. Wait for it to finish before merging"}
     if parent_live is None or parent_live.status not in ("running", "waiting"):
         return 409, {"error": f"Parent worker '{parent}' is not live"}
     child_branch = f"worker/{child}"
@@ -1051,6 +1329,10 @@ def delete_session_and_resources(sid: str) -> dict[str, Any]:
 
     sdir = session_dir(sid)
     workers = sorted(w for w in session_worker_names(sid) if WORKER_RE.match(w))
+    with SESSIONS_LOCK:
+        for entry in list(SPAWN_QUEUE):
+            if entry.session_id == sid or entry.name in workers:
+                _remove_queued_locked(entry)
     removed_workers: list[str] = []
     for w in workers:
         with SESSIONS_LOCK:
@@ -1082,6 +1364,7 @@ def delete_session_and_resources(sid: str) -> dict[str, Any]:
     with SESSION_FILE_LOCK:
         if os.path.isdir(sdir) and not os.path.islink(sdir):
             shutil.rmtree(sdir, ignore_errors=True)
+    drain_queue()
 
     return {"deleted": sid, "removed_workers": removed_workers}
 
@@ -1110,19 +1393,23 @@ def _descendants_postorder(sid: str, root: str) -> list[str]:
 
 
 def stop_worker(worker: str, session_id: str = "") -> bool:
-    """Stop a worker and its live descendants (children first). Returns False if no live worker."""
+    """Stop a worker (or cancel a queued one) and its live descendants. False if nothing is live."""
     if not isinstance(worker, str) or not WORKER_RE.match(worker):
         return False
     with SESSIONS_LOCK:
         sess = SESSIONS.get(worker)
     if sess is None:
         return False
-    sid = session_id or sess.session_id
+    sid = session_id or getattr(sess, "session_id", "")
     for name in [*_descendants_postorder(sid, worker), worker]:
         with SESSIONS_LOCK:
             target = SESSIONS.get(name)
+            if isinstance(target, QueuedWorker):
+                _remove_queued_locked(target)
+                continue
         if target is not None and target.status in ("running", "waiting"):
             target.stop(wait_timeout=1.5)
+    drain_queue()
     return True
 
 
@@ -1130,6 +1417,9 @@ def stop_workers(sid: str) -> list[str]:
     names = active_worker_names(sid)
     with SESSIONS_LOCK:
         to_stop = [n for n, s in SESSIONS.items() if n in names and s is not None]
+        cancelled = [n for n, s in SESSIONS.items() if n in names and isinstance(s, QueuedWorker)]
+        for name in cancelled:
+            _remove_queued_locked(SESSIONS[name])
     meta = session_worker_meta(sid)
 
     def depth(name: str) -> int:
@@ -1143,15 +1433,16 @@ def stop_workers(sid: str) -> list[str]:
                 d += 1
         return d
 
-    stopped: list[str] = []
-    for name in sorted(to_stop, key=depth, reverse=True):
+    stopped: list[str] = list(cancelled)
+    for name in sorted([n for n in to_stop if n not in cancelled], key=depth, reverse=True):
         with SESSIONS_LOCK:
             sess = SESSIONS.get(name)
         if sess is not None and sess.status in ("running", "waiting"):
             sess.stop(wait_timeout=1.5)
             stopped.append(name)
+    if stopped:
+        drain_queue()
     return stopped
-
 
 def stop_all_for_session(sid: str) -> dict[str, Any]:
     if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):

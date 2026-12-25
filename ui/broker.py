@@ -222,7 +222,7 @@ def _children_of(sid: str, parent: str) -> list[str]:
 
 def _is_child_active(sid: str, child: str) -> bool:
     sess = _live_session(sid, child)
-    return sess is not None and sess.status in ("running", "waiting")
+    return sess is not None and sess.status in ("running", "waiting", "queued")
 
 
 def _children_briefs(sid: str, parent: str) -> list[dict[str, Any]]:
@@ -323,7 +323,8 @@ def _spawn(sid: str, worker: str, params: dict[str, Any]) -> dict[str, Any]:
         "mode": mode,
         "model": model,
         "depth": depth + 1,
-        "status": "running",
+        "status": res.get("status", "running"),
+        "queue_position": res.get("queue_position"),
         "message": res.get("message", ""),
     }
 
