@@ -54,5 +54,8 @@ jobs:
       - name: Run a full swarm with a scripted model
         run: python3 tests/test_swarm.py
 
+      - name: Run doctor tests
+        run: python3 tests/test_doctor.py
+
       - name: Run core Python tests
         run: uv run --script tests/test_core.py
