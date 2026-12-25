@@ -40,7 +40,9 @@ from config import (
 )
 from roles import GENERAL_ROLE, ROLE_IDS, compose_role_task, role_config
 from sessions import (
+    SNAPSHOT_PREFIX,
     append_board_entry,
+    build_state_snapshot,
     clean_chat,
     read_board_text,
     read_plan,
@@ -786,16 +788,38 @@ def _cut_middle(text: str, limit: int) -> str:
     return f"{text[:keep // 2]}{marker}{text[-(keep // 2):]}" if keep > 1 else text[:limit]
 
 
-async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any], model: str) -> None:
-    """Shrink convo in place: keep the system prompt, goal, current request and newest steps, and summarize the rest."""
+def _is_state_snapshot(message: dict[str, Any]) -> bool:
+    return str(message.get("content") or "").startswith(SNAPSHOT_PREFIX)
+
+
+async def _compact_context(
+    convo: list[dict[str, Any]], request: dict[str, Any], model: str, session_id: str = ""
+) -> None:
+    """Shrink convo in place: keep the system prompt, goal, current request, pinned live state and newest steps."""
     target = COMPACT_TO_CHARS
-    pinned = [convo[0], convo[1], request]
-    pinned_cap = max(400, target // 4)  # keep each pinned message bounded relative to the target
+    convo[:] = [m for m in convo if not _is_state_snapshot(m)]
+    if not convo:
+        return
+    system = convo[0]
+    goal = convo[1] if len(convo) > 1 else None
+    pinned: list[dict[str, Any]] = []
+    for m in (system, goal, request):
+        if m is not None and not any(m is p for p in pinned):
+            pinned.append(m)
+    snapshot_msg: dict[str, Any] | None = None
+    per_cap = max(200, target // (len(pinned) + (2 if session_id else 1)))
     for m in pinned:
-        m["content"] = _cut_middle(str(m.get("content") or ""), pinned_cap)
-    body = [m for m in convo if not any(m is p for p in pinned)]
-    note_cap = max(400, target // 3)
-    budget = max(200, target - _chars(pinned) - note_cap - 200)
+        m["content"] = _cut_middle(str(m.get("content") or ""), per_cap)
+    if session_id:
+        snapshot_msg = {
+            "role": "user",
+            "content": build_state_snapshot(session_id, goal=str((goal or {}).get("content") or ""), max_chars=per_cap),
+        }
+    protected = [*pinned, *([snapshot_msg] if snapshot_msg is not None else [])]
+    protected_ids = {id(m) for m in protected}
+    body = [m for m in convo if id(m) not in protected_ids]
+    note_cap = max(200, target // 8)
+    budget = max(200, target - _chars(protected) - note_cap - 200)
     cut = len(body)
     for i in range(len(body) - 1, -1, -1):
         if body[i]["role"] == "tool":
@@ -807,6 +831,7 @@ async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any],
     if _chars(recent) > budget:
         for m in recent:
             m["content"] = _cut_middle(str(m.get("content") or ""), max(200, budget // max(1, len(recent))))
+    note: dict[str, Any] | None = None
     if older:
         try:
             summary = await _in_thread(
@@ -814,28 +839,43 @@ async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any],
                 model,
                 "Summarize the older part of an autonomous Orchestrator run so that it can continue without it. "
                 "Keep the original goal and constraints, completed waves, workers spawned and merged, files written with their paths, "
-                "key findings, decisions, and the remaining steps.",
+                "key findings, decisions, and the remaining steps. The live Session State Snapshot below is authoritative if anything here is stale.",
                 [_cut_middle(f"{m['role']}: {m['content']} {json.dumps(m['tool_calls']) if m.get('tool_calls') else ''}", 8000) for m in older],
                 300.0,
             )
         except (httpx.HTTPError, ValueError):
             summary = "(No summary is available. Use list_files, read_board and list_workers to see what is done.)"
-        keep = {id(m) for m in (request, *recent)}
         note = {"role": "user", "content": f"[System] Summary of the earlier steps in this run:\n{_cut_middle(summary, note_cap)}"}
-        convo[:] = [convo[0], convo[1], note, *(m for m in convo[2:] if id(m) in keep)]
-    # Always shrink below the lower watermark, even when there is no older history to summarize.
+    keep = {id(m) for m in (request, *recent)}
+    rest = [m for m in convo[2:] if id(m) in keep] if len(convo) > 2 else []
+    final: list[dict[str, Any]] = [system]
+    if goal is not None:
+        final.append(goal)
+    if snapshot_msg is not None:
+        final.append(snapshot_msg)
+    if note is not None:
+        final.append(note)
+    final.extend(rest)
+    if not any(m is request for m in final):
+        final.append(request)
+    convo[:] = final
+    # Always shrink below the lower watermark, even when no message has a large body to cut.
     while _chars(convo) > target:
-        options = [m for m in convo if not any(m is p for p in pinned)] or convo
+        options = [m for m in convo if id(m) not in protected_ids]
         shrinkable = [m for m in options if len(str(m.get("content") or "")) > 200]
-        if not shrinkable:
-            shrinkable = [m for m in convo if len(str(m.get("content") or "")) > 200]
-        if not shrinkable:
+        if shrinkable:
+            largest = max(shrinkable, key=lambda m: len(str(m.get("content") or "")))
+            text = str(largest.get("content") or "")
+            limit = max(20, len(text) - (_chars(convo) - target) - len(text) // 64)
+            largest["content"] = _cut_middle(text, min(len(text) - 1, limit))
+            continue
+        # Many tiny messages: drop the oldest unpinned one (and its tool results) instead of leaving it over budget.
+        drop_idx = next((i for i, m in enumerate(convo) if id(m) not in protected_ids), None)
+        if drop_idx is None:
             break
-        largest = max(shrinkable, key=lambda m: len(str(m.get("content") or "")))
-        text = str(largest.get("content") or "")
-        limit = max(20, len(text) - (_chars(convo) - target) - len(text) // 64)
-        largest["content"] = _cut_middle(text, min(len(text) - 1, limit))
-
+        del convo[drop_idx]
+        while drop_idx < len(convo) and convo[drop_idx].get("role") == "tool":
+            del convo[drop_idx]
 
 def _context_limit_error(status: int, text: str) -> bool:
     return status == 400 and "context" in text.lower()
@@ -848,17 +888,22 @@ async def _orchestrate(
     request = convo[-1]
     stalls = 0  # token-limit stops since the last step that worked
     compact_notified = False
+    last_compact_chars = -1
     timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         while True:
             # Make room before the prompt gets too long for the model's context window.
-            if _chars(convo) > COMPACT_AT_CHARS:
+            current_chars = _chars(convo)
+            if current_chars > COMPACT_AT_CHARS and current_chars != last_compact_chars:
                 if not compact_notified:
                     yield {"status_update": "Context is nearly full. Summarizing earlier steps and continuing..."}
-                await _compact_context(convo, request, model)
-                compact_notified = _chars(convo) > COMPACT_AT_CHARS
-            else:
+                await _compact_context(convo, request, model, session_id=session_id)
+                after_chars = _chars(convo)
+                compact_notified = after_chars > COMPACT_AT_CHARS
+                last_compact_chars = after_chars if after_chars >= current_chars else -1
+            elif current_chars <= COMPACT_AT_CHARS:
                 compact_notified = False
+                last_compact_chars = -1
             payload = {
                 "model": use_model(model),
                 "messages": convo,
@@ -960,7 +1005,7 @@ async def _orchestrate(
                     if round_content:
                         convo.append({"role": "assistant", "content": round_content})
                     yield {"status_update": "Hit the token limit mid-turn. Summarizing earlier steps and continuing..."}
-                    await _compact_context(convo, request, model)
+                    await _compact_context(convo, request, model, session_id=session_id)
                     convo.append({
                         "role": "user",
                         "content": (

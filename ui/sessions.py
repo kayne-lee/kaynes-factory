@@ -456,3 +456,258 @@ def compact_board_sync(model_name: str = DEFAULT_MODEL, session_id: str = "") ->
         f.write(compacted)
         f.truncate()
     return compacted
+
+
+SNAPSHOT_PREFIX = "[Session State Snapshot]"
+SNAPSHOT_MAX_CHARS = 1600
+
+
+def _snapshot_line(text: Any, limit: int) -> str:
+    return " ".join(str(text or "").split())[:limit]
+
+
+def _snapshot_session_data(sid: str) -> tuple[dict[str, Any], list[str]]:
+    target = _session_json_path(sid)
+    if not os.path.isfile(target) or os.path.islink(target):
+        return {}, [f"`sessions/{sid}/session.json` is missing"]
+    try:
+        with open(target, encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError("not an object")
+        return loaded, []
+    except (OSError, ValueError):
+        return {}, [f"`sessions/{sid}/session.json` is unreadable or damaged"]
+
+
+def _snapshot_workspace(sid: str) -> tuple[list[str], list[str]]:
+    lines: list[str] = []
+    problems: list[str] = []
+    sdir = session_dir(sid)
+    shown = f"sessions/{sid}"
+    if os.path.lexists(sdir) and not os.path.isdir(sdir):
+        problems.append(f"`{shown}` is not a directory")
+    if os.path.isdir(sdir):
+        for entry in sorted(os.listdir(sdir)):
+            if entry == "files":
+                continue
+            full = os.path.join(sdir, entry)
+            if os.path.islink(full):
+                lines.append(f"- {shown}/{entry} (symlink)")
+            elif os.path.isdir(full):
+                lines.append(f"- {shown}/{entry}/ (dir)")
+            else:
+                lines.append(f"- {shown}/{entry} (file)")
+    fdir = os.path.join(sdir, "files")
+    files_shown = f"{shown}/files"
+    if os.path.islink(fdir):
+        problems.append(f"`{files_shown}` is a symlink, expected a directory")
+        lines.append(f"- {files_shown} (symlink - BROKEN, expected directory)")
+    elif os.path.lexists(fdir) and not os.path.isdir(fdir):
+        problems.append(f"`{files_shown}` is a regular file, expected a directory")
+        lines.append(f"- {files_shown} (FILE - BROKEN, expected directory)")
+    elif not os.path.exists(fdir):
+        problems.append(f"`{files_shown}` is missing (expected a directory)")
+        lines.append(f"- {files_shown}/ (missing)")
+    else:
+        lines.append(f"- {files_shown}/ (dir)")
+        fdir_real = os.path.realpath(fdir)
+        entries: list[str] = []
+        for root, dirs, names in os.walk(fdir):
+            dirs.sort()
+            names.sort()
+            rel_root = os.path.relpath(root, fdir).replace(os.sep, "/")
+            base = files_shown if rel_root == "." else f"{files_shown}/{rel_root}"
+            for d in dirs:
+                if d.startswith("."):
+                    continue
+                full = os.path.join(root, d)
+                if os.path.islink(full):
+                    continue
+                entries.append(f"- {base}/{d}/ (dir)")
+            for name in names:
+                if name.startswith("."):
+                    continue
+                full = os.path.join(root, name)
+                if os.path.islink(full):
+                    entries.append(f"- {base}/{name} (symlink)")
+                    continue
+                real = os.path.realpath(full)
+                if not real.startswith(fdir_real + os.sep) or not os.path.isfile(real):
+                    continue
+                try:
+                    size = os.path.getsize(real)
+                except OSError:
+                    size = 0
+                entries.append(f"- {base}/{name} (file, {size} B)")
+        lines.extend(entries[:40])
+        if len(entries) > 40:
+            lines.append(f"- ... (+{len(entries) - 40} more)")
+    return lines, problems
+
+
+def _snapshot_workers(sid: str, data: dict[str, Any]) -> tuple[list[str], list[str]]:
+    lines: list[str] = []
+    problems: list[str] = []
+    raw_meta = data.get("worker_meta") if isinstance(data.get("worker_meta"), dict) else {}
+    meta_by_name = {str(k): v for k, v in raw_meta.items() if isinstance(k, str) and isinstance(v, dict)}
+    completed: dict[str, dict[str, Any]] = {}
+    for rec in data.get("completed_workers") or []:
+        if isinstance(rec, dict) and isinstance(rec.get("name"), str):
+            completed[rec["name"]] = rec
+    names = {str(w) for w in (data.get("workers") or []) if isinstance(w, str)}
+    names |= set(meta_by_name) | set(completed)
+    briefs: dict[str, dict[str, Any]] = {}
+    live: dict[str, dict[str, Any]] = {}
+    try:
+        import workers as wk
+        owned = wk.session_worker_names(sid)
+        names |= owned
+        briefs = {str(b.get("name")): b for b in wk.worker_briefs(sid) if isinstance(b, dict) and b.get("name")}
+        with wk.SESSIONS_LOCK:
+            for w_name, sess in wk.SESSIONS.items():
+                if w_name in owned and sess is not None:
+                    live[w_name] = {
+                        "status": getattr(sess, "status", ""),
+                        "mode": getattr(sess, "mode", ""),
+                    }
+    except Exception:
+        pass
+
+    refs = run_git("for-each-ref", "--format=%(refname:short)", "refs/heads/worker/*").stdout.splitlines()
+    branches: dict[str, str] = {}
+    for raw_ref in refs:
+        ref = raw_ref.strip()
+        if not ref.startswith("worker/"):
+            continue
+        w_name = ref[len("worker/"):]
+        if not WORKER_RE.match(w_name):
+            continue
+        branches[w_name] = ref
+
+    branch_info: dict[str, dict[str, Any]] = {}
+    for w_name in sorted(set(branches) | names):
+        rec = completed.get(w_name, {})
+        ref = branches.get(w_name)
+        exists = bool(ref) and run_git("show-ref", "--verify", "--quiet", f"refs/heads/{ref}").returncode == 0
+        diff_files: list[str] = []
+        merged = False
+        commits = 0
+        subjects: list[str] = []
+        if exists:
+            diff_out = run_git("diff", "--name-only", f"main...{ref}").stdout
+            diff_files = [ln.strip() for ln in diff_out.splitlines() if ln.strip()]
+            merged = run_git("merge-base", "--is-ancestor", ref, "main").returncode == 0
+            if not merged:
+                count_out = run_git("rev-list", "--count", f"main..{ref}").stdout.strip()
+                try:
+                    commits = int(count_out or 0)
+                except ValueError:
+                    commits = 0
+                subjects = [
+                    ln.strip()[:60]
+                    for ln in run_git("log", "--format=%h %s", "-n", "2", f"main..{ref}").stdout.splitlines()
+                    if ln.strip()
+                ]
+            for p in diff_files:
+                if p == f"sessions/{sid}/files" or p.endswith("/files") and p.startswith("sessions/"):
+                    kind = run_git("cat-file", "-t", f"{ref}:{p}").stdout.strip()
+                    if kind == "blob":
+                        problems.append(f"`{p}` is a regular file on branch {ref}, expected a directory")
+        if w_name not in names and not any(f.startswith(f"sessions/{sid}/") for f in diff_files):
+            continue
+        rec_merged = rec.get("merged_into") == "main" or rec.get("status") == "merged" or bool(rec.get("merged_into"))
+        if not exists:
+            merged = bool(rec_merged)
+        artifacts: list[str] = []
+        prefix = f"sessions/{sid}/files/"
+        rec_files = rec.get("files") if isinstance(rec.get("files"), list) else []
+        for raw_path in [*diff_files, *rec_files]:
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            rel = raw_path.strip()
+            if rel.startswith(prefix):
+                rel = rel[len(prefix):]
+            if rel and rel not in artifacts:
+                artifacts.append(rel)
+        brief = briefs.get(w_name, {})
+        meta = meta_by_name.get(w_name, {})
+        live_info = live.get(w_name, {})
+        role = meta.get("role") or rec.get("role") or brief.get("role") or "general"
+        model = meta.get("model") or rec.get("model") or brief.get("model") or ""
+        mode = live_info.get("mode") or rec.get("mode") or meta.get("mode") or ""
+        if not mode:
+            try:
+                from roles import role_config
+                mode = str(role_config(str(role)).get("default_mode") or "light")
+            except Exception:
+                mode = "light"
+        state = live_info.get("status") or brief.get("status") or rec.get("status") or "unknown"
+        line = (
+            f"- {w_name}: role={role} model={model or '-'} mode={mode} "
+            f"state={state} merged={'yes' if merged else 'no'} commits={commits}"
+        )
+        if subjects:
+            line += f" [{'; '.join(subjects)}]"
+        if artifacts:
+            line += f" artifacts={', '.join(sorted(artifacts)[:8])}"
+        lines.append(line)
+    return lines, problems
+
+
+def build_state_snapshot(session_id: str, goal: str = "", max_chars: int = SNAPSHOT_MAX_CHARS) -> str:
+    """Deterministic live state for a session, rebuilt from session.json, board, filesystem and git."""
+    if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
+        return f"{SNAPSHOT_PREFIX}\nInvalid session id"
+    data, problems = _snapshot_session_data(session_id)
+    workspace_lines, workspace_problems = _snapshot_workspace(session_id)
+    worker_lines, worker_problems = _snapshot_workers(session_id, data)
+    problems.extend(workspace_problems)
+    problems.extend(worker_problems)
+    if goal:
+        goal_text = _snapshot_line(goal, 280)
+    else:
+        goal_text = ""
+        for msg in data.get("messages") or []:
+            if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                goal_text = _snapshot_line(msg["content"], 280)
+                break
+    lines = [
+        SNAPSHOT_PREFIX,
+        "Authoritative live state (session.json + board + filesystem + git); trust this over any summary.",
+        f"Goal/constraints: {goal_text or '(unknown)'}",
+    ]
+    plan = data.get("plan")
+    if isinstance(plan, dict) and plan.get("status"):
+        steps = []
+        for step in plan.get("steps") or []:
+            if isinstance(step, dict) and step.get("name"):
+                steps.append(f"{step['name']}:{step.get('role', 'general')}")
+        plan_line = f"Plan: {plan.get('status')}"
+        if steps:
+            plan_line += f" steps=[{', '.join(steps)}]"
+        lines.append(plan_line)
+    if problems:
+        lines.append("Known problems:")
+        lines.extend(f"- {p}" for p in problems)
+    lines.append("Workers:")
+    lines.extend(worker_lines or ["- (none)"])
+    lines.append("Workspace:")
+    lines.extend(workspace_lines or ["- (empty)"])
+    board_path = os.path.join(session_dir(session_id), "board.md")
+    try:
+        with open(board_path, "rb") as f:
+            board_lines = [ln.strip() for ln in f.read(MAX_FILE_BYTES).decode("utf-8", "replace").splitlines() if ln.strip()]
+        if board_lines:
+            lines.append(f"Board (latest): {_snapshot_line(' | '.join(board_lines[-5:]), 300)}")
+    except OSError:
+        pass
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        if max_chars <= 0:
+            return ""
+        suffix = "\n...[snapshot truncated]"
+        if max_chars <= len(suffix):
+            return text[:max_chars]
+        text = text[: max_chars - len(suffix)] + suffix
+    return text

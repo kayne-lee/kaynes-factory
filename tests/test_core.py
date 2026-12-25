@@ -2292,6 +2292,150 @@ class LongRuns(RunBase):
         self.assertEqual(events[-1], {"done": True, "done_reason": "stop"})
 
 
+class StructuredState(RunBase):
+    """#110/#115: structured session state survives compaction and rebuilds from disk/git."""
+
+    def seed_session(self):
+        sessions.record_session_worker("s-1", "dev", {"role": "creator", "parent": "orchestrator", "model": "m1"})
+        sessions.record_completed_worker("s-1", {
+            "name": "old", "role": "scout", "parent": "orchestrator", "model": "m2", "mode": "light",
+            "status": "merged", "merged_into": "main", "files": ["notes.md"], "summary": "done",
+        })
+        sessions.record_plan("s-1", {"status": "approved", "steps": [
+            {"name": "dev", "role": "creator", "task": "write report.md"},
+        ]})
+        sessions.save_disk_session({"id": "s-1", "title": "God File", "messages": [
+            {"role": "user", "content": "Build the God File report; never delete it."},
+        ]})
+        add_worker("dev", "sessions/s-1/files/report.md")
+        write("sessions/s-1/files/report.md", "real report content")
+        write("sessions/s-1/files/sub/nested.md", "nested")
+        write("sessions/s-1/board.md", "# Swarm Message Board\n\n- keep report.md\n")
+
+    def snapshot(self):
+        return sessions.build_state_snapshot("s-1")
+
+    def test_snapshot_reports_goal_plan_workers_files_and_is_deterministic(self):
+        self.seed_session()
+        snap = self.snapshot()
+        self.assertEqual(snap, self.snapshot())
+        self.assertIn("Build the God File report", snap)
+        self.assertIn("never delete it", snap)
+        self.assertIn("approved", snap)
+        self.assertIn("dev", snap)
+        self.assertIn("role=creator", snap)
+        self.assertIn("model=m1", snap)
+        self.assertIn("merged=no", snap)
+        self.assertIn("commits=1", snap)
+        self.assertIn("work from dev", snap)
+        self.assertIn("report.md", snap)
+        self.assertIn("old", snap)
+        self.assertIn("merged=yes", snap)
+        self.assertIn("mode=light", snap)
+        self.assertIn("notes.md", snap)
+        self.assertIn("files/", snap)
+        self.assertIn("sub/", snap)
+        self.assertIn("nested.md", snap)
+        self.assertIn("dir", snap.lower())
+        self.assertIn("keep report.md", snap)
+        self.assertLessEqual(len(sessions.build_state_snapshot("s-1", max_chars=300)), 300)
+
+    def test_snapshot_flags_poisoned_files_regular_file(self):
+        write("sessions/s-1/session.json", '{"id": "s-1", "messages": [{"role": "user", "content": "GOAL"}]}')
+        fdir = os.path.join(WS, "sessions/s-1/files")
+        if os.path.isdir(fdir):
+            shutil.rmtree(fdir)
+        with open(fdir, "w", encoding="utf-8") as f:
+            f.write("not a directory")
+        snap = self.snapshot()
+        self.assertIn("Known problems", snap)
+        self.assertIn("sessions/s-1/files", snap)
+        self.assertIn("regular file", snap)
+        self.assertIn("expected", snap)
+
+    async def test_compaction_pins_structured_state_and_summary_cannot_erase_it(self):
+        self.seed_session()
+        convo = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "THE GOAL"},
+            {"role": "assistant", "content": "old step " + "x" * 6000},
+            {"role": "assistant", "content": "old step two " + "y" * 6000},
+            {"role": "user", "content": "THE REQUEST"},
+        ]
+        with mock.patch.object(orchestrator, "summarize", return_value="The God File report.md vanished! No files exist."):
+            await orchestrator._compact_context(convo, convo[-1], "m", session_id="s-1")
+        snap_msgs = [m for m in convo if str(m.get("content", "")).startswith(sessions.SNAPSHOT_PREFIX)]
+        self.assertEqual(len(snap_msgs), 1)
+        text = snap_msgs[0]["content"]
+        self.assertIn("report.md", text)
+        self.assertIn("nested.md", text)
+        self.assertIn("dev", text)
+        self.assertLessEqual(orchestrator._chars(convo), orchestrator.COMPACT_TO_CHARS)
+        # A later compaction replaces the snapshot with fresh state and still keeps just one copy.
+        write("sessions/s-1/files/newer.md", "new")
+        request = next(m for m in convo if m.get("content") == "THE REQUEST")
+        with mock.patch.object(orchestrator, "summarize", return_value="another summary"):
+            await orchestrator._compact_context(convo, request, "m", session_id="s-1")
+        snap_msgs = [m for m in convo if str(m.get("content", "")).startswith(sessions.SNAPSHOT_PREFIX)]
+        self.assertEqual(len(snap_msgs), 1)
+        self.assertIn("newer.md", snap_msgs[0]["content"])
+        self.assertIn("report.md", snap_msgs[0]["content"])
+        self.assertLessEqual(orchestrator._chars(convo), orchestrator.COMPACT_TO_CHARS)
+
+    async def test_compaction_with_poisoned_files_reports_problem_in_pinned_snapshot(self):
+        write("sessions/s-1/session.json", '{"id": "s-1", "messages": [{"role": "user", "content": "GOAL"}]}')
+        fdir = os.path.join(WS, "sessions/s-1/files")
+        if os.path.isdir(fdir):
+            shutil.rmtree(fdir)
+        with open(fdir, "w", encoding="utf-8") as f:
+            f.write("poison")
+        convo = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "GOAL"},
+            {"role": "assistant", "content": "old " + "x" * 8000},
+            {"role": "user", "content": "REQUEST"},
+        ]
+        with mock.patch.object(orchestrator, "summarize", return_value="no files"):
+            await orchestrator._compact_context(convo, convo[-1], "m", session_id="s-1")
+        snap = [m for m in convo if str(m.get("content", "")).startswith(sessions.SNAPSHOT_PREFIX)]
+        self.assertEqual(len(snap), 1)
+        self.assertIn("regular file", snap[0]["content"])
+        self.assertIn("sessions/s-1/files", snap[0]["content"])
+
+    async def test_compaction_always_shrinks_even_with_many_tiny_messages(self):
+        messages = [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"short step {i} " + "x" * 120}
+            for i in range(80)
+        ]
+        convo = [{"role": "system", "content": "sys"}, {"role": "user", "content": "GOAL"}, *messages,
+                 {"role": "user", "content": "REQUEST"}]
+        self.assertGreater(orchestrator._chars(convo), orchestrator.COMPACT_TO_CHARS)
+        with mock.patch.object(orchestrator, "summarize", return_value="s"):
+            await orchestrator._compact_context(convo, convo[-1], "m")
+        self.assertLessEqual(orchestrator._chars(convo), orchestrator.COMPACT_TO_CHARS)
+
+    async def test_state_survives_compaction_and_next_small_turn_does_not_repeat_status(self):
+        write("sessions/s-1/files/god.md", "the god file")
+        write("sessions/s-1/files/big.txt", "x" * 20000)
+        sessions.record_session_worker("s-1", "dev", {"role": "creator", "model": "m1"})
+        self.stub.chats = [
+            self.tool("read_file", path="big.txt"),
+            self.tool("post_board", message="next"),
+            [{"message": {"content": "done"}}, {"done": True}],
+        ]
+        events = await self.events(await self.start())
+        statuses = [e["status_update"] for e in events if "status_update" in e]
+        self.assertEqual(sum("nearly full" in status for status in statuses), 1)
+        self.assertEqual(events[-1], {"done": True, "done_reason": "stop"})
+        prompts = [b["messages"] for p, b in self.stub.requests if p == "/v1/chat/completions" and b["stream"]]
+        later = prompts[-1]
+        snaps = [m for m in later if str(m.get("content", "")).startswith(sessions.SNAPSHOT_PREFIX)]
+        self.assertEqual(len(snaps), 1)
+        self.assertIn("god.md", snaps[0]["content"])
+        self.assertIn("dev", snaps[0]["content"])
+        self.assertEqual(later[1]["content"], "goal")
+
+
 if __name__ == "__main__":
     try:
         unittest.main()
