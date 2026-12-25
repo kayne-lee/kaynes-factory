@@ -183,6 +183,16 @@ def session_files_dir(session_id: str) -> str:
     return os.path.join(session_dir(session_id), "files")
 
 
+def ensure_session_files_dir(session_id: str) -> None:
+    """Create sessions/<id>/files/ so a later write never lands as a regular file named files."""
+    if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
+        return
+    try:
+        os.makedirs(session_files_dir(session_id), exist_ok=True)
+    except OSError:
+        pass  # a leftover regular file at files/ is reported by safe_session_file_path
+
+
 def list_session_files(session_id: str) -> list[str]:
     if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
         return []
@@ -212,6 +222,12 @@ def safe_session_file_path(session_id: str, rel: str, must_exist: bool = True) -
     if not isinstance(rel, str) or not rel or "\x00" in rel:
         raise HTTPException(status_code=400, detail="Invalid file path")
     rel = rel.lstrip("/")
+    fdir = session_files_dir(session_id)
+    shown_files = f"sessions/{session_id}/files"
+    stripped = rel.rstrip("/")
+    if stripped in (shown_files, "files"):
+        kind = "file, not a directory" if os.path.isfile(fdir) else "directory, not a file"
+        raise HTTPException(status_code=400, detail=f"`{shown_files}` is a {kind}; write to `{shown_files}/<name>.md`")
     prefix = f"sessions/{session_id}/files/"
     if rel.startswith(prefix):
         rel = rel[len(prefix) :]
@@ -220,7 +236,6 @@ def safe_session_file_path(session_id: str, rel: str, must_exist: bool = True) -
     if not rel:
         raise HTTPException(status_code=400, detail="Invalid file path")
 
-    fdir = session_files_dir(session_id)
     fdir_real = os.path.realpath(fdir)
     joined = os.path.join(fdir_real, rel)
     if os.path.islink(joined):
@@ -231,8 +246,18 @@ def safe_session_file_path(session_id: str, rel: str, must_exist: bool = True) -
     rel_canonical = os.path.relpath(target_real, fdir_real).replace(os.sep, "/")
     if FORBIDDEN_FILE_RE.search(rel) or FORBIDDEN_FILE_RE.search(rel_canonical):
         raise HTTPException(status_code=403, detail="Forbidden filename")
+    shown = f"{shown_files}/{rel_canonical}"
+    parent = os.path.dirname(target_real)
+    while parent and parent != REPO_ROOT and parent.startswith(REPO_ROOT + os.sep):
+        if os.path.exists(parent) and not os.path.isdir(parent):
+            parent_shown = os.path.relpath(parent, REPO_ROOT).replace(os.sep, "/")
+            raise HTTPException(
+                status_code=400,
+                detail=f"`{parent_shown}` is a file, not a directory; write to `{parent_shown}/<name>.md`",
+            )
+        parent = os.path.dirname(parent)
     if os.path.isdir(target_real):
-        raise HTTPException(status_code=400, detail="Path is a directory")
+        raise HTTPException(status_code=400, detail=f"`{shown}` is a directory, not a file; write to `{shown}/<name>.md`")
     if must_exist and not os.path.isfile(target_real):
         raise HTTPException(status_code=404, detail="File not found")
     return target_real

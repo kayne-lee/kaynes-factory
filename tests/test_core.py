@@ -228,7 +228,8 @@ class NoDataLoss(Base):
         write("sessions/s-1/session.json", '{"id": "s-1", "title": "old"}')
         with mock.patch("config.os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
             sessions.record_session_worker("s-1", "w")
-        self.assertEqual(os.listdir(os.path.join(WS, "sessions/s-1")), ["session.json"])
+        entries = [f for f in os.listdir(os.path.join(WS, "sessions/s-1")) if f != "files"]
+        self.assertEqual(entries, ["session.json"])
         self.assertIn("old", read("sessions/s-1/session.json"))
 
     def compact(self, post):
@@ -384,6 +385,59 @@ class WorkerLoop(Base):
         self.assertIn("Not a directory: file.txt", res["error"])
         self.assertIn("read_file", res["error"])
         self.assertNotIn(WS, res["error"])
+
+    def test_write_file_rejects_directories_and_file_parents_with_relative_hints(self):
+        with mock.patch.multiple(worker, SESSION_ID="s-1"):
+            os.makedirs(os.path.join(WS, "sessions/s-1/files/sub"), exist_ok=True)
+            res = worker.run_tool("write_file", {"path": "sessions/s-1/files/sub", "content": "x"})
+            self.assertIn("`sessions/s-1/files/sub`", res["error"])
+            self.assertIn("directory", res["error"])
+            self.assertIn("<name>.md", res["error"])
+            self.assertNotIn(WS, res["error"])
+            self.assertTrue(os.path.isdir(os.path.join(WS, "sessions/s-1/files/sub")))
+
+            res = worker.run_tool("write_file", {"path": "sessions/s-1/files", "content": "x"})
+            self.assertIn("`sessions/s-1/files`", res["error"])
+            self.assertIn("directory", res["error"])
+            self.assertNotIn(WS, res["error"])
+            self.assertTrue(os.path.isdir(os.path.join(WS, "sessions/s-1/files")))
+
+            shutil.rmtree(os.path.join(WS, "sessions/s-1/files"))
+            write("sessions/s-1/files", "keep")
+            res = worker.run_tool("write_file", {"path": "sessions/s-1/files/note.md", "content": "x"})
+            self.assertIn("`sessions/s-1/files` is a file, not a directory", res["error"])
+            self.assertIn("sessions/s-1/files/<name>.md", res["error"])
+            self.assertNotIn(WS, res["error"])
+            self.assertEqual(read("sessions/s-1/files"), "keep")
+
+            res = worker.run_tool("write_file", {"path": "sessions/s-1/files", "content": "x"})
+            self.assertIn("is a file, not a directory", res["error"])
+            self.assertEqual(read("sessions/s-1/files"), "keep")
+
+    def test_worker_session_writes_cannot_escape_session_files(self):
+        with mock.patch.multiple(worker, SESSION_ID="s-1"):
+            res = worker.run_tool("write_file", {"path": "sessions/s-2/files/evil.md", "content": "x"})
+            self.assertIn("sessions/s-1/files/", res["error"])
+            self.assertNotIn(WS, res["error"])
+            self.assertFalse(os.path.exists(os.path.join(WS, "sessions/s-2/files/evil.md")))
+            for bad in ("sessions/s-1/session.json", "sessions/evil.md", "sessions"):
+                res = worker.run_tool("write_file", {"path": bad, "content": "x"})
+                self.assertIn("sessions/s-1/files/", res["error"])
+                self.assertNotIn(WS, res["error"])
+            self.assertFalse(os.path.exists(os.path.join(WS, "sessions/s-1/session.json")))
+            res = worker.run_tool("write_file", {"path": "sessions/s-1/files/ok.md", "content": "hi"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(read("sessions/s-1/files/ok.md"), "hi")
+            write("sessions/s-2/files/other.txt", "readable")
+            self.assertEqual(worker.run_tool("read_file", {"path": "sessions/s-2/files/other.txt"})["content"], "readable")
+
+    def test_repeated_identical_tool_error_stops_the_worker(self):
+        fail = {"message": {"tool_calls": [{"function": {"name": "read_file", "arguments": {"path": "missing.md"}}}]}}
+        with mock.patch.object(worker, "checkpoint_worktree") as checkpoint:
+            code, sent = self.run_main(fail)
+        self.assertEqual((code, len(sent)), (1, 3))
+        checkpoint.assert_called_once()
+        self.assertIn("missing.md", str(checkpoint.call_args))
 
     def test_session_files_are_consistent_for_read_and_list(self):
         with mock.patch.multiple(worker, SESSION_ID="s-1"):
@@ -597,6 +651,20 @@ class SavedChats(Base):
             saved = sessions.save_disk_session({"id": "s-1", "messages": msgs})["messages"]
             self.assertEqual((len(saved), saved[0]["content"], saved[-1]["content"]), (kept, "m0", f"m{total - 1}"))
 
+    def test_session_files_dir_is_created_on_save_and_load(self):
+        sessions.save_disk_session({"id": "s-1", "messages": [{"role": "user", "content": "hi"}]})
+        fdir = os.path.join(WS, "sessions/s-1/files")
+        self.assertTrue(os.path.isdir(fdir))
+        shutil.rmtree(fdir)
+        sessions.read_session("s-1")
+        self.assertTrue(os.path.isdir(fdir))
+
+    def test_spawn_script_creates_session_files_dir_in_main_and_worktrees(self):
+        with open(os.path.join(ROOT, "swarm/spawn.sh"), encoding="utf-8") as f:
+            script = f.read()
+        self.assertIn('mkdir -p "$WORKTREE_DIR/sessions/$FACTORY_SESSION_ID/files"', script)
+        self.assertIn('mkdir -p "$MAIN_REAL/sessions/$FACTORY_SESSION_ID/files"', script)
+
     def test_saving_messages_clears_a_stale_running_flag(self):
         sessions.save_disk_session({"id": "s-1", "messages": [{"role": "user", "content": "hi"}]})
         sessions.save_run("s-1", [{"role": "user", "content": "hi"}], True)
@@ -680,6 +748,32 @@ class SessionWorkers(Base):
             self.assertEqual({w["name"] for w in res["workers"]}, {f"mine{i}" for i in range(8)} | {"before-restart"})
             self.assertLess(len(json.dumps(res)), 6000)
         self.assertEqual(res["workers"][4]["exit_code"], 3)
+
+    def test_orchestrator_write_rejects_directory_and_file_parent_collisions(self):
+        os.makedirs(os.path.join(WS, "sessions/s-1/files/room"), exist_ok=True)
+        for tool, args in (
+            ("write_file", {"path": "room", "content": "x"}),
+            ("write_file", {"path": "files", "content": "x"}),
+            ("write_file", {"path": "sessions/s-1/files", "content": "x"}),
+            ("write_room_file", {"room": "room", "path": "room/", "content": "x"}),
+        ):
+            res = orchestrator._execute_tool(tool, args, "s-1", "light")
+            self.assertIn("sessions/s-1/files", res["error"])
+            self.assertIn("directory", res["error"])
+            self.assertIn("<name>.md", res["error"])
+            self.assertNotIn(WS, res["error"])
+            self.assertTrue(os.path.isdir(os.path.join(WS, "sessions/s-1/files/room")))
+
+        write("sessions/s-1/files/blocked", "keep")
+        for tool, args in (
+            ("write_file", {"path": "blocked/note.md", "content": "x"}),
+            ("write_room_file", {"room": "blocked", "path": "note.md", "content": "x"}),
+        ):
+            res = orchestrator._execute_tool(tool, args, "s-1", "light")
+            self.assertIn("`sessions/s-1/files/blocked` is a file, not a directory", res["error"])
+            self.assertIn("sessions/s-1/files/blocked/<name>.md", res["error"])
+            self.assertNotIn(WS, res["error"])
+            self.assertEqual(read("sessions/s-1/files/blocked"), "keep")
 
     def test_wait_ignores_other_sessions(self):
         fake_worker("other", "s-2", status="running")

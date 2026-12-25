@@ -26,6 +26,7 @@ from config import (
     atomic_write,
     resolve_model,
     run_git,
+    ensure_session_files_dir,
     session_dir,
     sessions_root,
     use_model,
@@ -107,6 +108,7 @@ def list_disk_sessions() -> list[dict[str, Any]]:
 
 
 def _read_session_unlocked(sid: str) -> dict[str, Any]:
+    ensure_session_files_dir(sid)
     target = _session_json_path(sid)
     data: dict[str, Any] = {
         "id": sid,
@@ -135,6 +137,7 @@ def _read_session_unlocked(sid: str) -> dict[str, Any]:
 def _write_session_unlocked(sid: str, data: dict[str, Any]) -> None:
     sdir = session_dir(sid)
     os.makedirs(sdir, exist_ok=True)
+    ensure_session_files_dir(sid)
     target = os.path.join(sdir, "session.json")
     atomic_write(target, json.dumps(data, indent=2))
 
