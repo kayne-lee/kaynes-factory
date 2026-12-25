@@ -37,6 +37,7 @@ import server  # noqa: E402
 import sessions  # noqa: E402
 import worker  # noqa: E402
 import workers  # noqa: E402
+import hardware  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
 for _m in (config, orchestrator, sessions, workers):
@@ -786,6 +787,116 @@ class ModelList(Base):
         self.assertEqual(get.call_count, 1)
         self.assertEqual({m["installed"] for m in state["models"]}, {None})
         self.assertEqual(set(state["default_models"].values()) - {m["id"] for m in state["models"]}, set())
+
+
+class HardwareBudget(Base):
+    HW = {
+        "gpu_util_pct": 0,
+        "gpu_memory_used_bytes": 0,
+        "ram_total_bytes": 24 * 1024**3,
+        "ram_free_pct": 60.0,
+        "cpu_cores": 10,
+        "loaded_models": [{
+            "id": config.DEFAULT_LIGHT_MODEL, "parallel": 4, "context_length": 8192,
+            "size_bytes": 6 * 1024**3, "status": "idle",
+        }],
+    }
+
+    def hw(self, **overrides):
+        return {**self.HW, **overrides}
+
+    def test_parse_gpu_stats(self):
+        text = '  |   "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=13340672000,"Tiler Utilization %"=10,"Renderer Utilization %"=52,"In use system memory"=582156288,"Device Utilization %"=64}\n'
+        self.assertEqual(hardware.parse_gpu_stats(text), {
+            "gpu_util_pct": 64, "renderer_util_pct": 52,
+            "gpu_memory_used_bytes": 582156288, "gpu_memory_alloc_bytes": 13340672000,
+        })
+        self.assertEqual(hardware.parse_gpu_stats("no stats here"), {
+            "gpu_util_pct": None, "renderer_util_pct": None,
+            "gpu_memory_used_bytes": None, "gpu_memory_alloc_bytes": None,
+        })
+
+    def test_parse_memory_free_pct(self):
+        self.assertEqual(hardware.parse_memory_free_pct("System-wide memory free percentage: 60%"), 60.0)
+        self.assertIsNone(hardware.parse_memory_free_pct("nope"))
+
+    def test_parse_lms_ps(self):
+        text = '[{"modelKey":"m","parallel":4,"contextLength":8192,"sizeBytes":123,"status":"idle"}]'
+        self.assertEqual(hardware.parse_lms_ps(text), [
+            {"id": "m", "parallel": 4, "context_length": 8192, "size_bytes": 123, "status": "idle"},
+        ])
+        self.assertEqual(hardware.parse_lms_ps("not json"), [])
+        self.assertEqual(hardware.parse_lms_ps('[null, 3, {"parallel": 4}]'), [])
+
+    def test_mode_budget_defaults_and_clamping(self):
+        self.assertEqual(set(config.MODE_BUDGET_PCT), {"light", "overnight"})
+        self.assertGreaterEqual(config.MODE_BUDGET_PCT["light"], 5)
+        self.assertLessEqual(config.MODE_BUDGET_PCT["light"], 100)
+        with mock.patch.dict(os.environ, {"FACTORY_TEST_BUDGET": "1"}):
+            self.assertEqual(config._budget_pct("FACTORY_TEST_BUDGET", 40), 5.0)
+        with mock.patch.dict(os.environ, {"FACTORY_TEST_BUDGET": "200"}):
+            self.assertEqual(config._budget_pct("FACTORY_TEST_BUDGET", 40), 100.0)
+        with mock.patch.dict(os.environ, {"FACTORY_TEST_BUDGET": "abc"}):
+            self.assertEqual(config._budget_pct("FACTORY_TEST_BUDGET", 40), 40.0)
+        with mock.patch.dict(os.environ, clear=False):
+            os.environ.pop("FACTORY_TEST_BUDGET", None)
+            self.assertEqual(config._budget_pct("FACTORY_TEST_BUDGET", 40), 40.0)
+
+    def test_estimate_light_and_overnight(self):
+        light = hardware.estimate_workers("light", self.hw())
+        overnight = hardware.estimate_workers("overnight", self.hw())
+        self.assertEqual((light["max_workers"], overnight["max_workers"]), (1, 3))
+        self.assertEqual((light["budget_pct"], light["parallel_slots"], light["context_tokens"]), (40.0, 4, 8192))
+        self.assertEqual(light["limits"], {"gpu": 1, "ram": 19, "cpu": 4, "env": None})
+        self.assertEqual(overnight["limits"]["gpu"], 3)
+
+    def test_estimate_scales_with_parallel_slots(self):
+        loaded = [{**self.HW["loaded_models"][0], "parallel": 8}]
+        self.assertEqual(hardware.estimate_workers("light", self.hw(loaded_models=loaded))["max_workers"], 3)
+        self.assertEqual(hardware.estimate_workers("overnight", self.hw(loaded_models=loaded))["max_workers"], 6)
+
+    def test_estimate_gpu_load_reduces_or_zeroes_budget(self):
+        self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=60))["max_workers"], 0)
+        self.assertEqual(hardware.estimate_workers("overnight", self.hw(gpu_util_pct=60))["max_workers"], 1)
+        self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=None))["max_workers"], 1)
+
+    def test_estimate_ram_cpu_and_fallback(self):
+        self.assertEqual(hardware.estimate_workers("overnight", self.hw(ram_free_pct=2.0))["max_workers"], 0)
+        loaded = [{**self.HW["loaded_models"][0], "parallel": 10}]
+        self.assertEqual(hardware.estimate_workers("light", self.hw(cpu_cores=3, loaded_models=loaded))["max_workers"], 1)
+        self.assertEqual(hardware.estimate_workers("overnight", self.hw(cpu_cores=3, loaded_models=loaded))["max_workers"], 2)
+        self.assertEqual(hardware.estimate_workers("light", {})["max_workers"], 1)
+        self.assertEqual(hardware.estimate_workers("overnight", {})["max_workers"], 3)
+        with self.assertRaises(ValueError):
+            hardware.estimate_workers("turbo", self.hw())
+
+    def test_estimate_env_cap(self):
+        old = config.MAX_CONCURRENT_WORKERS
+        self.addCleanup(setattr, config, "MAX_CONCURRENT_WORKERS", old)
+        config.MAX_CONCURRENT_WORKERS = 1
+        result = hardware.estimate_workers("overnight", self.hw())
+        self.assertEqual((result["max_workers"], result["limits"]["env"]), (1, 1))
+
+    def test_probe_hardware_parses_and_caches(self):
+        old_cache = hardware._PROBE_CACHE
+        self.addCleanup(setattr, hardware, "_PROBE_CACHE", old_cache)
+        hardware._PROBE_CACHE = (0.0, None)
+        ioreg = '  |   "PerformanceStatistics" = {"In use system memory"=582156288,"Alloc system memory"=13340672000,"Device Utilization %"=64,"Renderer Utilization %"=52}\n'
+        lms = '[{"modelKey":"m","parallel":4,"contextLength":8192,"sizeBytes":123,"status":"idle"}]'
+        def fake_run(cmd, timeout=3.0):
+            return {"ioreg": ioreg, "sysctl": str(24 * 1024**3), "memory_pressure": "System-wide memory free percentage: 60%", "lms": lms}.get(cmd[0] if cmd[0] != "/usr/local/bin/lms" else "lms")
+        with mock.patch.object(hardware, "_run", side_effect=fake_run) as run, mock.patch.object(hardware, "_lms_bin", return_value="/usr/local/bin/lms"):
+            snap = hardware.probe_hardware()
+            self.assertEqual(snap["gpu_util_pct"], 64)
+            self.assertEqual(snap["ram_total_bytes"], 24 * 1024**3)
+            self.assertEqual(snap["ram_free_pct"], 60.0)
+            self.assertEqual(snap["loaded_models"][0]["parallel"], 4)
+            self.assertEqual(snap["cpu_cores"], os.cpu_count())
+            calls = run.call_count
+            hardware.probe_hardware()
+            self.assertEqual(run.call_count, calls)
+            hardware.probe_hardware(force=True)
+            self.assertGreater(run.call_count, calls)
 
 
 class LongChats(Base):
