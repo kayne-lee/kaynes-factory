@@ -100,32 +100,193 @@
     return Math.round(Math.max(9, Math.min(24, px)) * 10) / 10;
   }
 
-  function routeEdge(from, to, obstacles, width) {
-    const bend = Math.max(18, Math.abs(to.y - from.y) * 0.38);
-    const fallbackD = `M ${from.x.toFixed(1)} ${from.y.toFixed(1)} C ${from.x.toFixed(1)} ${(from.y + bend).toFixed(1)}, ${to.x.toFixed(1)} ${(to.y - bend).toFixed(1)}, ${to.x.toFixed(1)} ${to.y.toFixed(1)}`;
-    let fallback = null;
-    for (const dx of [0, 24, -24, 46, -46, 70, -70, 96, -96, 124, -124]) {
-      const cp1 = { x: from.x + dx, y: from.y + bend };
-      const cp2 = { x: to.x + dx, y: to.y - bend };
-      if (cp1.x < 4 || cp1.x > width - 4 || cp2.x < 4 || cp2.x > width - 4) continue;
-      const d = `M ${from.x.toFixed(1)} ${from.y.toFixed(1)} C ${cp1.x.toFixed(1)} ${cp1.y.toFixed(1)}, ${cp2.x.toFixed(1)} ${cp2.y.toFixed(1)}, ${to.x.toFixed(1)} ${to.y.toFixed(1)}`;
-      if (!fallback) fallback = { d, dx };
-      let hit = false;
-      for (let i = 1; i < 24 && !hit; i++) {
-        const t = i / 24;
-        const mt = 1 - t;
-        const px = mt * mt * mt * from.x + 3 * mt * mt * t * cp1.x + 3 * mt * t * t * cp2.x + t * t * t * to.x;
-        const py = mt * mt * mt * from.y + 3 * mt * mt * t * cp1.y + 3 * mt * t * t * cp2.y + t * t * t * to.y;
-        for (const ob of obstacles || []) {
-          const ox = px - ob.x;
-          const oy = py - ob.y;
-          const rr = (ob.r || 7) + 6;
-          if (ox * ox + oy * oy < rr * rr) { hit = true; break; }
-        }
-      }
-      if (!hit) return { d, dx };
+  function pointHitsObstacle(px, py, ob, ignoreIds) {
+    const kind = ob.kind || (ob.w != null ? "rect" : "circle");
+    if (kind === "rect") {
+      if (ignoreIds && ob.id && ignoreIds.has(ob.id)) return false;
+      return px >= ob.x - 3 && px <= ob.x + ob.w + 3 && py >= ob.y - 7 && py <= ob.y + ob.h + 7;
     }
-    return fallback || { d: fallbackD, dx: 0 };
+    if (ignoreIds && ob.id && ignoreIds.has(ob.id)) return false;
+    const r = (ob.r || 7) + 5;
+    const dx = px - ob.x;
+    const dy = py - ob.y;
+    return dx * dx + dy * dy <= r * r;
+  }
+
+  function segmentClear(x1, y1, x2, y2, obstacles, ignoreIds) {
+    const dist = Math.hypot(x2 - x1, y2 - y1);
+    const steps = Math.max(1, Math.ceil(dist / 3));
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const px = x1 + (x2 - x1) * t;
+      const py = y1 + (y2 - y1) * t;
+      for (const ob of obstacles || []) {
+        if (pointHitsObstacle(px, py, ob, ignoreIds)) return false;
+      }
+    }
+    return true;
+  }
+
+  function curveClear(from, to, dx, width, obstacles, ignoreIds) {
+    const bend = Math.max(18, Math.abs(to.y - from.y) * 0.38);
+    const cp1x = from.x + dx;
+    const cp1y = from.y + bend;
+    const cp2x = to.x + dx;
+    const cp2y = to.y - bend;
+    if (cp1x < 4 || cp1x > width - 4 || cp2x < 4 || cp2x > width - 4) return false;
+    for (let i = 1; i < 32; i++) {
+      const t = i / 32;
+      const mt = 1 - t;
+      const px = mt * mt * mt * from.x + 3 * mt * mt * t * cp1x + 3 * mt * t * t * cp2x + t * t * t * to.x;
+      const py = mt * mt * mt * from.y + 3 * mt * mt * t * cp1y + 3 * mt * t * t * cp2y + t * t * t * to.y;
+      for (const ob of obstacles || []) {
+        if (pointHitsObstacle(px, py, ob, ignoreIds)) return false;
+      }
+    }
+    return true;
+  }
+
+  function curvePath(from, to, dx) {
+    const bend = Math.max(18, Math.abs(to.y - from.y) * 0.38);
+    return `M ${from.x.toFixed(1)} ${from.y.toFixed(1)} C ${(from.x + dx).toFixed(1)} ${(from.y + bend).toFixed(1)}, ${(to.x + dx).toFixed(1)} ${(to.y - bend).toFixed(1)}, ${to.x.toFixed(1)} ${to.y.toFixed(1)}`;
+  }
+
+  function simplifyPoints(points) {
+    const out = [];
+    for (const pt of points) {
+      const last = out[out.length - 1];
+      if (last && Math.abs(last.x - pt.x) < 0.5 && Math.abs(last.y - pt.y) < 0.5) continue;
+      out.push(pt);
+    }
+    const cleaned = [];
+    for (let i = 0; i < out.length; i++) {
+      if (i > 0 && i < out.length - 1) {
+        const a = out[i - 1];
+        const b = out[i];
+        const c = out[i + 1];
+        if ((Math.abs(a.x - b.x) < 0.5 && Math.abs(b.x - c.x) < 0.5) || (Math.abs(a.y - b.y) < 0.5 && Math.abs(b.y - c.y) < 0.5)) continue;
+      }
+      cleaned.push(out[i]);
+    }
+    return cleaned;
+  }
+
+  function roundedOrthoPath(points) {
+    const pts = simplifyPoints(points);
+    if (pts.length < 2) return "";
+    let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const prev = pts[i - 1];
+      const cur = pts[i];
+      const next = pts[i + 1];
+      const inDx = cur.x - prev.x;
+      const inDy = cur.y - prev.y;
+      const outDx = next.x - cur.x;
+      const outDy = next.y - cur.y;
+      const inLen = Math.hypot(inDx, inDy);
+      const outLen = Math.hypot(outDx, outDy);
+      if (inLen < 0.5 || outLen < 0.5) {
+        d += ` L ${cur.x.toFixed(1)} ${cur.y.toFixed(1)}`;
+        continue;
+      }
+      const rad = Math.min(6, inLen / 2, outLen / 2);
+      const bx = cur.x - (inDx / inLen) * rad;
+      const by = cur.y - (inDy / inLen) * rad;
+      const ax = cur.x + (outDx / outLen) * rad;
+      const ay = cur.y + (outDy / outLen) * rad;
+      d += ` L ${bx.toFixed(1)} ${by.toFixed(1)} Q ${cur.x.toFixed(1)} ${cur.y.toFixed(1)}, ${ax.toFixed(1)} ${ay.toFixed(1)}`;
+    }
+    const last = pts[pts.length - 1];
+    d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+    return d;
+  }
+
+  function gridRoute(from, to, obstacles, width, height, ignoreIds) {
+    const H = height || Math.max(140, to.y + 80, from.y + 80);
+    const xsSet = new Set([from.x, to.x, 4, width - 4]);
+    for (let x = 4; x <= width - 4; x += 8) xsSet.add(x);
+    for (const ob of obstacles || []) {
+      if (ob.kind === "rect") { xsSet.add(ob.x - 5); xsSet.add(ob.x + ob.w + 5); }
+      else { const r = (ob.r || 7) + 7; xsSet.add(ob.x - r); xsSet.add(ob.x + r); }
+    }
+    const ysSet = new Set([from.y, to.y, 4, H - 4]);
+    for (const ob of obstacles || []) {
+      if (ob.kind === "rect") { ysSet.add(ob.y - 9); ysSet.add(ob.y + ob.h + 9); }
+    }
+    const circles = (obstacles || []).filter(o => o.kind !== "rect").map(o => o.y).sort((a, b) => a - b);
+    const rowYs = [];
+    for (const y of circles) {
+      if (!rowYs.length || y - rowYs[rowYs.length - 1] > 24) rowYs.push(y);
+    }
+    for (let i = 0; i + 1 < rowYs.length; i++) {
+      const gapY = (rowYs[i] + rowYs[i + 1]) / 2;
+      if (gapY > 4 && gapY < H - 4) ysSet.add(gapY);
+    }
+    const xs = [...xsSet].filter(x => x >= 3 && x <= width - 3).sort((a, b) => a - b);
+    const ys = [...ysSet].filter(y => y >= 3 && y <= H - 3).sort((a, b) => a - b);
+    const nx = xs.length;
+    const ny = ys.length;
+    const key = (xi, yi) => xi * ny + yi;
+    const nearest = (arr, value) => {
+      let best = 0;
+      let bestD = Infinity;
+      for (let i = 0; i < arr.length; i++) {
+        const d = Math.abs(arr[i] - value);
+        if (d < bestD) { bestD = d; best = i; }
+      }
+      return best;
+    };
+    const start = { xi: nearest(xs, from.x), yi: nearest(ys, from.y) };
+    const goal = { xi: nearest(xs, to.x), yi: nearest(ys, to.y) };
+    const startKey = key(start.xi, start.yi);
+    const goalKey = key(goal.xi, goal.yi);
+    const prev = new Map([[startKey, null]]);
+    const queue = [startKey];
+    let qi = 0;
+    let found = false;
+    while (qi < queue.length && !found) {
+      const k = queue[qi++];
+      if (k === goalKey) { found = true; break; }
+      const xi = Math.floor(k / ny);
+      const yi = k % ny;
+      const cx = xs[xi];
+      const cy = ys[yi];
+      const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+      for (const [dx, dy] of dirs) {
+        const nx2 = xi + dx;
+        const ny2 = yi + dy;
+        if (nx2 < 0 || nx2 >= nx || ny2 < 0 || ny2 >= ny) continue;
+        const nk = key(nx2, ny2);
+        if (prev.has(nk)) continue;
+        if (!segmentClear(cx, cy, xs[nx2], ys[ny2], obstacles, ignoreIds)) continue;
+        prev.set(nk, k);
+        if (nk === goalKey) { found = true; break; }
+        queue.push(nk);
+      }
+    }
+    if (!prev.has(goalKey)) return "";
+    const pts = [];
+    let cur = goalKey;
+    while (cur !== null && cur !== undefined) {
+      const xi = Math.floor(cur / ny);
+      const yi = cur % ny;
+      pts.push({ x: xs[xi], y: ys[yi] });
+      cur = prev.get(cur);
+    }
+    pts.reverse();
+    return roundedOrthoPath(pts);
+  }
+
+  function routeEdge(from, to, obstacles, width, height, fromId, toId) {
+    const ignoreIds = new Set([fromId, toId, fromId ? fromId + ":label" : "", toId ? toId + ":label" : ""].filter(Boolean));
+    for (const dx of [0, 24, -24, 46, -46, 70, -70, 96, -96, 124, -124]) {
+      if (curveClear(from, to, dx, width, obstacles, ignoreIds)) {
+        return { d: curvePath(from, to, dx), dx, mode: "curve" };
+      }
+    }
+    const routed = gridRoute(from, to, obstacles, width, height, ignoreIds);
+    if (routed) return { d: routed, dx: 0, mode: "route" };
+    return { d: curvePath(from, to, 0), dx: 0, mode: "fallback" };
   }
 
   function buildModel(state, session) {
@@ -346,16 +507,22 @@
       const px = dotSize(node, model.edges);
       geom.set(node.id, { x: p.x + p.w / 2, y: p.y + DOT_Y, r: px / 2, dot: px });
     }
+    const obstacles = [];
+    for (const [id, g] of geom) {
+      const p = pos[id];
+      if (!p) continue;
+      obstacles.push({ id, kind: "circle", x: g.x, y: g.y, r: g.r });
+      obstacles.push({
+        id: id + ":label", kind: "rect",
+        x: p.x + 2, y: p.y + DOT_Y + g.dot / 2 + 5, w: p.w - 4, h: 15,
+      });
+    }
     for (const edge of (model.edges || [])) {
       const from = geom.get(edge.from);
       const to = geom.get(edge.to);
       const child = byId.get(edge.to);
       if (!from || !to || !child) continue;
-      const obstacles = [];
-      for (const [id, g] of geom) {
-        if (id !== edge.from && id !== edge.to) obstacles.push({ x: g.x, y: g.y, r: g.r });
-      }
-      const route = routeEdge(from, to, obstacles, W);
+      const route = routeEdge(from, to, obstacles, W, layout.height, edge.from, edge.to);
       const path = document.createElementNS(SVG_NS, "path");
       path.setAttribute("class", "swarm-edge edge-" + child.status + (isLive(child) ? " edge-live" : " edge-matte"));
       path.dataset.key = "edge:" + edge.to;
