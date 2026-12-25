@@ -27,6 +27,7 @@ from config import (
     resolve_model,
     run_git,
     ensure_session_files_dir,
+    repair_session_files_dir,
     session_dir,
     sessions_root,
     use_model,
@@ -36,6 +37,98 @@ from config import (
 SESSION_FILE_LOCK = threading.Lock()
 BOARD_LOCK = threading.Lock()
 SYNC_LOCK = threading.Lock()
+RECONCILE_LOCK = threading.Lock()
+RECONCILE_SUMMARY: dict[str, Any] = {"repaired": [], "errors": [], "cleanup_candidates": [], "unmerged": []}
+RECONCILE_REPAIRS: dict[str, dict[str, Any]] = {}
+
+
+def reconcile_summary() -> dict[str, Any]:
+    with RECONCILE_LOCK:
+        return json.loads(json.dumps(RECONCILE_SUMMARY))
+
+
+def _worktree_map() -> dict[str, str]:
+    out = run_git("worktree", "list", "--porcelain").stdout
+    mapping: dict[str, str] = {}
+    path = None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree ") :].strip()
+        elif line.startswith("branch refs/heads/") and path:
+            mapping[line[len("branch refs/heads/") :].strip()] = path
+    return mapping
+
+
+def reconcile_workspace(session_id: str = "") -> dict[str, Any]:
+    """Repair broken session files dirs and report merged/unmerged worker branches. Never deletes work."""
+    repaired: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    cleanup: list[dict[str, Any]] = []
+    unmerged: list[dict[str, Any]] = []
+    sroot = sessions_root()
+    live_sessions: set[str] = set()
+    if os.path.isdir(sroot):
+        for sid in sorted(os.listdir(sroot)):
+            sdir = os.path.join(sroot, sid)
+            if not SESSION_ID_RE.match(sid) or not os.path.isdir(sdir) or os.path.islink(sdir):
+                continue
+            live_sessions.add(sid)
+            report = repair_session_files_dir(sid)
+            if not report.get("ok"):
+                errors.append({"session_id": sid, "error": report.get("error") or "Could not repair session files directory"})
+            elif report.get("repaired"):
+                entry = {
+                    "session_id": sid,
+                    "action": "recovered",
+                    "recovered": report.get("recovered"),
+                    "message": report.get("message") or f"repaired sessions/{sid}/files",
+                }
+                repaired.append(entry)
+                RECONCILE_REPAIRS[sid] = entry
+            elif report.get("created"):
+                entry = {
+                    "session_id": sid,
+                    "action": "created",
+                    "recovered": None,
+                    "message": report.get("message") or f"created sessions/{sid}/files/",
+                }
+                repaired.append(entry)
+                RECONCILE_REPAIRS[sid] = entry
+    with RECONCILE_LOCK:
+        for sid in list(RECONCILE_REPAIRS):
+            if sid not in live_sessions:
+                RECONCILE_REPAIRS.pop(sid, None)
+        reported = {item["session_id"] for item in repaired}
+        for sid, entry in RECONCILE_REPAIRS.items():
+            if sid not in reported:
+                repaired.append(dict(entry))
+    if run_git("rev-parse", "--verify", "--quiet", "main").returncode == 0:
+        wts = _worktree_map()
+        refs = run_git("for-each-ref", "--format=%(refname:short)", "refs/heads/worker/*").stdout.splitlines()
+        for name in sorted(r.strip() for r in refs if r.strip()):
+            worktree = wts.get(name)
+            if run_git("merge-base", "--is-ancestor", name, "main").returncode == 0:
+                message = f"worker branch {name} is fully merged into main and is a cleanup candidate"
+                if worktree:
+                    message += f"; remove stale worktree {worktree} and branch {name} to clean up"
+                cleanup.append({"branch": name, "merged": True, "worktree": worktree, "message": message})
+                continue
+            ahead = int(run_git("rev-list", "--count", f"main..{name}").stdout.strip() or 0)
+            commits = [ln.strip() for ln in run_git("log", "--oneline", f"main..{name}").stdout.splitlines() if ln.strip()]
+            files = [ln.strip() for ln in run_git("diff", "--name-only", f"main...{name}").stdout.splitlines() if ln.strip()]
+            unmerged.append({
+                "branch": name,
+                "merged": False,
+                "ahead": ahead,
+                "commits": commits,
+                "files": files,
+                "worktree": worktree,
+            })
+    summary = {"repaired": repaired, "errors": errors, "cleanup_candidates": cleanup, "unmerged": unmerged}
+    with RECONCILE_LOCK:
+        RECONCILE_SUMMARY.clear()
+        RECONCILE_SUMMARY.update(summary)
+    return summary
 
 
 def _session_json_path(sid: str) -> str:
@@ -242,6 +335,7 @@ def clean_chat(raw: list[Any]) -> list[dict[str, Any]]:
 def read_session(sid: str) -> dict[str, Any]:
     if not os.path.isfile(_session_json_path(sid)):
         raise HTTPException(status_code=404, detail="Session not found")
+    reconcile_workspace(sid)
     with SESSION_FILE_LOCK:
         return _read_session_unlocked(sid)
 

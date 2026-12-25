@@ -195,6 +195,19 @@ class WorkerBranches(Base):
         self.assertEqual(res["name"], f"{'a' * 30}-4")
         self.assertRegex(res["name"], config.WORKER_RE)
 
+    def test_spawn_ensures_and_repairs_session_files_dir(self):
+        os.makedirs(os.path.join(WS, "sessions/s-1"), exist_ok=True)
+        write("sessions/s-1/files", "keep me\n")
+        res = self.fake_spawn("fresh", "s-1")
+        self.assertEqual(res["name"], "fresh")
+        fdir = os.path.join(WS, "sessions/s-1/files")
+        self.assertTrue(os.path.isdir(fdir))
+        self.assertEqual(read("sessions/s-1/files/recovered.md"), "keep me\n")
+        # Spawning again when the dir already exists is a no-op that keeps files.
+        res = self.fake_spawn("fresh2", "s-1")
+        self.assertEqual(res["name"], "fresh2")
+        self.assertTrue(os.path.isfile(os.path.join(fdir, "recovered.md")))
+
     def test_checkpoint_skips_empty_files_and_poisoned_session_files_path(self):
         wt = add_worker("cp")
         os.makedirs(os.path.join(wt, "sessions/s-1/files"), exist_ok=True)
@@ -261,7 +274,7 @@ class WorkerBranches(Base):
         self.assertEqual(code, 409)
         self.assertIn("sessions/s-1", payload["error"])
 
-    def test_merge_mirror_skips_copy_when_parent_is_a_file(self):
+    def test_merge_mirror_repairs_poisoned_session_files_before_copy(self):
         wt = add_worker("mirror")
         os.makedirs(os.path.join(wt, "sessions/s-1"), exist_ok=True)
         # valid branch file outside session folder; main has a colliding regular file where files/ must be
@@ -274,8 +287,9 @@ class WorkerBranches(Base):
         git("add", "-A"); git("commit", "-qm", "pre-existing poison")
         code, payload = workers.merge_worker_branch("mirror", "s-1")
         self.assertEqual(code, 200, payload)
-        self.assertTrue(os.path.isfile(os.path.join(WS, "sessions/s-1/files")))
-        self.assertEqual(read("sessions/s-1/files"), "existing poison\n")
+        self.assertTrue(os.path.isdir(os.path.join(WS, "sessions/s-1/files")))
+        self.assertEqual(read("sessions/s-1/files/recovered.md"), "existing poison\n")
+        self.assertEqual(read("sessions/s-1/files/outside.txt"), "outside\n")
 
     def test_child_merge_refuses_poisoned_child_branch(self):
         wt = add_worker("planner-1")
@@ -529,17 +543,61 @@ class WorkerLoop(Base):
             self.assertNotIn(WS, res["error"])
             self.assertTrue(os.path.isdir(os.path.join(WS, "sessions/s-1/files")))
 
+            # A poisoned required session files path is repaired automatically and its content kept.
             shutil.rmtree(os.path.join(WS, "sessions/s-1/files"))
             write("sessions/s-1/files", "keep")
             res = worker.run_tool("write_file", {"path": "sessions/s-1/files/note.md", "content": "x"})
-            self.assertIn("`sessions/s-1/files` is a file, not a directory", res["error"])
+            self.assertTrue(res["ok"], res)
+            self.assertIn("recovered.md", res.get("repaired", ""))
+            self.assertNotIn(WS, res.get("repaired", ""))
+            self.assertTrue(os.path.isdir(os.path.join(WS, "sessions/s-1/files")))
+            self.assertEqual(read("sessions/s-1/files/recovered.md"), "keep")
+            self.assertEqual(read("sessions/s-1/files/note.md"), "x")
+
+            # Writing to the files path itself is still rejected, after repairing the collision.
+            for name in ("note.md", "recovered.md"):
+                os.remove(os.path.join(WS, "sessions/s-1/files", name))
+            os.rmdir(os.path.join(WS, "sessions/s-1/files"))
+            write("sessions/s-1/files", "keep2")
+            res = worker.run_tool("write_file", {"path": "sessions/s-1/files", "content": "x"})
+            self.assertIn("`sessions/s-1/files` is a directory, not a file", res["error"])
             self.assertIn("sessions/s-1/files/<name>.md", res["error"])
             self.assertNotIn(WS, res["error"])
-            self.assertEqual(read("sessions/s-1/files"), "keep")
+            self.assertEqual(read("sessions/s-1/files/recovered.md"), "keep2")
 
-            res = worker.run_tool("write_file", {"path": "sessions/s-1/files", "content": "x"})
-            self.assertIn("is a file, not a directory", res["error"])
-            self.assertEqual(read("sessions/s-1/files"), "keep")
+            # A non-session parent file collision is still rejected untouched.
+            write("sessions/s-1/files/blocked", "keep3")
+            res = worker.run_tool("write_file", {"path": "sessions/s-1/files/blocked/note.md", "content": "x"})
+            self.assertIn("`sessions/s-1/files/blocked` is a file, not a directory", res["error"])
+            self.assertEqual(read("sessions/s-1/files/blocked"), "keep3")
+
+    def test_repair_session_files_dir_preserves_content_and_is_idempotent(self):
+        fdir = os.path.join(WS, "sessions/s-1/files")
+        write("sessions/s-1/files", "first\n")
+        report = worker.repair_session_files_dir(WS, "s-1")
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["repaired"])
+        self.assertEqual(report["recovered"], "sessions/s-1/files/recovered.md")
+        self.assertEqual(read("sessions/s-1/files/recovered.md"), "first\n")
+        self.assertTrue(os.path.isdir(fdir))
+        again = worker.repair_session_files_dir(WS, "s-1")
+        self.assertTrue(again["ok"])
+        self.assertFalse(again["repaired"])
+        self.assertEqual(read("sessions/s-1/files/recovered.md"), "first\n")
+
+    def test_full_worker_run_recovers_a_poisoned_session_files_file(self):
+        os.makedirs(os.path.join(WS, "sessions/s-1"), exist_ok=True)
+        write("sessions/s-1/files", "poisoned notes\n")
+        tool = {"message": {"tool_calls": [{"function": {
+            "name": "write_file", "arguments": {"path": "sessions/s-1/files/final.md", "content": "done\n"},
+        }}]}}
+        final = {"message": {"content": "all done"}, "done_reason": "stop"}
+        with mock.patch.multiple(worker, SESSION_ID="s-1"):
+            code, _ = self.run_main(tool, final)
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.isdir(os.path.join(WS, "sessions/s-1/files")))
+        self.assertEqual(read("sessions/s-1/files/recovered.md"), "poisoned notes\n")
+        self.assertEqual(read("sessions/s-1/files/final.md"), "done\n")
 
     def test_worker_session_writes_cannot_escape_session_files(self):
         with mock.patch.multiple(worker, SESSION_ID="s-1"):
@@ -807,11 +865,79 @@ class SavedChats(Base):
         self.assertIn('mkdir -p "$WORKTREE_DIR/sessions/$FACTORY_SESSION_ID/files"', script)
         self.assertIn('mkdir -p "$MAIN_REAL/sessions/$FACTORY_SESSION_ID/files"', script)
 
+    def test_poisoned_session_files_is_repaired_on_save_and_load(self):
+        for trigger in ("load", "save"):
+            sid = f"s-{trigger}"
+            os.makedirs(os.path.join(WS, "sessions", sid), exist_ok=True)
+            write(f"sessions/{sid}/files", f"notes for {trigger}\n")
+            if trigger == "load":
+                write(f"sessions/{sid}/session.json", json.dumps({"id": sid, "messages": []}))
+                sessions.read_session(sid)
+            else:
+                sessions.save_disk_session({"id": sid, "messages": [{"role": "user", "content": "hi"}]})
+            fdir = os.path.join(WS, "sessions", sid, "files")
+            self.assertTrue(os.path.isdir(fdir))
+            self.assertEqual(read(f"sessions/{sid}/files/recovered.md"), f"notes for {trigger}\n")
+        report = config.repair_session_files_dir("s-load")
+        self.assertTrue(report["ok"])
+        self.assertFalse(report["repaired"])
+        self.assertEqual(read("sessions/s-load/files/recovered.md"), "notes for load\n")
+
+    def test_orchestrator_write_repairs_poisoned_session_files(self):
+        os.makedirs(os.path.join(WS, "sessions/s-1"), exist_ok=True)
+        write("sessions/s-1/files", "important\n")
+        res = orchestrator._execute_tool("write_file", {"path": "sessions/s-1/files/note.md", "content": "hi"}, "s-1", "light")
+        self.assertIn("Wrote", res.get("message", ""), res)
+        self.assertTrue(os.path.isdir(os.path.join(WS, "sessions/s-1/files")))
+        self.assertEqual(read("sessions/s-1/files/recovered.md"), "important\n")
+        self.assertEqual(read("sessions/s-1/files/note.md"), "hi")
+
     def test_saving_messages_clears_a_stale_running_flag(self):
         sessions.save_disk_session({"id": "s-1", "messages": [{"role": "user", "content": "hi"}]})
         sessions.save_run("s-1", [{"role": "user", "content": "hi"}], True)
         self.assertTrue(sessions.save_disk_session({"id": "s-1"})["running"])
         self.assertFalse(sessions.save_disk_session({"id": "s-1", "messages": []})["running"])
+
+
+class WorkspaceReconcile(Base):
+    def test_reconcile_repairs_poisoned_session_files_on_load(self):
+        sessions.save_disk_session({"id": "s-poison", "messages": []})
+        fdir = os.path.join(WS, "sessions/s-poison/files")
+        shutil.rmtree(fdir)
+        write("sessions/s-poison/files", "stranded notes\n")
+        loaded = sessions.read_session("s-poison")
+        self.assertEqual(loaded["id"], "s-poison")
+        self.assertTrue(os.path.isdir(fdir))
+        self.assertEqual(read("sessions/s-poison/files/recovered.md"), "stranded notes\n")
+        state = server.get_state("s-poison")
+        repaired = state["reconcile"]["repaired"]
+        self.assertTrue(any(r["session_id"] == "s-poison" and "recovered.md" in r.get("message", "") for r in repaired), repaired)
+
+    def test_reconcile_reports_unmerged_stranded_branch_without_deleting_it(self):
+        sessions.save_disk_session({"id": "s-1", "messages": []})
+        add_worker("scout-files", filename="sessions/s-1/files/landscape.md")
+        sessions.reconcile_workspace()
+        state = server.get_state("s-1")
+        summary = state["reconcile"]
+        entry = next(u for u in summary["unmerged"] if u["branch"] == "worker/scout-files")
+        self.assertGreaterEqual(entry["ahead"], 1)
+        self.assertTrue(entry["commits"])
+        self.assertIn("sessions/s-1/files/landscape.md", entry["files"])
+        self.assertTrue(branch_exists("scout-files"))
+        self.assertTrue(os.path.isdir(os.path.join(WS, ".worktrees/scout-files")))
+
+    def test_reconcile_marks_merged_branch_as_cleanup_candidate(self):
+        wt = add_worker("done")
+        git("merge", "-q", "--no-edit", "worker/done")
+        before = git("rev-parse", "worker/done").strip()
+        summary = sessions.reconcile_workspace()
+        entry = next(c for c in summary["cleanup_candidates"] if c["branch"] == "worker/done")
+        self.assertTrue(entry["merged"])
+        self.assertTrue(entry["worktree"])
+        self.assertIn("cleanup", entry["message"].lower())
+        # Report only: merged branch and worktree are left in place for a human/orchestrator to clean up.
+        self.assertEqual(git("rev-parse", "worker/done").strip(), before)
+        self.assertTrue(os.path.isdir(wt))
 
 
 class UiServer(Base):
@@ -840,6 +966,23 @@ class UiServer(Base):
                 f.write(data)
         lossy = {n: self.get(f"/api/file?session_id=s-1&path=files/{n}").json()["lossy"] for n in ("ok.md", "latin.txt")}
         self.assertEqual(lossy, {"ok.md": False, "latin.txt": True})
+
+    def test_save_file_repairs_poisoned_session_files(self):
+        os.makedirs(os.path.join(WS, "sessions/s-1"), exist_ok=True)
+        write("sessions/s-1/files", "keep me\n")
+        async def save():
+            transport = httpx.ASGITransport(app=server.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:1") as client:
+                return await client.post(
+                    "/api/file",
+                    headers={"x-factory-token": server.app.state.csrf_token},
+                    json={"session_id": "s-1", "path": "note.md", "content": "saved\n"},
+                )
+        with mock.patch.object(server.app.state, "allowed_hosts", {"127.0.0.1:1"}):
+            res = asyncio.run(save())
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(read("sessions/s-1/files/recovered.md"), "keep me\n")
+        self.assertEqual(read("sessions/s-1/files/note.md"), "saved\n")
 
     def test_page_loads_nothing_from_other_hosts(self):
         page = self.get("/")

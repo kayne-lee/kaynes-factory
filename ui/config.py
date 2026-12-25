@@ -183,14 +183,16 @@ def session_files_dir(session_id: str) -> str:
     return os.path.join(session_dir(session_id), "files")
 
 
-def ensure_session_files_dir(session_id: str) -> None:
-    """Create sessions/<id>/files/ so a later write never lands as a regular file named files."""
+def repair_session_files_dir(session_id: str) -> dict[str, Any]:
+    """Repair sessions/<id>/files into a directory, preserving any colliding file as recovered.md."""
     if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
-        return
-    try:
-        os.makedirs(session_files_dir(session_id), exist_ok=True)
-    except OSError:
-        pass  # a leftover regular file at files/ is reported by safe_session_file_path
+        return {"ok": False, "repaired": False, "error": "Invalid session id"}
+    return worker_tools.repair_session_files_dir(REPO_ROOT, session_id)
+
+
+def ensure_session_files_dir(session_id: str) -> dict[str, Any]:
+    """Create or repair sessions/<id>/files/ so a later write never lands as a regular file named files."""
+    return repair_session_files_dir(session_id)
 
 
 def list_session_files(session_id: str) -> list[str]:
@@ -224,6 +226,13 @@ def safe_session_file_path(session_id: str, rel: str, must_exist: bool = True) -
     rel = rel.lstrip("/")
     fdir = session_files_dir(session_id)
     shown_files = f"sessions/{session_id}/files"
+    if os.path.lexists(fdir) and (os.path.islink(fdir) or not os.path.isdir(fdir)):
+        report = repair_session_files_dir(session_id)
+        if not report.get("ok"):
+            raise HTTPException(
+                status_code=409,
+                detail=report.get("error") or f"Could not repair `{shown_files}`; move it aside and retry",
+            )
     stripped = rel.rstrip("/")
     if stripped in (shown_files, "files"):
         kind = "file, not a directory" if os.path.isfile(fdir) else "directory, not a file"
