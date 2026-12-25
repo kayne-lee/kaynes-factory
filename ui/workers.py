@@ -40,7 +40,9 @@ from sessions import (
     record_completed_worker,
     record_session_worker,
     recorded_workers,
+    worker_meta as session_worker_meta,
 )
+from roles import GENERAL_ROLE, role_config
 
 SESSIONS: dict[str, "WorkerSession | None"] = {}
 SESSIONS_LOCK = threading.Lock()
@@ -149,12 +151,16 @@ class WorkerSession:
         fd: int,
         task: str = "",
         session_id: str = "",
+        role: str = GENERAL_ROLE,
+        parent: str = "orchestrator",
     ):
         self.name = name
         self.mode = mode
         self.model = model
         self.task = task
         self.session_id = session_id
+        self.role = role
+        self.parent = parent
         self.proc = proc
         self.fd = fd
         self.started_at = time.time()
@@ -285,6 +291,9 @@ class WorkerSession:
                 if owner_sid:
                     completed_rec = {
                         "name": self.name,
+                        "role": getattr(self, "role", GENERAL_ROLE),
+                        "parent": getattr(self, "parent", "orchestrator"),
+                        "model": self.model,
                         "mode": self.mode,
                         "status": "finished" if code == 0 else "failed",
                         "exit_code": code,
@@ -374,6 +383,8 @@ class WorkerSession:
             return {
                 "name": self.name,
                 "session_id": self.session_id,
+                "role": getattr(self, "role", GENERAL_ROLE),
+                "parent": getattr(self, "parent", "orchestrator"),
                 "mode": self.mode,
                 "model": self.model,
                 "task": self.task,
@@ -450,12 +461,17 @@ def worker_briefs(sid: str) -> list[dict[str, Any]]:
     with SESSIONS_LOCK:
         live = {n: s.to_dict() for n, s in SESSIONS.items() if n in owned and s is not None}
     names = sorted(branches.keys() | live.keys())
+    meta = session_worker_meta(sid)
     briefs = []
     for name in names:
         sess = live.get(name) or {}
         text = sess.get("final_output") or sess.get("last_event") or branches.get(name, {}).get("subject", "")
+        info = meta.get(name, {}) if isinstance(meta, dict) else {}
         briefs.append({
             "name": name,
+            "role": sess.get("role") or info.get("role") or GENERAL_ROLE,
+            "parent": sess.get("parent") or info.get("parent") or "orchestrator",
+            "model": sess.get("model") or info.get("model") or "",
             "status": sess.get("status", "exited"),
             "exit_code": sess.get("exit_code"),
             "elapsed_sec": sess.get("elapsed_sec", 0),
@@ -465,13 +481,29 @@ def worker_briefs(sid: str) -> list[dict[str, Any]]:
     return briefs
 
 
-def start_worker_session(worker: str, mode: str = "light", model: str = "", task: str = "", session_id: str = "") -> dict[str, Any]:
+def start_worker_session(
+    worker: str,
+    mode: str = "light",
+    model: str = "",
+    task: str = "",
+    session_id: str = "",
+    role: str = GENERAL_ROLE,
+    parent: str = "orchestrator",
+) -> dict[str, Any]:
     if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
     if not isinstance(mode, str) or mode not in ("light", "overnight"):
         raise HTTPException(status_code=400, detail="Mode must be light or overnight")
     if not isinstance(model, str):
         raise HTTPException(status_code=400, detail="Invalid model")
+    try:
+        role_name = (role or GENERAL_ROLE).strip().lower()
+        role_config(role_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    parent_name = (parent or "orchestrator").strip().lower()
+    if parent_name != "orchestrator" and not WORKER_RE.match(parent_name):
+        raise HTTPException(status_code=400, detail="Invalid parent worker name")
 
     model = model or DEFAULT_MODELS[mode]
     require_model(model)
@@ -546,11 +578,22 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
         )
         os.close(slave_fd)
         slave_fd = -1
-        session = WorkerSession(worker, mode, model, proc, master_fd, task=task, session_id=session_id)
+        session = WorkerSession(
+            worker, mode, model, proc, master_fd, task=task, session_id=session_id,
+            role=role_name, parent=parent_name,
+        )
         master_fd = -1
         with SESSIONS_LOCK:
             SESSIONS[worker] = session
-        return {"message": f"Spawned sandboxed worker '{worker}'", "session": session.to_dict()}
+        if session_id and SESSION_ID_RE.match(session_id):
+            record_session_worker(session_id, worker, {"role": role_name, "parent": parent_name, "model": model})
+        return {
+            "message": f"Spawned sandboxed worker '{worker}' ({role_name}, {mode}, {model})",
+            "role": role_name,
+            "parent": parent_name,
+            "model": model,
+            "session": session.to_dict(),
+        }
     except OSError as exc:
         with SESSIONS_LOCK:
             SESSIONS.pop(worker, None)
@@ -638,9 +681,16 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
         else:
             rel_files.append(f)
     if owner_sid and SESSION_ID_RE.match(owner_sid):
-        record_session_worker(owner_sid, worker)
+        info = session_worker_meta(owner_sid).get(worker, {})
+        role_name = getattr(prev_sess, "role", None) or info.get("role") or GENERAL_ROLE
+        parent_name = getattr(prev_sess, "parent", None) or info.get("parent") or "orchestrator"
+        model_name = (getattr(prev_sess, "model", "") if prev_sess else "") or info.get("model") or ""
+        record_session_worker(owner_sid, worker, {"role": role_name, "parent": parent_name, "model": model_name})
         record_completed_worker(owner_sid, {
             "name": worker,
+            "role": role_name,
+            "parent": parent_name,
+            "model": model_name,
             "mode": prev_sess.mode if prev_sess else "light",
             "status": "merged",
             "exit_code": prev_sess.exit_code if prev_sess else 0,

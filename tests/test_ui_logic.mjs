@@ -6,12 +6,13 @@ import vm from "node:vm";
 const ui = new URL("../ui/", import.meta.url);
 const html = readFileSync(new URL("index.html", ui), "utf8");
 const source = readFileSync(new URL("static/app.js", ui), "utf8");
+const graphSource = readFileSync(new URL("static/graph.js", ui), "utf8");
 
 function makePage({ files = {}, chat }) {
   const document = { listeners: {}, hidden: false, body: null };
   class El {
     constructor(id = "") {
-      Object.assign(this, { id, children: [], parentElement: null, dataset: {}, style: {}, value: "", textContent: "", inert: false, disabled: false, options: [], selectedOptions: [], listeners: {} });
+      Object.assign(this, { id, children: [], parentElement: null, dataset: {}, attrs: {}, style: {}, value: "", textContent: "", inert: false, disabled: false, options: [], selectedOptions: [], listeners: {} });
       this.classes = new Set();
       this.classList = {
         add: (...c) => c.forEach(x => this.classes.add(x)),
@@ -30,7 +31,8 @@ function makePage({ files = {}, chat }) {
     append(...els) { els.forEach(e => { e.parentElement = this; this.children.push(e); }); }
     appendChild(e) { this.append(e); }
     remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(c => c !== this); this.parentElement = null; }
-    setAttribute() {}
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return this.attrs[k] ?? null; }
     addEventListener(type, fn) { this.listeners[type] = fn; }
     all() { return this.children.flatMap(c => [c, ...c.all()]); }
     contains(el) { return el === this || this.all().includes(el); }
@@ -68,7 +70,7 @@ function makePage({ files = {}, chat }) {
       return s ? hanging({ history: s.messages, active: false, interrupted: Boolean(s.running) })(page, opts) : json({ detail: "Session not found" }, false);
     }
     if (url === "/api/sessions/stop_all") { server.active = null; page.push?.({ done: true, done_reason: "stopped" }); return json({ message: "Stopped" }); }
-    if (url.startsWith("/api/state")) return json({ files: server.files, workers: server.workers, live_sessions: server.live, models: server.models, default_models: { light: "m-light", overnight: "m-night" }, active_coordinator: server.active, hardware: server.hardware || {}, mode_budgets: { light: 40, overnight: 85 }, worker_estimates: server.estimates || {} });
+    if (url.startsWith("/api/state")) return json({ files: server.files, workers: server.workers, live_sessions: server.live, models: server.models, default_models: { light: "m-light", overnight: "m-night" }, active_coordinator: server.active, hardware: server.hardware || {}, mode_budgets: { light: 40, overnight: 85 }, worker_estimates: server.estimates || {}, roles: server.roles || {}, plan: server.plan || null });
     if (url.startsWith("/api/sessions?")) return json({ sessions: [] });
     if (url === "/api/sessions" && body) { server.saved = body; return json({ session: {} }); }
     if (url === "/api/sessions") return json({ sessions: server.sessions });
@@ -82,7 +84,8 @@ function makePage({ files = {}, chat }) {
     setTimeout: (fn, ms) => { if (ms === 2500) page.wake = fn; }
   });
   page.run = code => vm.runInContext(code, ctx);
-  page.server.sessions = ["s-1", "s-2"].map(id => ({ id, title: id, messages: [], intake_done: true, workers: [], completed_workers: [] }));
+  page.server.sessions = ["s-1", "s-2"].map(id => ({ id, title: id, messages: [], intake_done: true, workers: [], completed_workers: [], worker_meta: {}, plan: null }));
+  vm.runInContext(graphSource, ctx);
   vm.runInContext(source, ctx);
   return page;
 }
@@ -353,6 +356,87 @@ const tests = {
     await page.run("fetchState()");
     const missing = page.$("hardware-pill").textContent;
     for (const part of ["Light 40%", "1/1 workers", "GPU ?", "RAM ?"]) assert.ok(missing.includes(part), missing);
+  },
+  async "graph model maps roles, statuses, plans and parent edges"() {
+    const page = makePage({});
+    await settle();
+    const raw = page.run(`JSON.stringify(window.SwarmGraph.buildModel({
+      roles: {
+        scout: { label: "Scout", color: "#38bdf8" },
+        planner: { label: "Planner", color: "#fbbf24" },
+        creator: { label: "Creator", color: "#34d399" },
+        critic: { label: "Critic", color: "#fb7185" },
+        general: { label: "Worker", color: "#94a3b8" }
+      },
+      workers: [{ name: "branch-only", changed_files: 2 }],
+      live_sessions: [
+        { name: "scout-1", session_id: "s-1", role: "scout", parent: "orchestrator", status: "running", model: "m-light", elapsed_sec: 4, task: "map" },
+        { name: "plan-1", session_id: "s-1", role: "planner", parent: "orchestrator", status: "waiting", elapsed_sec: 9, task: "plan" }
+      ],
+      active_coordinator: "s-1"
+    }, {
+      id: "s-1",
+      workers: ["scout-1", "plan-1", "creator-1", "critic-1", "branch-only"],
+      worker_meta: { "critic-1": { role: "critic", parent: "plan-1", model: "m-night" } },
+      completed_workers: [
+        { name: "creator-1", role: "creator", parent: "plan-1", status: "merged", model: "m-night", elapsed_sec: 12 },
+        { name: "critic-1", role: "critic", parent: "plan-1", status: "failed", model: "m-night", elapsed_sec: 3 }
+      ],
+      plan: { status: "proposed", steps: [{ name: "scout-planned", role: "scout", task: "new", mode: "light" }] }
+    }))`);
+    const model = JSON.parse(raw);
+    const byId = Object.fromEntries(model.nodes.map(n => [n.id, n]));
+    assert.equal(byId.orchestrator.status, "running");
+    assert.equal(byId["scout-1"].status, "running");
+    assert.equal(byId["scout-1"].roleLabel, "Scout");
+    assert.equal(byId["scout-1"].color, "#38bdf8");
+    assert.equal(byId["plan-1"].status, "waiting");
+    assert.equal(byId["creator-1"].status, "merged");
+    assert.equal(byId["critic-1"].status, "failed");
+    assert.equal(byId["critic-1"].parent, "plan-1");
+    assert.equal(byId["branch-only"].status, "finished");
+    assert.equal(byId["scout-planned"].status, "planned");
+    assert.equal(byId["scout-planned"].roleLabel, "Scout");
+    assert.ok(model.edges.some(e => e.from === "plan-1" && e.to === "creator-1"));
+    assert.ok(!model.nodes.some(n => n.id === "ghost"));
+  },
+  async "swarm graph renders glowing nodes, opens the drawer, and toggles to list"() {
+    const page = makePage({});
+    await settle();
+    page.server.roles = {
+      scout: { label: "Scout", color: "#38bdf8", default_mode: "light", can_spawn: [] },
+      planner: { label: "Planner", color: "#fbbf24", default_mode: "overnight", can_spawn: ["scout"] },
+      general: { label: "Worker", color: "#94a3b8", default_mode: "light", can_spawn: [] }
+    };
+    page.server.live = [{ name: "scout-1", session_id: "s-1", role: "scout", parent: "orchestrator", status: "running", mode: "light", model: "m-light", elapsed_sec: 3, task: "map", last_event: "searching" }];
+    page.server.workers = [{ name: "scout-1", changed_files: 0, dirty: false, subject: "branch only" }];
+    page.run('sessions[0].workers = ["scout-1"]');
+    await page.run("fetchState()");
+    const graph = page.$("swarm-graph");
+    const inner = graph.children[0];
+    const nodes = inner.children.filter(c => c.dataset.node);
+    assert.deepEqual(nodes.map(n => n.dataset.node), ["orchestrator", "scout-1"]);
+    const scoutNode = nodes.find(n => n.dataset.node === "scout-1");
+    assert.equal(scoutNode.dataset.status, "running");
+    assert.equal(scoutNode.dataset.role, "scout");
+    assert.ok(scoutNode.classList.contains("node-running"));
+    assert.ok(scoutNode.getAttribute("aria-label").includes("Scout"));
+    assert.ok(inner.children.some(c => c.classList.contains("swarm-edge")));
+    scoutNode.onclick();
+    assert.equal(page.run("drawerWorker"), "scout-1");
+    assert.equal(page.$("agent-drawer").inert, false);
+
+    page.$("swarm-view-list").onclick();
+    assert.ok(page.$("swarm-graph-wrap").classList.contains("hidden"));
+    assert.ok(!page.$("swarm-list-wrap").classList.contains("hidden"));
+    assert.equal(page.$("swarm-view-list").classList.contains("active"), true);
+    const cards = page.$("agent-cards").children;
+    const card = cards.find(el => el.classList.contains("agent-card"));
+    assert.ok(card);
+    assert.ok(card.all().some(el => el.classList.contains("role-badge") && el.textContent === "Scout"));
+    page.$("swarm-view-graph").onclick();
+    assert.ok(!page.$("swarm-graph-wrap").classList.contains("hidden"));
+    assert.ok(page.$("swarm-list-wrap").classList.contains("hidden"));
   }
 };
 

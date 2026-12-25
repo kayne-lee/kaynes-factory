@@ -114,6 +114,8 @@ def _read_session_unlocked(sid: str) -> dict[str, Any]:
         "messages": [],
         "workers": [],
         "completed_workers": [],
+        "worker_meta": {},
+        "plan": None,
     }
     if os.path.isfile(target) and not os.path.islink(target):
         try:
@@ -140,7 +142,28 @@ def recorded_workers(sid: str) -> list[str]:
         return [w for w in (_read_session_unlocked(sid).get("workers") or []) if isinstance(w, str)]
 
 
-def record_session_worker(sid: str, worker: str) -> None:
+def _clean_meta(meta: dict[str, Any] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if isinstance(meta, dict):
+        for key in ("role", "parent", "model"):
+            value = meta.get(key)
+            if isinstance(value, str) and value.strip():
+                out[key] = value.strip()[:80]
+    return out
+
+
+def worker_meta(sid: str) -> dict[str, dict[str, str]]:
+    """Per-worker role/parent/model metadata for a session, keyed by worker name."""
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        return {}
+    with SESSION_FILE_LOCK:
+        raw = _read_session_unlocked(sid).get("worker_meta")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): _clean_meta(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+def record_session_worker(sid: str, worker: str, meta: dict[str, Any] | None = None) -> None:
     if not isinstance(sid, str) or not SESSION_ID_RE.match(sid) or not WORKER_RE.match(worker):
         return
     with SESSION_FILE_LOCK:
@@ -148,9 +171,35 @@ def record_session_worker(sid: str, worker: str) -> None:
         w_list = [str(w) for w in (data.get("workers") or []) if isinstance(w, str)]
         if worker not in w_list:
             w_list.append(worker)
+        all_meta = data.get("worker_meta") if isinstance(data.get("worker_meta"), dict) else {}
+        current = _clean_meta(all_meta.get(worker) if isinstance(all_meta.get(worker), dict) else None)
+        incoming = _clean_meta(meta)
+        merged = {**current, **incoming}
+        if not merged:
+            merged = {"role": "general", "parent": "orchestrator"}
+        all_meta[worker] = merged
         data["workers"] = w_list
+        data["worker_meta"] = all_meta
         data["updated_at"] = time.time()
         _write_session_unlocked(sid, data)
+
+
+def record_plan(sid: str, plan: dict[str, Any] | None) -> None:
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        return
+    with SESSION_FILE_LOCK:
+        data = _read_session_unlocked(sid)
+        data["plan"] = plan
+        data["updated_at"] = time.time()
+        _write_session_unlocked(sid, data)
+
+
+def read_plan(sid: str) -> dict[str, Any] | None:
+    if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
+        return None
+    with SESSION_FILE_LOCK:
+        plan = _read_session_unlocked(sid).get("plan")
+    return plan if isinstance(plan, dict) else None
 
 
 def record_completed_worker(sid: str, summary: dict[str, Any]) -> None:
@@ -217,6 +266,7 @@ def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
             if isinstance(w, str) and WORKER_RE.match(w) and w not in workers:
                 workers.append(w)
         intake_done = bool(session.get("intake_done", prev.get("intake_done", False))) or bool(clean_msgs)
+        worker_meta_prev = prev.get("worker_meta") if isinstance(prev.get("worker_meta"), dict) else {}
         record = {
             "id": sid,
             "title": title,
@@ -226,7 +276,9 @@ def save_disk_session(session: dict[str, Any]) -> dict[str, Any]:
             "running": bool(prev.get("running")) and raw_msgs is None,
             "messages": clean_msgs,
             "workers": workers,
+            "worker_meta": worker_meta_prev,
             "completed_workers": completed[-40:],
+            "plan": prev.get("plan"),
         }
         _write_session_unlocked(sid, record)
     return record

@@ -82,7 +82,19 @@
         </div>
 
         <div class="insp-body" id="insp-swarm">
-          <div id="agent-cards" style="display:flex; flex-direction:column; gap:8px;"></div>
+          <div class="swarm-head">
+            <div class="seg swarm-view-toggle" role="group" aria-label="Swarm view">
+              <button type="button" id="swarm-view-graph" class="active" aria-pressed="true">Graph</button>
+              <button type="button" id="swarm-view-list" aria-pressed="false">List</button>
+            </div>
+          </div>
+          <div id="swarm-graph-wrap" class="swarm-graph-wrap">
+            <div id="swarm-graph" class="swarm-graph" aria-live="polite"></div>
+            <div id="swarm-legend" class="swarm-legend" aria-label="Role legend"></div>
+          </div>
+          <div id="swarm-list-wrap" class="hidden">
+            <div id="agent-cards" style="display:flex; flex-direction:column; gap:8px;"></div>
+          </div>
         </div>
 
         <div class="insp-body hidden" id="insp-files">
@@ -168,6 +180,7 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+  <script src="/static/graph.js" defer></script>
   <script src="/static/app.js" defer></script>
 </body>
 </html>

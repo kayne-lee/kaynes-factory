@@ -45,6 +45,7 @@ from config import (
     tokens_match,
 )
 from orchestrator import attach_run, compact_chat_messages, generate_intake_questions, start_run
+from roles import public_roles
 from sessions import (
     append_board_entry,
     compact_board_sync,
@@ -149,6 +150,7 @@ def get_state(session_id: str = ""):
         "active_orchestrator": active_orch,
         "models": load_models(),
         "default_models": DEFAULT_MODELS,
+        "roles": public_roles(),
         "hardware": hw,
         "mode_budgets": MODE_BUDGET_PCT,
         "worker_estimates": estimates,

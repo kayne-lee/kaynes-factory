@@ -20,6 +20,7 @@ import hardware
 from config import (
     CONTEXT_TOKENS,
     DEFAULT_LIGHT_MODEL,
+    DEFAULT_MODELS,
     LM_STUDIO_URL,
     MAX_CHAT_BYTES,
     MAX_CHAT_MESSAGES,
@@ -28,12 +29,14 @@ from config import (
     MAX_RUN_SECONDS,
     SESSION_ID_RE,
     list_session_files,
+    load_models,
     require_model,
     resolve_model,
     safe_session_file_path,
     use_model,
     worker_tools,
 )
+from roles import GENERAL_ROLE, ROLE_IDS, compose_role_task, role_config
 from sessions import (
     append_board_entry,
     clean_chat,
@@ -56,13 +59,23 @@ ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "spawn_worker",
-            "description": "Spawn a sandboxed subagent worker in an isolated git worktree to execute a task in parallel (scales to your local hardware).",
+            "description": (
+                "Spawn a sandboxed subagent worker in an isolated git worktree to execute a task in parallel "
+                "(scales to your local hardware). Pick a role when one fits: scout (breadth research), "
+                "analyst (one-thread deep dive), planner (plan/ideas; may spawn scouts, analysts, creators), "
+                "creator (artifacts or 3-6 divergent concepts), critic (steelman and stress-test), "
+                "synthesizer (final merged deliverable). Omit role for an ad-hoc general worker. "
+                "Model defaults to the mode's model; pass model only to override with an installed chat "
+                "model (keep mode matched to model size: mode drives the hardware budget)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "Lowercase worker name (letters, numbers, hyphens, max 32 chars)."},
                     "task": {"type": "string", "description": "Clear, self-contained task prompt for the worker."},
+                    "role": {"type": "string", "enum": list(ROLE_IDS), "description": "Optional role template. Omit for a general worker."},
                     "mode": {"type": "string", "enum": ["light", "overnight"]},
+                    "model": {"type": "string", "description": "Optional installed chat model id; omit for the mode's default model."},
                 },
                 "required": ["name", "task"],
             },
@@ -251,7 +264,8 @@ def _status_line(tool: str, t_args: dict[str, Any], res: dict[str, Any], chat_mo
     if tool == "spawn_worker":
         nm = t_args.get("name", "worker")
         md = t_args.get("mode") or chat_mode
-        return f"Spawned worker `{nm}` ({md} mode)."
+        role = t_args.get("role") or GENERAL_ROLE
+        return f"Spawned worker `{nm}` ({role}, {md} mode)."
     if tool == "wait_for_workers":
         ws = res.get("workers") or []
         running = [w["name"] for w in ws if w["status"] == "running"]
@@ -274,17 +288,41 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
         if name == "spawn_worker":
             w_name = str(args.get("name", "")).strip().lower()
             w_task = str(args.get("task", "")).strip()
-            w_mode = str(args.get("mode") or chat_mode).strip().lower()
+            w_role = str(args.get("role") or GENERAL_ROLE).strip().lower()
+            try:
+                rcfg = role_config(w_role)
+            except ValueError as exc:
+                return {"error": str(exc)}
+            if w_role == GENERAL_ROLE:
+                # Legacy un-roled workers keep the active chat mode unless mode is explicit.
+                default_mode = chat_mode
+            else:
+                default_mode = rcfg["default_mode"]
+            w_mode = str(args.get("mode") or default_mode).strip().lower()
             if w_mode not in ("light", "overnight"):
-                w_mode = chat_mode
+                return {"error": "Mode must be light or overnight"}
+            raw_model = args.get("model")
+            if raw_model is not None and not isinstance(raw_model, str):
+                return {"error": "model must be a string"}
+            w_model = (raw_model or "").strip() or DEFAULT_MODELS[w_mode]
+            try:
+                w_model = require_model(w_model)
+            except HTTPException as exc:
+                return {"error": str(exc.detail)}
             if not w_task:
                 return {"error": "task is required"}
+            brief = compose_role_task(w_role, w_task)
             full_task = (
-                f"{w_task}\n\n"
+                f"{brief}\n\n"
                 f"Save all output files inside `sessions/{session_id}/files/` in this git worktree, then git add and git commit."
             )
-            res = wk.start_worker_session(w_name, w_mode, "", full_task, session_id=session_id)
-            record_session_worker(session_id, w_name)
+            res = wk.start_worker_session(
+                w_name, w_mode, w_model, full_task, session_id=session_id,
+                role=w_role, parent="orchestrator",
+            )
+            record_session_worker(session_id, w_name, {"role": w_role, "parent": "orchestrator", "model": w_model})
+            res["role"] = w_role
+            res["model"] = w_model
             return res
         if name == "list_workers":
             return {"workers": wk.worker_briefs(session_id)}
@@ -839,6 +877,30 @@ async def start_run(body: dict[str, Any]) -> StreamingResponse:
         "ERROR RECOVERY: If any tool returns an error or any subagent exits with a non-zero exit_code, do NOT stop. Inspect the error, merge any partial checkpointed work if useful, respawn or adjust the task, and keep going. "
         "Post major milestones to this session's message board with post_board so subagents stay aligned."
     ]
+    role_lines = [
+        "ROLES: you can assign a fixed role to each spawn_worker call, or omit it for an ad-hoc general worker. "
+        "scout = breadth research (light default); analyst = one-thread deep dive (light); "
+        "planner = plan or directions; it may spawn scouts/analysts/creators (overnight); "
+        "creator = artifacts or 3-6 divergent concepts (overnight); critic = steelman and stress-test (overnight); "
+        "synthesizer = final merged deliverable (overnight). The roster is fixed but you choose which roles run, "
+        "how many, and in what waves from the findings. Do not spawn all roles for a trivial question. "
+        "Always give each worker an explicit output file path."
+    ]
+    try:
+        installed_models = [m["id"] for m in load_models() if m.get("installed") is not False]
+    except Exception:
+        installed_models = []
+    model_lines = [
+        f"MODELS: installed chat models: {', '.join(installed_models) or 'unknown'}; "
+        f"light default {DEFAULT_MODELS['light']}; overnight default {DEFAULT_MODELS['overnight']}. "
+        "Pass model only to override the mode default, and keep mode matched to model size because mode "
+        "drives the hardware budget. For ideation, diversify deliberately when the budget allows: run at "
+        "least one Creator or the Critic on a different installed model family from the main Creator so the "
+        "swarm does not share one model's blind spots. For ideation, keep the first Creator pass blind "
+        "(do not paste one worker's conclusions or your preferred thesis into another worker's brief); "
+        "pool ideas only after they exist, then critique and synthesize."
+    ]
+    system_parts.extend(role_lines + model_lines)
     est = hardware.estimate_workers(chat_mode)
     gpu = est["gpu_util_pct"]
     ram = est["ram_free_pct"]

@@ -2,9 +2,10 @@ const TOKEN = document.querySelector('meta[name="factory-token"]')?.content || "
 const SESSIONS_STORAGE_KEY = "kaynes_factory_sessions_v1";
 const LEGACY_CHAT_KEY = "kaynes_factory_chat_v1";
 
-let state = { files: [], workers: [], live_sessions: [], models: [], default_models: {}, worker_estimates: {}, mode_budgets: {}, hardware: null, active_coordinator: null };
+let state = { files: [], workers: [], live_sessions: [], models: [], default_models: {}, worker_estimates: {}, mode_budgets: {}, hardware: null, active_coordinator: null, roles: {}, plan: null };
 let mode = "light";
 let activeInsp = "swarm";
+let swarmView = "graph";
 let sessions = [];
 let currentSessionId = null;
 let chatHistory = [];
@@ -156,12 +157,30 @@ function switchInsp(insp) {
   ["swarm", "files", "board"].forEach(k => {
     document.getElementById(`insp-${k}`).classList.toggle("hidden", k !== insp);
   });
+  if (insp === "swarm") renderSwarm();
   if (insp === "board") loadBoard();
+}
+
+function setSwarmView(view) {
+  swarmView = view === "list" ? "list" : "graph";
+  const graphBtn = document.getElementById("swarm-view-graph");
+  const listBtn = document.getElementById("swarm-view-list");
+  if (graphBtn) {
+    graphBtn.classList.toggle("active", swarmView === "graph");
+    graphBtn.setAttribute("aria-pressed", String(swarmView === "graph"));
+  }
+  if (listBtn) {
+    listBtn.classList.toggle("active", swarmView === "list");
+    listBtn.setAttribute("aria-pressed", String(swarmView === "list"));
+  }
+  document.getElementById("swarm-graph-wrap")?.classList.toggle("hidden", swarmView !== "graph");
+  document.getElementById("swarm-list-wrap")?.classList.toggle("hidden", swarmView !== "list");
+  renderSwarm();
 }
 
 // Sessions (1 session = 1 Coordinator)
 function makeSession(title = "New orchestrator", messages = []) {
-  return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages, workers: [], completed_workers: [], intake_done: messages.length > 0 };
+  return { id: "s-" + Math.random().toString(36).slice(2, 9), title, messages, workers: [], completed_workers: [], worker_meta: {}, plan: null, intake_done: messages.length > 0 };
 }
 
 function currentSession() {
@@ -852,13 +871,15 @@ async function fetchState() {
       if (disk && s) {
         s.workers = disk.workers || [];
         s.completed_workers = disk.completed_workers || [];
+        s.worker_meta = disk.worker_meta || s.worker_meta || {};
+        s.plan = disk.plan ?? s.plan ?? null;
         s.intake_done = Boolean(disk.intake_done);
       }
     }
   } catch {}
 
   renderSessions();
-  renderAgentCards();
+  renderSwarm();
   renderFilesList();
   updateRunBanner();
   if (state.active_coordinator === currentSessionId && currentSessionId && !chatAbort) attachRun();
@@ -866,11 +887,59 @@ async function fetchState() {
   if (activeInsp === "board") loadBoard();
 }
 
+function renderSwarm() {
+  renderAgentCards();
+  if (swarmView === "graph") renderSwarmGraph();
+}
+
+function roleBadge(role) {
+  const info = state.roles?.[role || "general"] || { label: role || "Worker", color: "#94a3b8" };
+  const span = document.createElement("span");
+  span.className = "role-badge";
+  span.textContent = info.label || role || "Worker";
+  span.style.color = info.color || "#94a3b8";
+  span.style.borderColor = (info.color || "#94a3b8") + "66";
+  return span;
+}
+
+function renderSwarmGraph() {
+  const box = document.getElementById("swarm-graph");
+  const legend = document.getElementById("swarm-legend");
+  if (!box) return;
+  if (!window.SwarmGraph) {
+    box.textContent = "Graph unavailable.";
+    return;
+  }
+  const cur = currentSession();
+  const model = window.SwarmGraph.buildModel(state, cur || {});
+  rebuild(box, model, () => window.SwarmGraph.render(box, model, { onOpen: openAgentDrawer }));
+  if (legend) {
+    const roles = ["orchestrator", ...Object.keys(state.roles || {}).filter(r => r !== "general"), "general"];
+    rebuild(legend, roles.map(r => [r, state.roles?.[r]?.label, state.roles?.[r]?.color]), () => {
+      for (const role of roles) {
+        const info = role === "orchestrator"
+          ? { label: "Orchestrator", color: "#e2e8f0" }
+          : (state.roles?.[role] || (role === "general" ? { label: "Worker", color: "#94a3b8" } : null));
+        if (!info) continue;
+        const chip = document.createElement("span");
+        chip.className = "legend-chip";
+        const dot = document.createElement("span");
+        dot.className = "legend-dot";
+        dot.style.background = info.color;
+        const label = document.createElement("span");
+        label.textContent = info.label;
+        chip.append(dot, label);
+        legend.appendChild(chip);
+      }
+    });
+  }
+}
+
 function getSessionRunningWorkers() {
   const cur = currentSession();
   if (!cur) return [];
   const owned = new Set(cur.workers || []);
-  return state.live_sessions.filter(s => s.status === "running" && (s.session_id === cur.id || owned.has(s.name)));
+  return state.live_sessions.filter(s => (s.status === "running" || s.status === "waiting") && (s.session_id === cur.id || owned.has(s.name)));
 }
 
 function updateRunBanner() {
@@ -896,7 +965,7 @@ function renderAgentCards() {
 
   const runningMap = new Map();
   for (const s of state.live_sessions) {
-    if (s.status === "running" && (s.session_id === cur?.id || owned.has(s.name))) {
+    if ((s.status === "running" || s.status === "waiting") && (s.session_id === cur?.id || owned.has(s.name))) {
       runningMap.set(s.name, { name: s.name, session: s });
     }
   }
@@ -958,10 +1027,10 @@ function buildAgentCards(box, runningList, completedList) {
       dot.className = "dot pulsing";
       const nSpan = document.createElement("span");
       nSpan.textContent = item.name;
-      nameBox.append(dot, nSpan);
+      nameBox.append(dot, roleBadge(sess.role || "general"), nSpan);
       const meta = document.createElement("span");
       meta.className = "agent-sub";
-      meta.textContent = `${sess.mode} ${sess.elapsed_sec}s`;
+      meta.textContent = `${sess.status === "waiting" ? "waiting " : ""}${sess.mode} ${sess.elapsed_sec}s`;
       top.append(nameBox, meta);
       card.appendChild(top);
 
@@ -1000,7 +1069,7 @@ function buildAgentCards(box, runningList, completedList) {
       dot.className = "dot" + (c.status === "failed" ? " dirty" : "");
       const nSpan = document.createElement("span");
       nSpan.textContent = c.name;
-      nameBox.append(dot, nSpan);
+      nameBox.append(dot, roleBadge(c.role || "general"), nSpan);
       const meta = document.createElement("span");
       meta.className = "agent-sub";
       meta.textContent = c.elapsed_sec ? `${c.status} ${c.elapsed_sec}s` : c.status;
@@ -1318,6 +1387,8 @@ document.getElementById("mode-light").onclick = () => setMode("light");
 document.getElementById("mode-overnight").onclick = () => setMode("overnight");
 document.querySelectorAll(".tab[data-insp]").forEach(b => b.onclick = () => switchInsp(b.dataset.insp));
 document.getElementById("refresh-btn").onclick = fetchState;
+document.getElementById("swarm-view-graph").onclick = () => setSwarmView("graph");
+document.getElementById("swarm-view-list").onclick = () => setSwarmView("list");
 document.getElementById("send-chat-btn").onclick = () => sendChat();
 document.getElementById("chat-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
@@ -1464,11 +1535,15 @@ document.addEventListener("click", () => {
 let idleTicks = 0;
 function pollTick() {
   if (document.hidden) return;
-  const busy = chatStreaming || state.active_coordinator || state.live_sessions.some(s => s.status === "running");
+  const busy = chatStreaming || state.active_coordinator || state.live_sessions.some(s => s.status === "running" || s.status === "waiting");
   idleTicks = busy ? 0 : idleTicks + 1;
   if (idleTicks % 4 === 0) fetchState();
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) fetchState(); });
+if (window.addEventListener) window.addEventListener("resize", () => {
+  const box = document.getElementById("swarm-graph");
+  if (box) { box.dataSig = ""; renderSwarmGraph(); }
+});
 
 restoreChat().then(fetchState).then(() => {
   const active = state.active_coordinator;

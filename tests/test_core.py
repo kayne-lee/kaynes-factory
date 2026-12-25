@@ -617,6 +617,99 @@ class SessionWorkers(Base):
 _UNSET = object()
 
 
+class RolesAndModels(Base):
+    HW = {
+        "gpu_util_pct": 0, "gpu_memory_used_bytes": 0, "ram_total_bytes": 24 * 1024**3,
+        "ram_free_pct": 60.0, "cpu_cores": 10, "loaded_models": [],
+    }
+
+    def test_role_templates_and_public_metadata(self):
+        import roles
+        self.assertEqual(set(roles.ROLE_IDS), {"scout", "analyst", "planner", "creator", "critic", "synthesizer"})
+        self.assertEqual(roles.ROLES["planner"]["can_spawn"], ["scout", "analyst", "creator"])
+        self.assertEqual(roles.ROLES["scout"]["can_spawn"], [])
+        self.assertEqual(roles.ROLES["planner"]["default_mode"], "overnight")
+        self.assertEqual(roles.ROLES["scout"]["default_mode"], "light")
+        for rid in roles.ROLE_IDS:
+            cfg = roles.ROLES[rid]
+            self.assertRegex(cfg["color"], r"^#[0-9a-f]{6}$")
+            self.assertTrue(cfg["prompt"].strip())
+        self.assertEqual(roles.compose_role_task("general", "do it"), "do it")
+        for rid in roles.ROLE_IDS:
+            text = roles.compose_role_task(rid, "the brief")
+            self.assertIn("ROLE:", text)
+            self.assertIn("TASK BRIEF:\nthe brief", text)
+        with self.assertRaises(ValueError):
+            roles.role_config("nope")
+        pub = roles.public_roles()
+        self.assertIn("planner", pub)
+        self.assertIn("general", pub)
+        self.assertNotIn("prompt", pub["scout"])
+
+    def test_metadata_persistence_and_legacy_defaults(self):
+        sessions.record_session_worker("s-1", "scout-1", {"role": "scout", "parent": "orchestrator", "model": "m-light"})
+        self.assertEqual(sessions.worker_meta("s-1")["scout-1"], {"role": "scout", "parent": "orchestrator", "model": "m-light"})
+        # a later legacy call must not wipe the richer metadata
+        sessions.record_session_worker("s-1", "scout-1")
+        self.assertEqual(sessions.worker_meta("s-1")["scout-1"]["role"], "scout")
+        sessions.record_session_worker("s-1", "legacy")
+        self.assertEqual(sessions.worker_meta("s-1")["legacy"], {"role": "general", "parent": "orchestrator"})
+        sessions.record_plan("s-1", {"status": "proposed", "steps": []})
+        sessions.save_disk_session({"id": "s-1", "title": "T", "messages": [{"role": "user", "content": "hi"}]})
+        rec = json.loads(read("sessions/s-1/session.json"))
+        self.assertEqual(rec["worker_meta"]["scout-1"]["role"], "scout")
+        self.assertEqual(rec["plan"]["status"], "proposed")
+
+    def spawn(self, args, chat_mode="light"):
+        captured = {}
+        def fake_start(worker, mode="light", model="", task="", session_id="", role="general", parent="orchestrator"):
+            captured.update(worker=worker, mode=mode, model=model, task=task, session_id=session_id, role=role, parent=parent)
+            return {"message": "ok", "session": {"name": worker, "role": role, "model": model}}
+        with mock.patch.object(orchestrator, "require_model", side_effect=lambda m: m), \
+             mock.patch.object(workers, "start_worker_session", side_effect=fake_start):
+            res = orchestrator._execute_tool("spawn_worker", args, "s-roles", chat_mode)
+        return res, captured
+
+    def test_spawn_resolves_role_and_model(self):
+        res, cap = self.spawn({"name": "scout-1", "role": "scout", "task": "map the market"}, "overnight")
+        self.assertEqual((cap["role"], cap["mode"], cap["model"], cap["parent"]), ("scout", "light", config.DEFAULT_MODELS["light"], "orchestrator"))
+        self.assertIn("ROLE: Scout", cap["task"])
+        self.assertIn("map the market", cap["task"])
+        self.assertEqual(sessions.worker_meta("s-roles")["scout-1"], {"role": "scout", "parent": "orchestrator", "model": config.DEFAULT_MODELS["light"]})
+        res, cap = self.spawn({"name": "plan-1", "role": "planner", "task": "plan"})
+        self.assertEqual((cap["role"], cap["mode"], cap["model"]), ("planner", "overnight", config.DEFAULT_MODELS["overnight"]))
+        res, cap = self.spawn({"name": "unroled", "task": "plain"}, "overnight")
+        self.assertEqual((cap["role"], cap["mode"], cap["model"], cap["task"][:5]), ("general", "overnight", config.DEFAULT_MODELS["overnight"], "plain"))
+        self.assertNotIn("ROLE:", cap["task"])
+
+    def test_spawn_model_override_and_errors(self):
+        res, cap = self.spawn({"name": "crit-1", "role": "critic", "task": "review", "mode": "overnight", "model": "hermes-4-14b-abliterated-mlx"})
+        self.assertEqual(cap["model"], "hermes-4-14b-abliterated-mlx")
+        self.assertEqual(res["model"], "hermes-4-14b-abliterated-mlx")
+        res, cap = self.spawn({"name": "bad-role", "role": "wizard", "task": "x"})
+        self.assertIn("Unknown role", res["error"])
+        self.assertEqual(cap, {})
+        with mock.patch.object(orchestrator, "require_model", side_effect=HTTPException(status_code=400, detail="This model is not installed in LM Studio")), \
+             mock.patch.object(workers, "start_worker_session") as start:
+            res = orchestrator._execute_tool("spawn_worker", {"name": "x", "role": "scout", "task": "t", "model": "nope"}, "s-roles", "light")
+        self.assertIn("not installed", res["error"])
+        start.assert_not_called()
+        res, cap = self.spawn({"name": "x", "role": "scout", "task": "t", "mode": "turbo"})
+        self.assertIn("Mode must be", res["error"])
+        res, cap = self.spawn({"name": "x", "role": "scout", "task": "t", "model": 7})
+        self.assertIn("model must be a string", res["error"])
+
+    def test_state_exposes_roles_and_model_metadata(self):
+        fake_worker("scout-1", "s-1")
+        with mock.patch.object(hardware, "probe_hardware", return_value=self.HW), \
+             mock.patch.object(server, "load_models", return_value=[]):
+            state = server.get_state("s-1")
+        self.assertIn("planner", state["roles"])
+        self.assertEqual(state["roles"]["critic"]["label"], "Critic")
+        live = state["live_sessions"][0]
+        self.assertEqual((live["role"], live["parent"]), ("general", "orchestrator"))
+
+
 class FakeLMStudio:
     """A stub LM Studio on a random port. Queue /v1/chat/completions replies in `chats`: lists of chunks, or an int status."""
 
