@@ -39,6 +39,8 @@ from config import (
 )
 from sessions import (
     SESSION_FILE_LOCK,
+    list_disk_sessions,
+    read_session,
     record_completed_worker,
     record_session_worker,
     recorded_workers,
@@ -652,6 +654,54 @@ def start_worker_session(
         raise HTTPException(status_code=500, detail=f"Failed to spawn worker: {exc}")
 
 
+def _completed_worker_record(worker: str, session_id: str = "") -> dict[str, Any] | None:
+    if isinstance(session_id, str) and SESSION_ID_RE.match(session_id):
+        try:
+            datasets = [read_session(session_id)]
+        except HTTPException:
+            datasets = []
+    else:
+        datasets = list_disk_sessions()
+    for data in datasets:
+        completed = data.get("completed_workers")
+        if not isinstance(completed, list):
+            continue
+        for rec in reversed(completed):
+            if isinstance(rec, dict) and rec.get("name") == worker:
+                return rec
+    return None
+
+
+def _missing_branch_message(worker: str, session_id: str = "") -> tuple[int, dict[str, Any]]:
+    branch = f"worker/{worker}"
+    rec = _completed_worker_record(worker, session_id)
+    if isinstance(rec, dict):
+        merged_into = rec.get("merged_into")
+        if not merged_into and rec.get("status") == "merged":
+            summary = str(rec.get("summary") or "")
+            parent = str(rec.get("parent") or "orchestrator")
+            if "Merged into main" in summary:
+                merged_into = "main"
+            elif parent and parent != "orchestrator":
+                merged_into = parent
+        if merged_into == "main":
+            files = rec.get("files") if isinstance(rec.get("files"), list) else []
+            return 200, {"message": f"Worker '{worker}' was already merged into main", "files": files}
+        if merged_into:
+            return 404, {
+                "error": (
+                    f"Worker '{worker}' was already merged into parent worker '{merged_into}'. "
+                    f"Merge '{merged_into}' instead to bring its work into main"
+                )
+            }
+    return 404, {
+        "error": (
+            f"Branch {branch} not found: worker '{worker}' was never spawned or failed to spawn. "
+            "Call list_workers to see existing workers"
+        )
+    }
+
+
 def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bool = True) -> tuple[int, dict[str, Any]]:
     """Merge worker/<name> into main, clean its worktree + branch, and record session ownership."""
     if not isinstance(worker, str) or not WORKER_RE.match(worker):
@@ -662,7 +712,7 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
         if worker in SESSIONS and (live is None or live.status in ("running", "waiting")):
             return 409, {"error": f"Worker '{worker}' is still running. Wait for it to finish or stop it before merging"}
     if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
-        return 404, {"error": f"Branch {branch} not found"}
+        return _missing_branch_message(worker, session_id)
     cur = run_git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if cur != "main":
         return 409, {"error": f"Checkout main first (currently on {cur})"}
@@ -741,6 +791,7 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
             "model": model_name,
             "mode": prev_sess.mode if prev_sess else "light",
             "status": "merged",
+            "merged_into": "main",
             "exit_code": prev_sess.exit_code if prev_sess else 0,
             "elapsed_sec": int((prev_sess.finished_at or time.time()) - prev_sess.started_at) if prev_sess else 0,
             "task": (prev_sess.task if prev_sess else "")[:400],
@@ -863,6 +914,7 @@ def merge_child_into_parent(child: str, parent: str, session_id: str = "") -> tu
             "model": model_name,
             "mode": prev_sess.mode if prev_sess else "light",
             "status": "merged",
+            "merged_into": parent,
             "exit_code": prev_sess.exit_code if prev_sess else 0,
             "elapsed_sec": int((prev_sess.finished_at or time.time()) - prev_sess.started_at) if prev_sess else 0,
             "task": (prev_sess.task if prev_sess else "")[:400],

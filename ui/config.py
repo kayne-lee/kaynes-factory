@@ -309,9 +309,24 @@ def resolve_model(model_id: Any) -> str:
 
 def require_model(model_id: Any) -> str:
     """Return the LM Studio model id for a model ID, or fail with a message that says how to fix it."""
-    model = next((m for m in load_models() if m["id"] == model_id), None)
+    models = load_models()
+    model = next((m for m in models if m["id"] == model_id), None)
     if model is None:
-        raise HTTPException(status_code=400, detail="Unknown local model")
+        valid = [m["id"] for m in models]
+        installed = [m["id"] for m in models if m["installed"]]
+        defaults = list(dict.fromkeys(DEFAULT_MODELS.values()))
+
+        def fmt(ids: list[str]) -> str:
+            return ", ".join(ids) if ids else "(none detected)"
+
+        requested = str(model_id)[:120]
+        detail = (
+            f"Unknown local model '{requested}'. "
+            f"Valid model ids: {fmt(valid)}. "
+            f"Installed in LM Studio: {fmt(installed)}. "
+            f"Defaults: {fmt(defaults)}"
+        )
+        raise HTTPException(status_code=400, detail=detail)
     if model["installed"] is False:
         raise HTTPException(status_code=400, detail=f"This model is not installed in LM Studio. Run: lms load {model['id']}")
     return model["id"]

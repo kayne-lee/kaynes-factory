@@ -430,6 +430,23 @@ def fit_context(messages: list, budget: int = MAX_CONTEXT_CHARS) -> None:
             total -= before - _size(m)
 
 
+def _session_files_prefix() -> str:
+    if SESSION_ID and re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z", SESSION_ID):
+        return f"sessions/{SESSION_ID}/files/"
+    return ""
+
+
+def _relative_display(raw: str, resolved: str) -> str:
+    raw = raw.strip()
+    if raw.startswith("/"):
+        try:
+            rel = os.path.relpath(resolved, WORKTREE_ROOT)
+        except ValueError:
+            rel = os.path.basename(raw)
+        return os.path.basename(raw) if rel.startswith("..") else rel
+    return raw.lstrip("/") or "."
+
+
 def safe_path(rel: str, for_write: bool = False) -> str:
     if rel.startswith("/"):
         full = os.path.realpath(rel)
@@ -440,12 +457,11 @@ def safe_path(rel: str, for_write: bool = False) -> str:
         if not top or os.path.isdir(f"/{top}"):
             raise ValueError(f"{rel} is outside your worktree. Use a relative path such as {os.path.basename(rel) or '.'}")
     rel = rel.lstrip("/")
-    if SESSION_ID and re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z", SESSION_ID):
-        prefix = f"sessions/{SESSION_ID}/files/"
-        if not rel.startswith("sessions/") and not rel.startswith("."):
-            scoped = os.path.realpath(os.path.join(WORKTREE_ROOT, prefix, rel))
-            if scoped.startswith(WORKTREE_ROOT + os.sep) and (for_write or os.path.exists(scoped)):
-                return scoped
+    prefix = _session_files_prefix()
+    if prefix and not rel.startswith("sessions/") and not rel.startswith("."):
+        scoped = os.path.realpath(os.path.join(WORKTREE_ROOT, prefix, rel))
+        if scoped.startswith(WORKTREE_ROOT + os.sep) and (for_write or os.path.exists(scoped)):
+            return scoped
     target = os.path.realpath(os.path.join(WORKTREE_ROOT, rel))
     if target != WORKTREE_ROOT and not target.startswith(WORKTREE_ROOT + os.sep):
         raise ValueError("Path escapes worktree")
@@ -461,12 +477,48 @@ def run_tool(name: str, args: dict) -> dict:
                 f.write(str(args.get("content", "")))
             return {"ok": True, "path": os.path.relpath(p, WORKTREE_ROOT)}
         if name == "read_file":
-            p = safe_path(str(args.get("path", "")))
-            return read_chunk(p, int(args.get("offset") or 0))
+            raw = str(args.get("path", ""))
+            p = safe_path(raw)
+            try:
+                return read_chunk(p, int(args.get("offset") or 0))
+            except FileNotFoundError:
+                shown = _relative_display(raw, p)
+                return {"error": f"File not found: {shown}. Create it with write_file, or call list_files ."}
+            except IsADirectoryError:
+                shown = _relative_display(raw, p)
+                return {"error": f"Not a file: {shown}. Call list_files {shown} to see its contents."}
+            except PermissionError:
+                shown = _relative_display(raw, p)
+                return {"error": f"Cannot read {shown}: permission denied"}
+            except OSError as exc:
+                shown = _relative_display(raw, p)
+                return {"error": f"Could not read {shown}: {exc.strerror or 'I/O error'}"}
         if name == "list_files":
-            p = safe_path(str(args.get("path", ".")))
-            entries = sorted(os.listdir(p))[:100]
-            return {"entries": entries}
+            raw = str(args.get("path", "")).strip() or "."
+            p = safe_path(raw)
+            try:
+                names = set(os.listdir(p))
+            except FileNotFoundError:
+                shown = _relative_display(raw, p)
+                return {"error": f"Directory not found: {shown}. Call list_files . to see existing files."}
+            except NotADirectoryError:
+                shown = _relative_display(raw, p)
+                return {"error": f"Not a directory: {shown}. Use read_file {shown} to read it."}
+            except PermissionError:
+                shown = _relative_display(raw, p)
+                return {"error": f"Cannot list {shown}: permission denied"}
+            except OSError as exc:
+                shown = _relative_display(raw, p)
+                return {"error": f"Could not list {shown}: {exc.strerror or 'I/O error'}"}
+            prefix = _session_files_prefix()
+            if raw in (".", "./") and prefix:
+                scoped_dir = os.path.join(WORKTREE_ROOT, prefix)
+                if os.path.isdir(scoped_dir):
+                    try:
+                        names.update(os.listdir(scoped_dir))
+                    except OSError:
+                        pass
+            return {"entries": sorted(names)[:100]}
         if name == "run_shell":
             return run_shell(str(args.get("command", "")))
         if name == "web_search":

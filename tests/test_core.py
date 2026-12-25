@@ -172,6 +172,31 @@ class WorkerBranches(Base):
         self.assertEqual(code, 200)
         self.assertFalse(branch_exists("gone"))
 
+    def test_merging_again_reports_already_merged_into_main(self):
+        add_worker("again")
+        code, _ = workers.merge_worker_branch("again", "s-1")
+        self.assertEqual(code, 200)
+        code, payload = workers.merge_worker_branch("again", "s-1")
+        self.assertEqual(code, 200)
+        self.assertIn("already merged into main", payload["message"])
+        self.assertFalse(branch_exists("again"))
+
+    def test_missing_branch_merged_into_parent_tells_caller_to_merge_parent(self):
+        sessions.record_completed_worker("s-1", {
+            "name": "kid", "parent": "boss", "status": "merged", "summary": "Merged into boss",
+        })
+        code, payload = workers.merge_worker_branch("kid", "s-1")
+        self.assertNotEqual(code, 200)
+        self.assertIn("boss", payload["error"])
+        self.assertIn("parent", payload["error"])
+        self.assertIn("Merge 'boss'", payload["error"])
+
+    def test_missing_branch_never_spawned_suggests_list_workers(self):
+        code, payload = workers.merge_worker_branch("ghost", "s-1")
+        self.assertEqual(code, 404)
+        self.assertIn("never spawned or failed to spawn", payload["error"])
+        self.assertIn("list_workers", payload["error"])
+
     def test_cleanup_works_when_the_worktree_folder_is_gone(self):
         shutil.rmtree(add_worker("gone"))
         script = os.path.join(ROOT, "swarm", "cleanup.sh")
@@ -319,6 +344,35 @@ class WorkerLoop(Base):
         self.assertFalse(os.path.exists(os.path.join(WS, "tmp")))
         self.assertEqual(worker.run_tool("write_file", {"path": f"{WS}/a.py", "content": "x"}), {"ok": True, "path": "a.py"})
         self.assertEqual(worker.run_tool("write_file", {"path": "/b.py", "content": "x"}), {"ok": True, "path": "b.py"})
+
+    def test_missing_read_and_list_errors_use_relative_paths(self):
+        res = worker.run_tool("read_file", {"path": "research/social-app-landscape.md"})
+        self.assertIn("File not found: research/social-app-landscape.md", res["error"])
+        self.assertIn("write_file", res["error"])
+        self.assertIn("list_files", res["error"])
+        self.assertNotIn(WS, res["error"])
+        res = worker.run_tool("list_files", {"path": "missing-dir"})
+        self.assertIn("Directory not found: missing-dir", res["error"])
+        self.assertIn("list_files", res["error"])
+        self.assertNotIn(WS, res["error"])
+        res = worker.run_tool("read_file", {"path": f"{WS}/nope.md"})
+        self.assertIn("File not found: nope.md", res["error"])
+        self.assertNotIn(WS, res["error"])
+
+    def test_session_files_are_consistent_for_read_and_list(self):
+        with mock.patch.multiple(worker, SESSION_ID="s-1"):
+            res = worker.run_tool("write_file", {"path": "research/note.md", "content": "hi"})
+            self.assertTrue(res["ok"])
+            self.assertTrue(os.path.isfile(os.path.join(WS, "sessions/s-1/files/research/note.md")))
+            self.assertEqual(worker.run_tool("read_file", {"path": "research/note.md"})["content"], "hi")
+            self.assertIn("research", worker.run_tool("list_files", {"path": "."})["entries"])
+            self.assertIn("note.md", worker.run_tool("list_files", {"path": "research"})["entries"])
+            write("repo.txt", "from repo")
+            self.assertIn("repo.txt", worker.run_tool("list_files", {"path": "."})["entries"])
+            self.assertEqual(worker.run_tool("read_file", {"path": "repo.txt"})["content"], "from repo")
+            res = worker.run_tool("read_file", {"path": "missing.md"})
+            self.assertIn("File not found: missing.md", res["error"])
+            self.assertNotIn(WS, res["error"])
 
     def test_context_stays_in_budget_and_keeps_the_task(self):
         call = [{"function": {"name": "read_file", "arguments": {"path": "x"}}}]
@@ -1204,6 +1258,19 @@ class ModelList(Base):
                 with self.assertRaises(HTTPException) as ctx:
                     call()
                 self.assertIn(f"lms load {config.DEFAULT_OVERNIGHT_MODEL}", ctx.exception.detail)
+
+    def test_unknown_model_error_names_request_and_available_models(self):
+        with FakeLMStudio(installed=[config.DEFAULT_LIGHT_MODEL, "extra-model"]):
+            with self.assertRaises(HTTPException) as ctx:
+                config.require_model("missing-model-xyz")
+        self.assertEqual(ctx.exception.status_code, 400)
+        detail = ctx.exception.detail
+        self.assertIn("missing-model-xyz", detail)
+        self.assertIn("Valid model ids", detail)
+        self.assertIn(config.DEFAULT_LIGHT_MODEL, detail)
+        self.assertIn("extra-model", detail)
+        self.assertIn(config.DEFAULT_OVERNIGHT_MODEL, detail)
+        self.assertIn("Installed in LM Studio", detail)
 
     def test_malformed_models_payload_does_not_break_state(self):
         for payload in (None, [], "nope", {"data": None}, {"data": [None, 3, {"id": 7}]}):
