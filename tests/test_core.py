@@ -159,14 +159,141 @@ class WorkerBranches(Base):
         self.assertFalse(os.path.exists(os.path.join(WS, "sessions/s-1/files/other.txt")))
         self.assertFalse(branch_exists("one"))
 
-    def test_respawning_an_existing_name_is_refused(self):
+    def fake_spawn(self, name, session_id=""):
+        """Call start_worker_session with fake PTY/proc/session so only name + slots are exercised."""
+        def fake_session(worker, mode, model, proc, fd, task="", session_id="", role="general", parent="orchestrator"):
+            s = types.SimpleNamespace(name=worker, status="running", session_id=session_id)
+            s.to_dict = lambda: {"name": worker, "status": "running"}
+            return s
+        estimate = {"mode": "light", "budget_pct": 40.0, "max_workers": 4, "parallel_slots": 4,
+                    "gpu_util_pct": 0.0, "ram_free_pct": 60.0,
+                    "limits": {"gpu": 2, "ram": 10, "cpu": 4, "env": None}}
+        with mock.patch.object(workers, "require_model", return_value="m"), \
+             mock.patch.object(hardware, "estimate_workers", return_value=estimate), \
+             mock.patch.object(workers.lm_studio, "ensure_model", return_value=None), \
+             mock.patch.object(workers.pty, "openpty", side_effect=lambda: (os.open(os.devnull, os.O_RDONLY), os.open(os.devnull, os.O_RDWR))), \
+             mock.patch.object(workers, "subprocess", types.SimpleNamespace(Popen=lambda *a, **k: types.SimpleNamespace(pid=12345))), \
+             mock.patch.object(workers, "WorkerSession", side_effect=fake_session):
+            return workers.start_worker_session(name, "light", "m", "t", session_id=session_id, role="general")
+
+    def test_respawning_an_existing_name_gets_next_free_suffix(self):
         add_worker("dup")
         old = types.SimpleNamespace(status="exited")
         workers.SESSIONS["dup"] = old
-        with self.assertRaises(HTTPException) as ctx:
-            workers.start_worker_session("dup", task="t")
-        self.assertEqual(ctx.exception.status_code, 409)
+        res = self.fake_spawn("dup")
+        self.assertEqual(res["name"], "dup-2")
+        self.assertEqual(res["session"]["name"], "dup-2")
         self.assertIs(workers.SESSIONS["dup"], old)
+        self.assertEqual(workers.SESSIONS["dup-2"].name, "dup-2")
+
+    def test_suffix_skips_used_names_and_respects_length_limit(self):
+        long_name = "a" * 32
+        add_worker(long_name)
+        add_worker(f"{'a' * 30}-2")
+        sessions.record_session_worker("s-1", f"{'a' * 30}-3", {"role": "general", "parent": "orchestrator"})
+        res = self.fake_spawn(long_name, session_id="s-1")
+        self.assertEqual(res["name"], f"{'a' * 30}-4")
+        self.assertRegex(res["name"], config.WORKER_RE)
+
+    def test_checkpoint_skips_empty_files_and_poisoned_session_files_path(self):
+        wt = add_worker("cp")
+        os.makedirs(os.path.join(wt, "sessions/s-1/files"), exist_ok=True)
+        with open(os.path.join(wt, "sessions/s-1/files/real.md"), "w") as f:
+            f.write("keep\n")
+        open(os.path.join(wt, "empty.txt"), "w").close()
+        os.makedirs(os.path.join(wt, "sessions/s-2"), exist_ok=True)
+        with open(os.path.join(wt, "sessions/s-2/files"), "w") as f:
+            f.write("poison\n")
+        self.assertTrue(workers.checkpoint_worktree("cp", "test save"))
+        committed = git("show", "--name-only", "--pretty=format:", "HEAD", cwd=wt).splitlines()
+        self.assertIn("sessions/s-1/files/real.md", committed)
+        self.assertNotIn("empty.txt", committed)
+        self.assertNotIn("sessions/s-2/files", committed)
+        status = subprocess.run(["git", "-C", wt, "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True).stdout
+        self.assertIn("?? empty.txt", status)
+        self.assertIn("?? sessions/s-2/files", status)
+
+    def test_checkpoint_does_not_commit_only_junk(self):
+        wt = add_worker("junk")
+        open(os.path.join(wt, "stray.tmp"), "w").close()
+        before = git("rev-parse", "HEAD", cwd=wt).strip()
+        self.assertFalse(workers.checkpoint_worktree("junk", "test"))
+        self.assertEqual(git("rev-parse", "HEAD", cwd=wt).strip(), before)
+
+    def test_merge_refuses_poisoned_session_files_file_in_branch(self):
+        wt = add_worker("poison")
+        os.makedirs(os.path.join(wt, "sessions/s-1"), exist_ok=True)
+        with open(os.path.join(wt, "sessions/s-1/files"), "w") as f:
+            f.write("not a directory\n")
+        git("add", "-A", cwd=wt); git("commit", "-qm", "poison", cwd=wt)
+        before = git("rev-parse", "HEAD").strip()
+        code, payload = workers.merge_worker_branch("poison", "s-1")
+        self.assertEqual(code, 409)
+        self.assertIn("sessions/s-1/files", payload["error"])
+        self.assertTrue(branch_exists("poison"))
+        self.assertTrue(os.path.isdir(wt))
+        self.assertEqual(git("rev-parse", "HEAD").strip(), before)
+        self.assertEqual(git("status", "--porcelain").strip(), "")
+        self.assertFalse(os.path.exists(os.path.join(WS, "sessions/s-1/files")))
+
+    def test_merge_refuses_dirty_poisoned_session_files_file(self):
+        wt = add_worker("dirty-poison")
+        wt_before = git("rev-parse", "HEAD", cwd=wt).strip()
+        os.makedirs(os.path.join(wt, "sessions/s-1"), exist_ok=True)
+        with open(os.path.join(wt, "sessions/s-1/files"), "w") as f:
+            f.write("not a directory\n")
+        before = git("rev-parse", "HEAD").strip()
+        code, payload = workers.merge_worker_branch("dirty-poison", "s-1")
+        self.assertEqual(code, 409)
+        self.assertIn("sessions/s-1/files", payload["error"])
+        self.assertEqual(git("rev-parse", "HEAD").strip(), before)
+        self.assertEqual(git("status", "--porcelain").strip(), "")
+        # dirty worktree was not auto-committed
+        self.assertEqual(git("rev-parse", "HEAD", cwd=wt).strip(), wt_before)
+
+    def test_merge_refuses_parent_directory_poison(self):
+        wt = add_worker("poison-parent")
+        os.makedirs(os.path.join(wt, "sessions"), exist_ok=True)
+        with open(os.path.join(wt, "sessions/s-1"), "w") as f:
+            f.write("not a directory\n")
+        git("add", "-A", cwd=wt); git("commit", "-qm", "poison parent", cwd=wt)
+        code, payload = workers.merge_worker_branch("poison-parent", "s-1")
+        self.assertEqual(code, 409)
+        self.assertIn("sessions/s-1", payload["error"])
+
+    def test_merge_mirror_skips_copy_when_parent_is_a_file(self):
+        wt = add_worker("mirror")
+        os.makedirs(os.path.join(wt, "sessions/s-1"), exist_ok=True)
+        # valid branch file outside session folder; main has a colliding regular file where files/ must be
+        with open(os.path.join(wt, "outside.txt"), "w") as f:
+            f.write("outside\n")
+        git("add", "-A", cwd=wt); git("commit", "-qm", "outside", cwd=wt)
+        os.makedirs(os.path.join(WS, "sessions/s-1"), exist_ok=True)
+        with open(os.path.join(WS, "sessions/s-1/files"), "w") as f:
+            f.write("existing poison\n")
+        git("add", "-A"); git("commit", "-qm", "pre-existing poison")
+        code, payload = workers.merge_worker_branch("mirror", "s-1")
+        self.assertEqual(code, 200, payload)
+        self.assertTrue(os.path.isfile(os.path.join(WS, "sessions/s-1/files")))
+        self.assertEqual(read("sessions/s-1/files"), "existing poison\n")
+
+    def test_child_merge_refuses_poisoned_child_branch(self):
+        wt = add_worker("planner-1")
+        git("worktree", "add", "-q", ".worktrees/poison-child", "-b", "worker/poison-child", "worker/planner-1")
+        cwt = os.path.join(WS, ".worktrees/poison-child")
+        os.makedirs(os.path.join(cwt, "sessions/s-1"), exist_ok=True)
+        with open(os.path.join(cwt, "sessions/s-1/files"), "w") as f:
+            f.write("not a directory\n")
+        git("add", "-A", cwd=cwt); git("commit", "-qm", "poison child", cwd=cwt)
+        parent = fake_worker("planner-1", "s-1", status="running")
+        parent.role = "planner"; parent.parent = "orchestrator"
+        sessions.record_session_worker("s-1", "planner-1", {"role": "planner", "parent": "orchestrator"})
+        code, payload = workers.merge_child_into_parent("poison-child", "planner-1", "s-1")
+        self.assertEqual(code, 409)
+        self.assertIn("sessions/s-1/files", payload["error"])
+        self.assertTrue(branch_exists("poison-child"))
+        self.assertTrue(os.path.isdir(cwt))
+        self.assertEqual(os.path.exists(os.path.join(wt, "sessions/s-1/files")), False)
 
     def test_merge_works_when_the_worktree_folder_is_gone(self):
         shutil.rmtree(add_worker("gone"))
@@ -399,6 +526,21 @@ class WorkerLoop(Base):
             res = worker.run_tool("read_file", {"path": "missing.md"})
             self.assertIn("File not found: missing.md", res["error"])
             self.assertNotIn(WS, res["error"])
+
+    def test_checkpoint_skips_junk_and_poisoned_session_files(self):
+        os.makedirs(os.path.join(WS, "sessions/s-1/files"), exist_ok=True)
+        write("sessions/s-1/files/real.md", "real\n")
+        write("empty.txt", "")
+        os.makedirs(os.path.join(WS, "sessions/s-2"), exist_ok=True)
+        write("sessions/s-2/files", "poison\n")
+        worker.checkpoint_worktree("test")
+        committed = git("show", "--name-only", "--pretty=format:", "HEAD").splitlines()
+        self.assertIn("sessions/s-1/files/real.md", committed)
+        self.assertNotIn("empty.txt", committed)
+        self.assertNotIn("sessions/s-2/files", committed)
+        status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=WS, capture_output=True, text=True).stdout
+        self.assertIn("?? empty.txt", status)
+        self.assertIn("?? sessions/s-2/files", status)
 
     def test_context_stays_in_budget_and_keeps_the_task(self):
         call = [{"function": {"name": "read_file", "arguments": {"path": "x"}}}]
@@ -763,6 +905,17 @@ class RolesAndModels(Base):
         self.assertEqual((cap["role"], cap["mode"], cap["model"], cap["task"][:5]), ("general", "overnight", config.DEFAULT_MODELS["overnight"], "plain"))
         self.assertNotIn("ROLE:", cap["task"])
 
+    def test_spawn_uses_actual_suffixed_name_for_metadata_and_status(self):
+        def fake_start(worker, mode="light", model="", task="", session_id="", role="general", parent="orchestrator"):
+            return {"name": "scout-1-2", "message": "ok", "session": {"name": "scout-1-2"}}
+        with mock.patch.object(orchestrator, "require_model", side_effect=lambda m: m), \
+             mock.patch.object(workers, "start_worker_session", side_effect=fake_start) as start:
+            res = orchestrator._execute_tool("spawn_worker", {"name": "scout-1", "role": "scout", "task": "t"}, "s-roles", "light")
+        self.assertEqual(start.call_args.args[0], "scout-1")
+        self.assertEqual(res["name"], "scout-1-2")
+        self.assertEqual(list(sessions.worker_meta("s-roles").keys()), ["scout-1-2"])
+        self.assertIn("scout-1-2", orchestrator._status_line("spawn_worker", {"name": "scout-1"}, res, "light"))
+
     def test_spawn_model_override_and_errors(self):
         res, cap = self.spawn({"name": "crit-1", "role": "critic", "task": "review", "mode": "overnight", "model": "hermes-4-14b-abliterated-mlx"})
         self.assertEqual(cap["model"], "hermes-4-14b-abliterated-mlx")
@@ -824,6 +977,24 @@ class NestedDelegation(Base):
         self.assertEqual(res["depth"], 2)
         self.assertEqual(self.parent.status, "running")
         self.assertEqual(sessions.worker_meta("s-1")["scout-1"]["parent"], "planner-1")
+
+    def test_broker_spawn_accepts_reused_name_and_returns_actual_name(self):
+        add_worker("kid-reuse")
+        sessions.record_session_worker("s-1", "kid-reuse", {"role": "scout", "parent": "planner-1"})
+        captured = {}
+        def fake_start(worker, mode="light", model="", task="", session_id="", role="general", parent="orchestrator"):
+            captured["worker"] = worker
+            actual = worker + "-2"
+            s = fake_worker(actual, session_id, status="running")
+            s.role = role; s.parent = parent
+            sessions.record_session_worker(session_id, actual, {"role": role, "parent": parent, "model": model})
+            return {"name": actual, "message": "ok", "session": {"name": actual}}
+        with mock.patch.object(broker, "require_model", side_effect=lambda m: m), \
+             mock.patch.object(workers, "start_worker_session", side_effect=fake_start):
+            res = broker._dispatch("s-1", "planner-1", "spawn_worker", {"name": "kid-reuse", "role": "scout", "task": "t"})
+        self.assertEqual(captured["worker"], "kid-reuse")
+        self.assertEqual(res["name"], "kid-reuse-2")
+        self.assertIn("kid-reuse-2", sessions.worker_meta("s-1"))
 
     def test_leaves_and_depth_two_cannot_spawn(self):
         scatter = fake_worker("scout-1", "s-1", status="running")

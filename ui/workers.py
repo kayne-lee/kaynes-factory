@@ -497,6 +497,110 @@ def worker_briefs(sid: str) -> list[dict[str, Any]]:
     return briefs
 
 
+def poisoned_session_files_path(paths: Any) -> str | None:
+    """First path that is a file where sessions/<sid>/files (or a parent of it) must be a directory."""
+    for raw in paths:
+        p = str(raw or "").replace("\\", "/").strip("/")
+        if not p:
+            continue
+        parts = p.split("/")
+        if parts[0] == "sessions" and (len(parts) <= 2 or (len(parts) == 3 and parts[2] == "files")):
+            return p
+    return None
+
+
+def _git_status_entries(wt: str) -> list[tuple[str, str]]:
+    res = subprocess.run(
+        ["git", "-C", wt, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        capture_output=True, text=True, check=False, timeout=10,
+    )
+    if res.returncode != 0:
+        return []
+    parts = res.stdout.split("\0")
+    entries: list[tuple[str, str]] = []
+    i = 0
+    while i < len(parts):
+        item = parts[i]
+        i += 1
+        if len(item) < 4:
+            continue
+        xy, path = item[:2], item[3:]
+        entries.append((xy, path))
+        if ("R" in xy or "C" in xy) and i < len(parts) and parts[i]:
+            entries.append((xy, parts[i]))
+            i += 1
+    return entries
+
+
+def _branch_poisoned_path(branch: str) -> str | None:
+    res = subprocess.run(
+        ["git", "-C", REPO_ROOT, "ls-tree", "-r", "--name-only", branch],
+        capture_output=True, text=True, check=False, timeout=10,
+    )
+    return poisoned_session_files_path(res.stdout.splitlines()) if res.returncode == 0 else None
+
+
+def _worktree_poisoned_path(wt: str) -> str | None:
+    return poisoned_session_files_path(p for _, p in _git_status_entries(wt))
+
+
+def _checkpoint_skip_paths(wt: str, entries: list[tuple[str, str]]) -> list[str]:
+    skipped: list[str] = []
+    for xy, p in entries:
+        if poisoned_session_files_path([p]):
+            skipped.append(p)
+        elif xy == "??":
+            full = os.path.join(wt, p)
+            try:
+                if os.path.isfile(full) and not os.path.islink(full) and os.path.getsize(full) == 0:
+                    skipped.append(p)
+            except OSError:
+                pass
+    return skipped
+
+
+def _stage_and_commit(wt: str, message: str, skipped: list[str]) -> bool:
+    args = ["git", "-C", wt, "add", "-A", "--", "."]
+    args.extend(f":(exclude,literal){p}" for p in sorted(set(skipped)))
+    staged = subprocess.run(args, capture_output=True, text=True, check=False, timeout=15)
+    if staged.returncode != 0:
+        return False
+    diff = subprocess.run(
+        ["git", "-C", wt, "diff", "--cached", "--name-only"],
+        capture_output=True, text=True, check=False, timeout=10,
+    )
+    if diff.returncode != 0 or not diff.stdout.strip():
+        return False
+    res = subprocess.run(
+        ["git", "-C", wt, "-c", "commit.gpgsign=false", "commit", "-m", message],
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    return res.returncode == 0
+
+
+def _worker_name_taken(name: str, session_id: str = "") -> bool:
+    if name in SESSIONS:
+        return True
+    if os.path.exists(os.path.join(REPO_ROOT, ".worktrees", name)):
+        return True
+    if run_git("show-ref", "--verify", "--quiet", f"refs/heads/worker/{name}").returncode == 0:
+        return True
+    if session_id and SESSION_ID_RE.match(session_id):
+        if name in session_worker_meta(session_id) or name in recorded_workers(session_id):
+            return True
+    return False
+
+
+def _next_free_worker_name(name: str, session_id: str = "") -> str:
+    n = 2
+    while True:
+        suffix = f"-{n}"
+        candidate = name[:32 - len(suffix)] + suffix
+        if WORKER_RE.match(candidate) and not _worker_name_taken(candidate, session_id):
+            return candidate
+        n += 1
+
+
 def start_worker_session(
     worker: str,
     mode: str = "light",
@@ -550,39 +654,14 @@ def start_worker_session(
             cur_parent = meta.get(cur_parent, {}).get("parent", "orchestrator")
     can_spawn = bool(rcfg.get("can_spawn")) and depth < MAX_WORKER_DEPTH
 
-    spawn_script = os.path.join(FRAMEWORK_ROOT, "swarm", "spawn.sh")
-    argv = [spawn_script, worker, "--native", "--mode", mode, "--model", model]
-    if parent_branch:
-        argv.extend(["--base", parent_branch])
-    if task:
-        argv.extend(["--task", task])
-
-    spawn_env = os.environ.copy()
-    spawn_env["FACTORY_WORKSPACE"] = REPO_ROOT
-    spawn_env["LM_STUDIO_HOST"] = LM_STUDIO_URL
-    spawn_env["FACTORY_ROLE"] = role_name
-    spawn_env["FACTORY_PARENT"] = parent_name
-    spawn_env["FACTORY_DEPTH"] = str(depth)
-    spawn_env["FACTORY_CAN_SPAWN"] = "1" if can_spawn else "0"
-    spawn_env["FACTORY_ALLOWED_ROLES"] = ",".join(rcfg.get("can_spawn") or [])
-    if session_id and SESSION_ID_RE.match(session_id):
-        spawn_env["FACTORY_SESSION_ID"] = session_id
-
     with SESSIONS_LOCK:
         existing = SESSIONS.get(worker)
         if existing is not None and existing.status in ("running", "waiting"):
             return {"message": f"Worker '{worker}' is already running", "session": existing.to_dict()}
         if worker in SESSIONS and existing is None:
             raise HTTPException(status_code=409, detail=f"Worker '{worker}' is already starting")
-        # spawn.sh refuses these too, but only after this call has already reported success
-        if (
-            os.path.exists(os.path.join(REPO_ROOT, ".worktrees", worker))
-            or run_git("show-ref", "--verify", "--quiet", f"refs/heads/worker/{worker}").returncode == 0
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail=f"Worker '{worker}' already has a branch or worktree. Merge it, clean it up, or pick a new name",
-            )
+        if _worker_name_taken(worker, session_id):
+            worker = _next_free_worker_name(worker, session_id)
         running_count = sum(1 for s in SESSIONS.values() if s is None or s.status == "running")
         if running_count >= cap:
             gpu = estimate["gpu_util_pct"]
@@ -607,6 +686,24 @@ def start_worker_session(
                 ),
             )
         SESSIONS[worker] = None
+
+    spawn_script = os.path.join(FRAMEWORK_ROOT, "swarm", "spawn.sh")
+    argv = [spawn_script, worker, "--native", "--mode", mode, "--model", model]
+    if parent_branch:
+        argv.extend(["--base", parent_branch])
+    if task:
+        argv.extend(["--task", task])
+
+    spawn_env = os.environ.copy()
+    spawn_env["FACTORY_WORKSPACE"] = REPO_ROOT
+    spawn_env["LM_STUDIO_HOST"] = LM_STUDIO_URL
+    spawn_env["FACTORY_ROLE"] = role_name
+    spawn_env["FACTORY_PARENT"] = parent_name
+    spawn_env["FACTORY_DEPTH"] = str(depth)
+    spawn_env["FACTORY_CAN_SPAWN"] = "1" if can_spawn else "0"
+    spawn_env["FACTORY_ALLOWED_ROLES"] = ",".join(rcfg.get("can_spawn") or [])
+    if session_id and SESSION_ID_RE.match(session_id):
+        spawn_env["FACTORY_SESSION_ID"] = session_id
 
     master_fd = -1
     slave_fd = -1
@@ -640,6 +737,7 @@ def start_worker_session(
         except Exception:
             pass
         return {
+            "name": worker,
             "message": f"Spawned sandboxed worker '{worker}' ({role_name}, {mode}, {model})",
             "role": role_name,
             "parent": parent_name,
@@ -722,18 +820,18 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
     if not auto_commit_dirty and run_git("status", "--porcelain").stdout.strip():
         return 409, {"error": "Main working tree has uncommitted changes"}
 
+    poison = _branch_poisoned_path(branch)
+    if poison:
+        return 409, {"error": f"Refusing to merge {branch}: {poison} is a file, but a session files path must be a directory"}
+
     wt_path = os.path.join(REPO_ROOT, ".worktrees", worker)
     if auto_commit_dirty and os.path.isdir(wt_path):
-        st = subprocess.run(["git", "-C", wt_path, "status", "--porcelain"], capture_output=True, text=True, check=False, timeout=10)
-        if st.stdout.strip():
-            subprocess.run(["git", "-C", wt_path, "add", "-A"], capture_output=True, text=True, check=False, timeout=15)
-            subprocess.run(
-                ["git", "-C", wt_path, "-c", "commit.gpgsign=false", "commit", "-m", f"chore: save work from {worker}"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15,
-            )
+        entries = _git_status_entries(wt_path)
+        poison = poisoned_session_files_path(p for _, p in entries)
+        if poison:
+            return 409, {"error": f"Refusing to merge {branch}: {poison} is a file, but a session files path must be a directory"}
+        if entries:
+            _stage_and_commit(wt_path, f"chore: save work from {worker}", _checkpoint_skip_paths(wt_path, entries))
 
     touched_out = run_git("diff", "--name-only", f"HEAD...{branch}").stdout.splitlines()
     touched_files = [ln.strip() for ln in touched_out if ln.strip()]
@@ -774,10 +872,15 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
             if os.path.isfile(src) and not os.path.islink(src):
                 try:
                     dst = safe_session_file_path(owner_sid, f, must_exist=False)
-                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    parent = os.path.dirname(dst)
+                    if os.path.exists(parent) and not os.path.isdir(parent):
+                        raise HTTPException(status_code=409, detail="Parent path is not a directory")
+                    os.makedirs(parent, exist_ok=True)
+                    if os.path.isdir(dst):
+                        raise HTTPException(status_code=409, detail="Target path is a directory")
                     shutil.copy2(src, dst)
                     rel_files.append(f)
-                except HTTPException:
+                except (HTTPException, OSError):
                     pass
         else:
             rel_files.append(f)
@@ -815,15 +918,11 @@ def checkpoint_worktree(worker: str, reason: str) -> bool:
     wt = os.path.join(REPO_ROOT, ".worktrees", worker)
     if not os.path.isdir(wt):
         return False
-    st = subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True, check=False, timeout=10)
-    if st.returncode != 0 or not st.stdout.strip():
+    entries = _git_status_entries(wt)
+    if not entries:
         return False
-    subprocess.run(["git", "-C", wt, "add", "-A"], capture_output=True, text=True, check=False, timeout=15)
-    subprocess.run(
-        ["git", "-C", wt, "-c", "commit.gpgsign=false", "commit", "-m", f"chore: {reason}"],
-        capture_output=True, text=True, check=False, timeout=15,
-    )
-    return True
+    skipped = _checkpoint_skip_paths(wt, entries)
+    return _stage_and_commit(wt, f"chore: {reason}", skipped)
 
 
 def _relative_session_files(owner_sid: str, files: list[str]) -> list[str]:
@@ -861,6 +960,15 @@ def merge_child_into_parent(child: str, parent: str, session_id: str = "") -> tu
     parent_wt = os.path.join(REPO_ROOT, ".worktrees", parent)
     if not os.path.isdir(parent_wt):
         return 409, {"error": f"Parent worktree for '{parent}' not found"}
+
+    poison = _branch_poisoned_path(child_branch)
+    if poison:
+        return 409, {"error": f"Refusing to merge {child_branch}: {poison} is a file, but a session files path must be a directory"}
+    child_wt = os.path.join(REPO_ROOT, ".worktrees", child)
+    if os.path.isdir(child_wt):
+        poison = _worktree_poisoned_path(child_wt)
+        if poison:
+            return 409, {"error": f"Refusing to merge {child_branch}: {poison} is a file, but a session files path must be a directory"}
 
     checkpoint_worktree(child, f"checkpoint {child} before merging into {parent}")
     checkpoint_worktree(parent, f"checkpoint {parent} before merging {child}")
