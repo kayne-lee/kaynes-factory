@@ -1,5 +1,6 @@
 """Self-contained per-session storage (sessions/<id>/session.json, board.md, files/) and private GitHub sync."""
 
+import asyncio
 import datetime
 import fcntl
 import json
@@ -13,6 +14,7 @@ from typing import Any
 import httpx
 from fastapi import HTTPException
 
+import lm_studio
 from config import (
     BOARD_MAX_LINES,
     DEFAULT_MODEL,
@@ -290,6 +292,7 @@ async def generate_session_title(sid: str, prompt: str, model_id: str) -> str:
     title = heuristic_title(prompt)
     model = resolve_model(model_id)
     if prompt:
+        await asyncio.to_thread(lm_studio.ensure_model, model)
         try:
             async with httpx.AsyncClient(timeout=12.0) as client:
                 resp = await client.post(
@@ -389,6 +392,7 @@ def append_board_entry(sender: str, message: str, session_id: str = "") -> str:
 
 def summarize(model_name: str, instruction: str, entries: list[str], timeout: float = 60.0) -> str:
     """Summarize every entry, in chunks that fit the context window. Raises if the model returns nothing."""
+    lm_studio.ensure_model(model_name)
     chunks = [""]
     for entry in entries:
         if chunks[-1] and len(chunks[-1]) + len(entry) > 12000:

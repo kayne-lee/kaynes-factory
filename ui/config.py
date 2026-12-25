@@ -275,6 +275,12 @@ def installed_models() -> list[str] | None:
     return names
 
 
+def clear_model_cache() -> None:
+    """Forget the installed-model cache so a just-started or just-loaded model is visible immediately."""
+    global _INSTALLED_CACHE
+    _INSTALLED_CACHE = (0.0, "", None)
+
+
 def load_models() -> list[dict[str, Any]]:
     """The models in opencode.json and the two defaults, then anything else LM Studio has installed."""
     named: dict[str, str] = {}

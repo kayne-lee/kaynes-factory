@@ -20,6 +20,7 @@ from typing import Any
 from fastapi import HTTPException
 
 import hardware
+import lm_studio
 from config import (
     ANSI_RE,
     DEFAULT_MODELS,
@@ -322,7 +323,6 @@ class WorkerSession:
             if owner_sid and SESSION_ID_RE.match(owner_sid):
                 shutil.rmtree(os.path.join(session_dir(owner_sid), ".control", self.name), ignore_errors=True)
             self._notify_subs(None)
-            threading.Thread(target=unload_idle_lm_studio_models, daemon=True).start()
 
     def write(self, data: str) -> None:
         with self._lock:
@@ -522,6 +522,7 @@ def start_worker_session(
         raise HTTPException(status_code=400, detail="Invalid parent worker name")
 
     model = model or DEFAULT_MODELS[mode]
+    lm_studio.ensure_model(model)
     require_model(model)
     estimate = hardware.estimate_workers(mode)
     cap = estimate["max_workers"]

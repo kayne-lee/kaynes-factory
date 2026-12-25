@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
 import hardware
+import lm_studio
 from config import (
     CONTEXT_TOKENS,
     DEFAULT_LIGHT_MODEL,
@@ -378,6 +379,7 @@ async def generate_intake_questions(body: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Prompt is required")
 
     model = await asyncio.to_thread(resolve_model, model_id)
+    await asyncio.to_thread(lm_studio.ensure_model, model)
     questions: list[dict[str, Any]] = []
 
     try:
@@ -555,6 +557,7 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
 
 async def compact_chat_messages(body: dict[str, Any]) -> dict[str, Any]:
     model_id = body.get("model", DEFAULT_LIGHT_MODEL)
+    await asyncio.to_thread(lm_studio.ensure_model, model_id)
     model = await asyncio.to_thread(require_model, model_id)
     raw_messages = body.get("messages")
     if not isinstance(raw_messages, list) or len(raw_messages) < 3:
@@ -749,7 +752,6 @@ class OrchestratorRun:
         return f"{note} Send \"continue\" to start another run."
 
     def _after(self) -> None:
-        wk.unload_idle_lm_studio_models()
         _sync(self.session_id)
 
 
@@ -1035,6 +1037,7 @@ async def start_run(body: dict[str, Any]) -> StreamingResponse:
     chat_mode = body.get("mode", "light")
     if not isinstance(chat_mode, str) or chat_mode not in ("light", "overnight"):
         chat_mode = "light"
+    await asyncio.to_thread(lm_studio.ensure_model, model_id)
     model = await asyncio.to_thread(require_model, model_id)
 
     raw_messages = body.get("messages")

@@ -57,14 +57,17 @@ from sessions import (
     sync_private_vault,
 )
 import hardware
+import lm_studio
 import workers as wk
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    lm_studio.start_watcher()
     try:
         yield
     finally:
+        lm_studio.stop_watcher()
         run = wk.ACTIVE_RUN
         if run is not None:
             run.stopping.set()  # release a plan waiter or wait loop before cancelling
@@ -338,7 +341,7 @@ async def spawn_worker(request: Request):
     sid = str(body.get("session_id", ""))
     if not isinstance(task, str):
         raise HTTPException(status_code=400, detail="task must be a string")
-    return wk.start_worker_session(worker, mode, model, task, session_id=sid)
+    return await asyncio.to_thread(wk.start_worker_session, worker, mode, model, task, session_id=sid)
 
 
 @app.post("/api/workers/stop")

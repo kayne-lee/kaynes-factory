@@ -29,6 +29,7 @@ for _budget_env in ("FACTORY_LIGHT_BUDGET", "FACTORY_OVERNIGHT_BUDGET", "FACTORY
     os.environ.pop(_budget_env, None)
 os.environ.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@localhost",
                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@localhost")
+os.environ["FACTORY_LM_AUTOSTART"] = "0"  # tests use stub/fake LM Studio, never the real LM Studio server
 sys.dont_write_bytecode = True
 sys.path[:0] = [os.path.join(ROOT, "ui"), os.path.join(ROOT, "swarm")]
 
@@ -40,6 +41,7 @@ import sessions  # noqa: E402
 import worker  # noqa: E402
 import workers  # noqa: E402
 import hardware  # noqa: E402
+import lm_studio  # noqa: E402
 import broker  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
@@ -1272,6 +1274,147 @@ class ModelUnload(Base):
         self.assertEqual(ctx.exception.status_code, 500)
 
 
+class LMLifecycle(Base):
+    def setUp(self):
+        super().setUp()
+        self.reachable = False
+        self.loaded = []
+        self.calls = []
+        self.enterContext(mock.patch.object(lm_studio, "ENABLED", True))
+        self.enterContext(mock.patch.object(lm_studio, "IDLE_SECONDS", 300.0))
+        self.enterContext(mock.patch.object(lm_studio, "PARALLEL", 4))
+        self.enterContext(mock.patch.object(lm_studio, "_ensure_watcher"))
+        self.enterContext(mock.patch.object(lm_studio, "_lms_bin", return_value="/fake/lms"))
+        self.enterContext(mock.patch.object(lm_studio, "_server_reachable", side_effect=lambda: self.reachable))
+        self.enterContext(mock.patch.object(lm_studio, "_run", side_effect=self.fake_run))
+        config.USED_MODELS.clear()
+        lm_studio._LAST_ACTIVITY = None
+
+    def fake_run(self, cmd, timeout):
+        self.calls.append(cmd)
+        args = cmd[1:]
+        ok = lambda out="": subprocess.CompletedProcess(cmd, 0, out, "")
+        if args[:2] == ["server", "start"]:
+            self.reachable = True
+            return ok()
+        if args[:2] == ["ps", "--json"]:
+            return ok(json.dumps([{"modelKey": name} for name in self.loaded]))
+        if args[0] == "load":
+            self.loaded.append(args[1])
+            return ok()
+        if args[0] == "unload":
+            if args[1] in self.loaded:
+                self.loaded.remove(args[1])
+                return ok()
+            return subprocess.CompletedProcess(cmd, 1, "", "not loaded")
+        if args[:2] == ["server", "stop"]:
+            self.reachable = False
+            return ok()
+        return subprocess.CompletedProcess(cmd, 2, "", "unexpected")
+
+    def test_cold_prompt_starts_server_and_loads_model(self):
+        res = lm_studio.ensure_model("model-a")
+        self.assertEqual(res, {"enabled": True, "model": "model-a", "started_server": True})
+        self.assertEqual(self.loaded, ["model-a"])
+        self.assertEqual([cmd[1:] for cmd in self.calls], [
+            ["server", "start"],
+            ["ps", "--json"],
+            ["load", "model-a", "--context-length", str(config.CONTEXT_TOKENS), "--parallel", "4"],
+        ])
+        self.assertIn("model-a", config.USED_MODELS)
+        self.assertIsNotNone(lm_studio._LAST_ACTIVITY)
+
+    def test_healthy_loaded_model_is_reused(self):
+        self.reachable = True
+        self.loaded = ["model-a"]
+        res = lm_studio.ensure_model("model-a")
+        self.assertFalse(res["started_server"])
+        self.assertEqual([cmd[1:] for cmd in self.calls], [["ps", "--json"]])
+        self.assertEqual(self.loaded, ["model-a"])
+
+    def test_reachable_server_loads_missing_model_without_restart(self):
+        self.reachable = True
+        self.loaded = ["other"]
+        lm_studio.ensure_model("model-a")
+        self.assertEqual(self.loaded, ["other", "model-a"])
+        self.assertNotIn(["server", "start"], [cmd[1:] for cmd in self.calls])
+
+    def test_missing_lms_cli_and_server_down_is_actionable(self):
+        with mock.patch.object(lm_studio, "_lms_bin", return_value=None):
+            with self.assertRaises(HTTPException) as ctx:
+                lm_studio.ensure_model("model-a")
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertIn("lms", ctx.exception.detail)
+
+    def test_load_failure_reports_engine_error(self):
+        self.reachable = True
+        def fail_load(cmd, timeout):
+            self.calls.append(cmd)
+            if cmd[1] == "ps":
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "Engine protocol startup was aborted")
+        with mock.patch.object(lm_studio, "_run", side_effect=fail_load):
+            with self.assertRaises(HTTPException) as ctx:
+                lm_studio.ensure_model("model-a")
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertIn("Engine protocol startup was aborted", ctx.exception.detail)
+
+    def test_idle_window_unloads_app_model_and_stops_server(self):
+        self.reachable = True
+        self.loaded = ["model-a", "other-app-model"]
+        config.use_model("model-a")
+        lm_studio._LAST_ACTIVITY = 0.0
+        with mock.patch.object(lm_studio, "_work_active", return_value=False):
+            self.assertTrue(lm_studio.check_idle(now=300.0))
+        self.assertEqual(self.loaded, ["other-app-model"])
+        self.assertTrue(self.reachable)
+        self.assertNotIn(["server", "stop"], [cmd[1:] for cmd in self.calls])
+
+    def test_idle_window_stops_server_when_only_app_model_was_loaded(self):
+        self.reachable = True
+        self.loaded = ["model-a"]
+        config.use_model("model-a")
+        lm_studio._LAST_ACTIVITY = 0.0
+        with mock.patch.object(lm_studio, "_work_active", return_value=False):
+            self.assertTrue(lm_studio.check_idle(now=300.0))
+        self.assertEqual(self.loaded, [])
+        self.assertFalse(self.reachable)
+        self.assertIn(["server", "stop"], [cmd[1:] for cmd in self.calls])
+
+    def test_idle_check_waits_for_interval_and_active_work(self):
+        self.reachable = True
+        self.loaded = ["model-a"]
+        config.use_model("model-a")
+        lm_studio._LAST_ACTIVITY = 100.0
+        with mock.patch.object(lm_studio, "_work_active", return_value=False):
+            self.assertFalse(lm_studio.check_idle(now=399.0))
+        self.assertEqual(self.calls, [])
+        with mock.patch.object(lm_studio, "_work_active", return_value=True):
+            self.assertFalse(lm_studio.check_idle(now=999.0))
+        self.assertEqual(lm_studio._LAST_ACTIVITY, 999.0)
+        self.assertEqual(self.calls, [])
+
+    def test_idle_check_does_nothing_before_first_prompt(self):
+        self.reachable = True
+        self.loaded = ["model-a"]
+        with mock.patch.object(lm_studio, "_work_active", return_value=False):
+            self.assertFalse(lm_studio.check_idle(now=10_000.0))
+        self.assertEqual(self.calls, [])
+
+    def test_worker_spawn_ensures_its_model(self):
+        estimate = {"mode": "light", "budget_pct": 40.0, "max_workers": 1, "parallel_slots": 4,
+                    "gpu_util_pct": 0.0, "ram_free_pct": 60.0,
+                    "limits": {"gpu": 1, "ram": 10, "cpu": 4, "env": None}}
+        with mock.patch.object(workers, "lm_studio") as lms, \
+                mock.patch.object(workers, "require_model", return_value="m"), \
+                mock.patch.object(workers.hardware, "estimate_workers", return_value=estimate), \
+                mock.patch.object(workers.pty, "openpty", side_effect=OSError("stop here")):
+            with self.assertRaises(HTTPException) as ctx:
+                workers.start_worker_session("lms-probe", "light", "m", task="t")
+        self.assertEqual(ctx.exception.status_code, 500)
+        lms.ensure_model.assert_called_once_with("m")
+
+
 class ModelList(Base):
     def test_installed_models_can_be_picked(self):
         with FakeLMStudio(installed=[
@@ -1560,6 +1703,11 @@ class Runs(RunBase):
         self.assertIn("light", system.lower())
         self.assertIn("40%", system)
         self.assertIn("1 concurrent", system)
+
+    async def test_start_run_ensures_lm_studio_model_first(self):
+        with mock.patch.object(lm_studio, "ensure_model", return_value={"enabled": False}) as ensure:
+            await self.events(await self.start())
+        ensure.assert_called_once_with(config.DEFAULT_MODEL)
 
     async def test_propose_plan_waits_for_approval_then_continues(self):
         step = {"name": "scout-1", "role": "scout", "task": "map the market"}

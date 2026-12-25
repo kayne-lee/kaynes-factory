@@ -27,9 +27,11 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
   - Light mode: `huihui-qwen3.5-9b-abliterated`
   - Overnight mode (optional): `gpt-oss-20b-abliterated`
 
-  Install the `lms` CLI from LM Studio (usually `~/.lmstudio/bin/lms`) and add it to your `PATH` so idle models can be unloaded. Any other tool-calling model you have installed in LM Studio also shows up in the model list for the Orchestrator. Set `LM_STUDIO_HOST` if LM Studio isn't on its default host/port.
+  Install the `lms` CLI from LM Studio (usually `~/.lmstudio/bin/lms`) and add it to your `PATH` so the app can start/stop LM Studio and unload models. Any other tool-calling model you have installed in LM Studio also shows up in the model list for the Orchestrator. Set `LM_STUDIO_HOST` if LM Studio isn't on its default host/port.
 
-  LM Studio's default JIT-loaded context is 8192 tokens, which is what the Orchestrator and worker budgets assume. For longer chats or larger tasks, load the model with a larger context first, for example `lms load huihui-qwen3.5-9b-abliterated --context-length 32768`, then start the app with a matching `FACTORY_CONTEXT_TOKENS=32768` so compaction budgets scale with it.
+  The app manages LM Studio automatically: when you send a prompt it starts the local server if needed, loads the selected model when it isn't loaded (reusing a healthy server/model), and after all runs and workers finish waits 5 minutes before unloading the models it used and stopping the server when no other models remain loaded. Set `FACTORY_LM_IDLE_SECONDS` (default `300`) to change the idle window, `FACTORY_LM_PARALLEL` (default `4`) for auto-load slots, or `FACTORY_LM_AUTOSTART=0` to manage LM Studio yourself.
+
+  LM Studio's default JIT-loaded context is 8192 tokens, which is what the Orchestrator and worker budgets assume. Auto-load uses `FACTORY_CONTEXT_TOKENS` (default `8192`) as its context length; for longer chats or larger tasks start the app with e.g. `FACTORY_CONTEXT_TOKENS=32768` so both compaction budgets and the auto-loaded model match, or preload with `lms load huihui-qwen3.5-9b-abliterated --context-length 32768`.
 
   The worker estimate scales with LM Studio's `parallel` slots for the loaded model. To allow more concurrent workers, reload the model with a higher slot count, for example `lms load huihui-qwen3.5-9b-abliterated --context-length 8192 --parallel 8`. GPU readings use macOS Apple Silicon `ioreg` with a 20% baseline for normal compositor/browser use; on other platforms or when readings are unavailable, the estimate falls back to RAM/CPU/LM Studio data instead of failing.
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`)

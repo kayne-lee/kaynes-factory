@@ -13,6 +13,7 @@ import threading
 os.environ.pop("FACTORY_WORKSPACE", None)  # never touch a real private vault
 os.environ["FACTORY_LIGHT_BUDGET"] = "100"
 os.environ["FACTORY_OVERNIGHT_BUDGET"] = "100"
+os.environ["FACTORY_LM_AUTOSTART"] = "0"  # scripted fake LM Studio only
 
 import shutil  # noqa: E402
 import tempfile  # noqa: E402

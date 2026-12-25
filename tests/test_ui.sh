@@ -2,6 +2,7 @@
 set -euo pipefail
 unset FACTORY_WORKSPACE  # never run the tests against a real private vault
 export LM_STUDIO_HOST=127.0.0.1:9  # closed port, so the tests never load or unload real models
+export FACTORY_LM_AUTOSTART=0
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SERVER="$REPO_ROOT/ui/server.py"
