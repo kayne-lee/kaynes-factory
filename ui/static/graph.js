@@ -39,7 +39,7 @@
     const rgb = parseHex(hex);
     if (!rgb) return hex;
     const lum = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
-    const mute = (c) => (c * 0.25 + lum * 0.75) * 0.68;
+    const mute = (c) => (c * 0.25 + lum * 0.75) * 0.80;
     return "#" + toHex(mute(rgb.r)) + toHex(mute(rgb.g)) + toHex(mute(rgb.b));
   }
 
@@ -98,6 +98,34 @@
     }
     const px = 8 + Math.sqrt(Math.max(0, degree)) * 3.2;
     return Math.round(Math.max(9, Math.min(24, px)) * 10) / 10;
+  }
+
+  function routeEdge(from, to, obstacles, width) {
+    const bend = Math.max(18, Math.abs(to.y - from.y) * 0.38);
+    const fallbackD = `M ${from.x.toFixed(1)} ${from.y.toFixed(1)} C ${from.x.toFixed(1)} ${(from.y + bend).toFixed(1)}, ${to.x.toFixed(1)} ${(to.y - bend).toFixed(1)}, ${to.x.toFixed(1)} ${to.y.toFixed(1)}`;
+    let fallback = null;
+    for (const dx of [0, 24, -24, 46, -46, 70, -70, 96, -96, 124, -124]) {
+      const cp1 = { x: from.x + dx, y: from.y + bend };
+      const cp2 = { x: to.x + dx, y: to.y - bend };
+      if (cp1.x < 4 || cp1.x > width - 4 || cp2.x < 4 || cp2.x > width - 4) continue;
+      const d = `M ${from.x.toFixed(1)} ${from.y.toFixed(1)} C ${cp1.x.toFixed(1)} ${cp1.y.toFixed(1)}, ${cp2.x.toFixed(1)} ${cp2.y.toFixed(1)}, ${to.x.toFixed(1)} ${to.y.toFixed(1)}`;
+      if (!fallback) fallback = { d, dx };
+      let hit = false;
+      for (let i = 1; i < 24 && !hit; i++) {
+        const t = i / 24;
+        const mt = 1 - t;
+        const px = mt * mt * mt * from.x + 3 * mt * mt * t * cp1.x + 3 * mt * t * t * cp2.x + t * t * t * to.x;
+        const py = mt * mt * mt * from.y + 3 * mt * mt * t * cp1.y + 3 * mt * t * t * cp2.y + t * t * t * to.y;
+        for (const ob of obstacles || []) {
+          const ox = px - ob.x;
+          const oy = py - ob.y;
+          const rr = (ob.r || 7) + 6;
+          if (ox * ox + oy * oy < rr * rr) { hit = true; break; }
+        }
+      }
+      if (!hit) return { d, dx };
+    }
+    return fallback || { d: fallbackD, dx: 0 };
   }
 
   function buildModel(state, session) {
@@ -311,22 +339,29 @@
     svg.setAttribute("focusable", "false");
     inner.appendChild(svg);
 
+    const geom = new Map();
+    for (const node of model.nodes) {
+      const p = pos[node.id];
+      if (!p) continue;
+      const px = dotSize(node, model.edges);
+      geom.set(node.id, { x: p.x + p.w / 2, y: p.y + DOT_Y, r: px / 2, dot: px });
+    }
     for (const edge of (model.edges || [])) {
-      const from = pos[edge.from];
-      const to = pos[edge.to];
+      const from = geom.get(edge.from);
+      const to = geom.get(edge.to);
       const child = byId.get(edge.to);
       if (!from || !to || !child) continue;
-      const x1 = from.x + from.w / 2;
-      const y1 = from.y + DOT_Y;
-      const x2 = to.x + to.w / 2;
-      const y2 = to.y + DOT_Y;
-      const bend = Math.max(18, Math.abs(y2 - y1) * 0.38);
+      const obstacles = [];
+      for (const [id, g] of geom) {
+        if (id !== edge.from && id !== edge.to) obstacles.push({ x: g.x, y: g.y, r: g.r });
+      }
+      const route = routeEdge(from, to, obstacles, W);
       const path = document.createElementNS(SVG_NS, "path");
       path.setAttribute("class", "swarm-edge edge-" + child.status + (isLive(child) ? " edge-live" : " edge-matte"));
       path.dataset.key = "edge:" + edge.to;
-      path.setAttribute("d", `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${(y1 + bend).toFixed(1)}, ${x2.toFixed(1)} ${(y2 - bend).toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`);
+      path.setAttribute("d", route.d);
       path.setAttribute("fill", "none");
-      cssVar(path, "--edge-color", nodeColor(child));
+      cssVar(path, "--edge-color", child.color);
       svg.appendChild(path);
     }
 
@@ -381,7 +416,7 @@
       btn.style.top = p.y + "px";
       btn.style.width = p.w + "px";
       btn.style.minHeight = p.h + "px";
-      const dotPx = dotSize(node, model.edges);
+      const dotPx = (geom.get(node.id) || { dot: dotSize(node, model.edges) }).dot;
       btn.style.paddingTop = Math.max(0, DOT_Y - dotPx / 2) + "px";
       cssVar(btn, "--role-color", nodeColor(node));
       btn.setAttribute("aria-label", `${node.label}: ${node.roleLabel}, ${statusLabel(node.status)}` + (node.model ? `, model ${node.model}` : ""));
@@ -414,7 +449,7 @@
 
   const api = {
     buildModel, layoutGraph, render, statusLabel, roleInfo, matteColor, nodeColor, nodeInk, activityText, tooltipText,
-    dotSize, isLive, NODE_W, NODE_H
+    dotSize, routeEdge, isLive, NODE_W, NODE_H
   };
   if (root) root.SwarmGraph = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

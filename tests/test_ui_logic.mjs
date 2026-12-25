@@ -502,6 +502,11 @@ const tests = {
     assert.equal(root.querySelectorAll(".node-label")[0].textContent, "Orchestrator");
     assert.equal(page.run('window.SwarmGraph.dotSize({ id: "a" }, [{ from: "a", to: "b" }])'), 11.2);
     assert.ok(page.run('window.SwarmGraph.dotSize({ id: "hub" }, [{ from: "hub", to: "a" }, { from: "hub", to: "b" }, { from: "hub", to: "c" }])') > 11.2);
+    const routeDirect = JSON.parse(page.run('JSON.stringify(window.SwarmGraph.routeEdge({ x: 82, y: 60 }, { x: 82, y: 240 }, [], 320))'));
+    const routeDetour = JSON.parse(page.run('JSON.stringify(window.SwarmGraph.routeEdge({ x: 82, y: 60 }, { x: 82, y: 240 }, [{ x: 82, y: 150, r: 7 }], 320))'));
+    assert.equal(routeDirect.dx, 0);
+    assert.notEqual(routeDetour.dx, 0);
+    assert.notEqual(routeDetour.d, routeDirect.d);
     assert.equal(scout.dataset.tone, "neon");
     assert.ok(scout.classList.contains("node-live"));
     assert.equal(creator.dataset.tone, "matte");

@@ -726,7 +726,7 @@ details.thinking-box summary { cursor: pointer; color: var(--ink-3); font-weight
   stroke: var(--edge-color, #64748b);
   stroke-width: 1.1;
   stroke-linecap: round;
-  opacity: 0.28;
+  opacity: 0.32;
   transition: opacity 160ms ease, stroke-width 160ms ease;
 }
 .swarm-edge.edge-live {
@@ -787,17 +787,15 @@ details.thinking-box summary { cursor: pointer; color: var(--ink-3); font-weight
   animation: swarm-pulse 1.6s ease-in-out infinite;
 }
 .swarm-node.node-live .node-label { color: #fff; }
-.swarm-node.node-matte .node-dot { opacity: 0.88; }
 .swarm-node.node-matte:hover .node-dot {
-  opacity: 1;
-  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.12), 0 0 10px var(--role-color, #64748b);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.22);
 }
-.swarm-node.node-waiting .node-dot { border-style: dashed; opacity: 0.8; }
-.swarm-node.node-planned .node-dot { background: transparent; border: 1px dashed var(--role-color, #64748b); box-shadow: none; opacity: 0.8; }
+.swarm-node.node-waiting .node-dot { border-style: dashed; }
+.swarm-node.node-planned .node-dot { background: rgba(11, 12, 21, 0.92); border: 1px dashed var(--role-color, #64748b); box-shadow: none; }
 .swarm-node.node-planned .node-label { color: #8990a6; }
 .swarm-node.node-planned:hover .node-dot { box-shadow: none; }
 .swarm-node.node-planned:hover .node-label { color: #b9bfd0; }
-.swarm-node.node-failed .node-dot { opacity: 0.75; }
+.swarm-node.node-failed .node-dot { opacity: 1; }
 .swarm-node[aria-disabled="true"] { cursor: default; }
 .swarm-node:focus-visible { outline: none; }
 .swarm-node:focus-visible .node-dot { outline: 2px solid #fff; outline-offset: 3px; }
