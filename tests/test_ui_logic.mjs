@@ -493,6 +493,15 @@ const tests = {
     const scout = nodes.find(n => n.dataset.node === "scout-1");
     const creator = nodes.find(n => n.dataset.node === "creator-1");
     const planned = nodes.find(n => n.dataset.node === "plan-1");
+    const root = nodes.find(n => n.dataset.node === "orchestrator");
+    for (const n of [root, scout, creator, planned]) {
+      assert.ok(n.querySelectorAll(".node-dot").length === 1, `${n.dataset.node} renders one dot`);
+      assert.ok(n.querySelectorAll(".node-label").length === 1, `${n.dataset.node} renders one label`);
+    }
+    assert.ok(Number(root.querySelectorAll(".node-dot")[0].dataset.dot) > Number(scout.querySelectorAll(".node-dot")[0].dataset.dot));
+    assert.equal(root.querySelectorAll(".node-label")[0].textContent, "Orchestrator");
+    assert.equal(page.run('window.SwarmGraph.dotSize({ id: "a" }, [{ from: "a", to: "b" }])'), 11.2);
+    assert.ok(page.run('window.SwarmGraph.dotSize({ id: "hub" }, [{ from: "hub", to: "a" }, { from: "hub", to: "b" }, { from: "hub", to: "c" }])') > 11.2);
     assert.equal(scout.dataset.tone, "neon");
     assert.ok(scout.classList.contains("node-live"));
     assert.equal(creator.dataset.tone, "matte");

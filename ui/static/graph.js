@@ -3,10 +3,11 @@
   "use strict";
 
   const FALLBACK_ROLE = { label: "Worker", color: "#94a3b8" };
-  const NODE_W = 116;
-  const NODE_H = 62;
-  const GAP_X = 8;
-  const GAP_Y = 30;
+  const NODE_W = 136;
+  const NODE_H = 58;
+  const GAP_X = 12;
+  const GAP_Y = 26;
+  const DOT_Y = 18;
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   function roleInfo(roles, role) {
@@ -87,6 +88,16 @@
     if (node.model) meta.push(node.model);
     if (node.elapsed) meta.push(`${node.elapsed}s`);
     return `${node.roleLabel} · ${node.label}\n${activity}\n${meta.join(" · ")}`;
+  }
+
+  function dotSize(node, edges) {
+    const id = node && node.id;
+    let degree = 0;
+    for (const e of (edges || [])) {
+      if (e && (e.from === id || e.to === id)) degree += 1;
+    }
+    const px = 8 + Math.sqrt(Math.max(0, degree)) * 3.2;
+    return Math.round(Math.max(9, Math.min(24, px)) * 10) / 10;
   }
 
   function buildModel(state, session) {
@@ -306,10 +317,10 @@
       const child = byId.get(edge.to);
       if (!from || !to || !child) continue;
       const x1 = from.x + from.w / 2;
-      const y1 = from.y + from.h;
+      const y1 = from.y + DOT_Y;
       const x2 = to.x + to.w / 2;
-      const y2 = to.y;
-      const bend = Math.max(16, Math.abs(y2 - y1) * 0.42);
+      const y2 = to.y + DOT_Y;
+      const bend = Math.max(18, Math.abs(y2 - y1) * 0.38);
       const path = document.createElementNS(SVG_NS, "path");
       path.setAttribute("class", "swarm-edge edge-" + child.status + (isLive(child) ? " edge-live" : " edge-matte"));
       path.dataset.key = "edge:" + edge.to;
@@ -370,22 +381,22 @@
       btn.style.top = p.y + "px";
       btn.style.width = p.w + "px";
       btn.style.minHeight = p.h + "px";
+      const dotPx = dotSize(node, model.edges);
+      btn.style.paddingTop = Math.max(0, DOT_Y - dotPx / 2) + "px";
       cssVar(btn, "--role-color", nodeColor(node));
-      cssVar(btn, "--role-ink", nodeInk(node));
       btn.setAttribute("aria-label", `${node.label}: ${node.roleLabel}, ${statusLabel(node.status)}` + (node.model ? `, model ${node.model}` : ""));
       btn.setAttribute("aria-describedby", "swarm-graph-tip");
       if (node.status === "planned") btn.setAttribute("aria-disabled", "true");
 
-      const role = document.createElement("span");
-      role.className = "node-role";
-      role.textContent = node.roleLabel;
+      const dot = document.createElement("span");
+      dot.className = "node-dot";
+      dot.dataset.dot = String(dotPx);
+      dot.style.width = dotPx + "px";
+      dot.style.height = dotPx + "px";
       const name = document.createElement("span");
-      name.className = "node-name";
+      name.className = "node-label";
       name.textContent = node.label;
-      const state = document.createElement("span");
-      state.className = "node-state";
-      state.textContent = statusLabel(node.status);
-      btn.append(role, name, state);
+      btn.append(dot, name);
 
       btn.onmouseenter = () => { hoveredNode = node; refreshTip(); };
       btn.onmouseleave = () => { if (hoveredNode === node) hoveredNode = null; refreshTip(); };
@@ -403,7 +414,7 @@
 
   const api = {
     buildModel, layoutGraph, render, statusLabel, roleInfo, matteColor, nodeColor, nodeInk, activityText, tooltipText,
-    isLive, NODE_W, NODE_H
+    dotSize, isLive, NODE_W, NODE_H
   };
   if (root) root.SwarmGraph = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
