@@ -8,6 +8,11 @@ let activeInsp = "swarm";
 let swarmView = "graph";
 let planDraft = null;
 let planDraftKey = "";
+const INSPECTOR_WIDTH_KEY = "kaynes_factory_inspector_width_v1";
+const INSPECTOR_MIN_WIDTH = 280;
+const INSPECTOR_MAX_WIDTH = 760;
+const INSPECTOR_DEFAULT_WIDTH = 344;
+let inspectorWidth = INSPECTOR_DEFAULT_WIDTH;
 let sessions = [];
 let currentSessionId = null;
 let chatHistory = [];
@@ -1561,7 +1566,90 @@ function closeFileDrawer() {
   hideDrawer("file-drawer");
 }
 
+function clampInspectorWidth(width) {
+  const vw = (typeof window !== "undefined" && window.innerWidth) || 1280;
+  const viewportMax = Math.max(INSPECTOR_MIN_WIDTH, vw - 224 - 6 - 180);
+  const max = Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, viewportMax));
+  const n = Number(width);
+  return Math.round(Math.max(INSPECTOR_MIN_WIDTH, Math.min(max, Number.isFinite(n) ? n : INSPECTOR_DEFAULT_WIDTH)));
+}
+
+function applyInspectorWidth(width, rerender = false) {
+  inspectorWidth = clampInspectorWidth(width);
+  const rootEl = document.documentElement;
+  if (rootEl && rootEl.style) {
+    if (typeof rootEl.style.setProperty === "function") rootEl.style.setProperty("--inspector-width", `${inspectorWidth}px`);
+    else rootEl.style["--inspector-width"] = `${inspectorWidth}px`;
+  }
+  const handle = document.getElementById("inspector-resizer");
+  if (handle) {
+    handle.setAttribute("aria-valuemin", String(INSPECTOR_MIN_WIDTH));
+    handle.setAttribute("aria-valuemax", String(INSPECTOR_MAX_WIDTH));
+    handle.setAttribute("aria-valuenow", String(inspectorWidth));
+    handle.title = `Drag to resize the inspector sidebar (${INSPECTOR_MIN_WIDTH}-${INSPECTOR_MAX_WIDTH}px)`;
+  }
+  if (rerender) {
+    const box = document.getElementById("swarm-graph");
+    if (box && activeInsp === "swarm" && swarmView === "graph") {
+      box.dataSig = "";
+      renderSwarmGraph();
+    }
+  }
+  return inspectorWidth;
+}
+
+function saveInspectorWidth() {
+  try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(inspectorWidth)); } catch {}
+}
+
+function initInspectorResizer() {
+  let saved = null;
+  try { saved = localStorage.getItem(INSPECTOR_WIDTH_KEY); } catch {}
+  applyInspectorWidth(saved ? Number(saved) : INSPECTOR_DEFAULT_WIDTH, false);
+  const handle = document.getElementById("inspector-resizer");
+  if (!handle) return;
+  handle.onpointerdown = (e) => {
+    if (e.button != null && e.button !== 0) return;
+    e.preventDefault?.();
+    const startX = Number(e.clientX) || 0;
+    const startWidth = inspectorWidth;
+    handle.classList.add("dragging");
+    document.body.classList.add("resizing-inspector");
+    const move = (ev) => applyInspectorWidth(startWidth + ((Number(ev.clientX) || 0) - startX), true);
+    const up = () => {
+      handle.classList.remove("dragging");
+      document.body.classList.remove("resizing-inspector");
+      saveInspectorWidth();
+      if (typeof document.removeEventListener === "function") {
+        document.removeEventListener("pointermove", move);
+        document.removeEventListener("pointerup", up);
+        document.removeEventListener("pointercancel", up);
+      }
+    };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", up);
+    document.addEventListener("pointercancel", up);
+  };
+  handle.onkeydown = (e) => {
+    const key = e.key;
+    let next = null;
+    if (key === "ArrowLeft") next = inspectorWidth - 16;
+    else if (key === "ArrowRight") next = inspectorWidth + 16;
+    else if (key === "Home") next = INSPECTOR_MIN_WIDTH;
+    else if (key === "End") next = INSPECTOR_MAX_WIDTH;
+    if (next == null) return;
+    e.preventDefault?.();
+    applyInspectorWidth(next, true);
+    saveInspectorWidth();
+  };
+  handle.ondblclick = () => {
+    applyInspectorWidth(INSPECTOR_DEFAULT_WIDTH, true);
+    saveInspectorWidth();
+  };
+}
+
 // Wire events
+initInspectorResizer();
 document.getElementById("mode-light").onclick = () => setMode("light");
 document.getElementById("mode-overnight").onclick = () => setMode("overnight");
 document.querySelectorAll(".tab[data-insp]").forEach(b => b.onclick = () => switchInsp(b.dataset.insp));

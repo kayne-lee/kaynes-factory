@@ -39,8 +39,41 @@
     const rgb = parseHex(hex);
     if (!rgb) return hex;
     const lum = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
-    const mute = (c) => (c * 0.25 + lum * 0.75) * 0.80;
+    const mute = (c) => (c * 0.55 + lum * 0.45) * 0.82;
     return "#" + toHex(mute(rgb.r)) + toHex(mute(rgb.g)) + toHex(mute(rgb.b));
+  }
+
+  const PALETTE = ["#38bdf8", "#a78bfa", "#fbbf24", "#34d399", "#fb7185", "#e879f9"];
+  const NAME_HINTS = [
+    [/^scout/i, "#38bdf8"],
+    [/^(architect|creator|builder)/i, "#34d399"],
+    [/^(red-team|review|critic|audit)/i, "#fb7185"],
+    [/^plan/i, "#fbbf24"],
+    [/^(analy|deep)/i, "#a78bfa"],
+    [/^synth/i, "#e879f9"],
+  ];
+
+  function hashString(text) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function seeded(text) {
+    return (hashString(String(text)) % 10000) / 10000;
+  }
+
+  // Legacy sessions have no role metadata. Keep them colourful: infer a stable tint from
+  // the worker name prefix, or hash the name into the role palette.
+  function fallbackWorkerColor(name) {
+    const text = String(name || "");
+    for (const [pattern, color] of NAME_HINTS) {
+      if (pattern.test(text)) return color;
+    }
+    return PALETTE[hashString(text) % PALETTE.length];
   }
 
   function isLive(node) {
@@ -333,12 +366,13 @@
       if (c && c.status === "merged") status = "merged";
       else if (c && c.status === "failed" && status !== "running" && status !== "waiting") status = "failed";
       const r = roleInfo(roles, role);
+      const displayColor = (r.role === "general") ? fallbackWorkerColor(name) : r.color;
       nodes.push({
         id: name,
         label: name,
         role: r.role,
         roleLabel: r.roleLabel,
-        color: r.color,
+        color: displayColor,
         status,
         parent: (l && l.parent) || (c && c.parent) || info.parent || "orchestrator",
         model: (l && l.model) || (c && c.model) || info.model || "",
@@ -355,12 +389,13 @@
       for (const step of plan.steps) {
         if (!step || !step.name || names.has(step.name)) continue;
         const r = roleInfo(roles, step.role || "general");
+        const displayColor = (r.role === "general") ? fallbackWorkerColor(step.name) : r.color;
         nodes.push({
           id: step.name,
           label: step.name,
           role: r.role,
           roleLabel: r.roleLabel,
-          color: r.color,
+          color: displayColor,
           status: "planned",
           parent: "orchestrator",
           model: step.model || "",
@@ -411,60 +446,29 @@
 
   function layoutGraph(nodes, width) {
     const W = Math.max(280, Number(width) || 320);
-    const byId = new Map(nodes.map(n => [n.id, n]));
-    const depths = new Map();
-    function depthOf(node) {
-      if (depths.has(node.id)) return depths.get(node.id);
-      let depth = 0;
-      if (!node.isRoot && node.parent && node.parent !== "orchestrator") {
-        depth = 1;
-        let cur = byId.get(node.parent);
-        const seen = new Set([node.id]);
-        while (cur && cur.parent && cur.parent !== "orchestrator" && byId.has(cur.parent) && !seen.has(cur.id)) {
-          seen.add(cur.id);
-          cur = byId.get(cur.parent);
-          depth += 1;
-        }
-      } else if (!node.isRoot) {
-        depth = 1;
-      }
-      depths.set(node.id, depth);
-      return depth;
-    }
-    const layers = new Map();
-    for (const node of nodes) {
-      const d = depthOf(node);
-      if (!layers.has(d)) layers.set(d, []);
-      layers.get(d).push(node);
-    }
+    const count = Math.max(0, nodes.length - 1);
+    const H = Math.max(260, Math.min(620, Math.round(W * (0.82 + Math.min(0.4, count * 0.03)))));
+    const cx = W / 2;
+    const cy = H / 2;
+    const labelW = Math.max(86, Math.min(132, Math.round(W / 2.9)));
+    const maxR = Math.max(48, Math.min(W / 2 - labelW / 2 - 4, H / 2 - DOT_Y - 10));
     const positions = {};
-    const cols = Math.max(1, Math.floor((W - 8) / (NODE_W + GAP_X)));
-    let y = 8;
-    const maxDepth = Math.max(0, ...layers.keys());
-    for (let d = 0; d <= maxDepth; d++) {
-      const layer = (layers.get(d) || []).slice().sort((a, b) => {
-        if (a.isRoot !== b.isRoot) return a.isRoot ? -1 : 1;
-        if (a.parent !== b.parent) return String(a.parent).localeCompare(String(b.parent));
-        return a.label.localeCompare(b.label);
-      });
-      if (!layer.length) continue;
-      if (d === 0) {
-        const root = layer[0];
-        positions[root.id] = { x: Math.round((W - NODE_W) / 2), y, w: NODE_W, h: NODE_H };
-        y += NODE_H + GAP_Y;
-        continue;
-      }
-      for (let i = 0; i < layer.length; i += cols) {
-        const row = layer.slice(i, i + cols);
-        const rowW = row.length * NODE_W + (row.length - 1) * GAP_X;
-        const startX = Math.max(4, Math.round((W - rowW) / 2));
-        row.forEach((node, idx) => {
-          positions[node.id] = { x: startX + idx * (NODE_W + GAP_X), y, w: NODE_W, h: NODE_H };
-        });
-        y += NODE_H + GAP_Y;
-      }
+    const root = nodes.find(n => n.isRoot) || nodes[0];
+    if (root) {
+      positions[root.id] = { x: Math.round(cx - labelW / 2), y: Math.round(cy - DOT_Y), w: labelW, h: NODE_H };
     }
-    return { positions, width: W, height: Math.max(80, y - GAP_Y + 12) };
+    const others = nodes.filter(n => n !== root).slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    const n = others.length;
+    const golden = Math.PI * (3 - Math.sqrt(5));
+    others.forEach((node, i) => {
+      const angle = i * golden + (seeded(node.id + ":angle") - 0.5) * 0.7 - Math.PI / 2;
+      const frac = Math.sqrt((i + 1.2) / (n + 0.8));
+      const radius = Math.max(36, maxR * Math.min(1, frac * (0.9 + seeded(node.id + ":r") * 0.18)));
+      const x = cx + Math.cos(angle) * radius;
+      const y = cy + Math.sin(angle) * radius;
+      positions[node.id] = { x: Math.round(x - labelW / 2), y: Math.round(y - DOT_Y), w: labelW, h: NODE_H };
+    });
+    return { positions, width: W, height: H };
   }
 
   function cssVar(el, name, value) {
@@ -616,7 +620,7 @@
 
   const api = {
     buildModel, layoutGraph, render, statusLabel, roleInfo, matteColor, nodeColor, nodeInk, activityText, tooltipText,
-    dotSize, routeEdge, isLive, NODE_W, NODE_H
+    dotSize, routeEdge, isLive, fallbackWorkerColor, NODE_W, NODE_H
   };
   if (root) root.SwarmGraph = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

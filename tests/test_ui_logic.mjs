@@ -45,8 +45,11 @@ function makePage({ files = {}, chat }) {
   for (const [, id] of html.matchAll(/\sid="([^"]+)"/g)) byId[id] = new El(id);
   byId["file-drawer"].append(byId["file-drawer-close"]);
   byId["agent-drawer"].append(byId["drawer-close"]);
+  const docEl = new El("html");
+  docEl.style.setProperty = (k, v) => { docEl.style[k] = v; };
   document.body = document.activeElement = new El("body");
   Object.assign(document, {
+    documentElement: docEl,
     getElementById: id => { assert.ok(byId[id], `no #${id} in index.html`); return byId[id]; },
     createElement: () => new El(),
     createElementNS: () => {
@@ -419,6 +422,21 @@ const tests = {
     assert.equal(byId["scout-planned"].roleLabel, "Scout");
     assert.ok(model.edges.some(e => e.from === "plan-1" && e.to === "creator-1"));
     assert.ok(!model.nodes.some(n => n.id === "ghost"));
+    assert.equal(page.run('window.SwarmGraph.fallbackWorkerColor("architect-cold")'), "#34d399");
+    assert.equal(page.run('window.SwarmGraph.fallbackWorkerColor("scout-health")'), "#38bdf8");
+    assert.equal(page.run('window.SwarmGraph.fallbackWorkerColor("red-team-saas")'), "#fb7185");
+    assert.notEqual(byId["branch-only"].color, "#94a3b8");
+    const layout1 = JSON.parse(page.run(`JSON.stringify(window.SwarmGraph.layoutGraph(${JSON.stringify(model.nodes)}, 332))`));
+    const layout2 = JSON.parse(page.run(`JSON.stringify(window.SwarmGraph.layoutGraph(${JSON.stringify(model.nodes)}, 332))`));
+    assert.deepEqual(layout1, layout2, "layout is stable across renders");
+    const rootCenter = { x: layout1.positions.orchestrator.x + layout1.positions.orchestrator.w / 2, y: layout1.positions.orchestrator.y + 18 };
+    assert.ok(Math.abs(rootCenter.x - layout1.width / 2) < 2, "orchestrator centered horizontally");
+    const centers = Object.entries(layout1.positions).filter(([id]) => id !== "orchestrator")
+      .map(([, p]) => ({ x: p.x + p.w / 2, y: p.y + 18 }));
+    assert.ok(centers.some(c => c.x < rootCenter.x - 10), "some nodes orbit left of orchestrator");
+    assert.ok(centers.some(c => c.x > rootCenter.x + 10), "some nodes orbit right of orchestrator");
+    assert.ok(centers.some(c => c.y < rootCenter.y - 10), "some nodes orbit above orchestrator");
+    assert.ok(centers.some(c => c.y > rootCenter.y + 10), "some nodes orbit below orchestrator");
     // A stale state.plan from another session must not add planned nodes.
     const stale = JSON.parse(page.run(`JSON.stringify(window.SwarmGraph.buildModel({
       roles: {}, workers: [], live_sessions: [], plan: { status: "proposed", steps: [{ name: "ghost-plan", role: "scout", task: "x" }] }
@@ -469,6 +487,35 @@ const tests = {
     page.$("swarm-view-graph").onclick();
     assert.ok(!page.$("swarm-graph-wrap").classList.contains("hidden"));
     assert.ok(page.$("swarm-list-wrap").classList.contains("hidden"));
+  },
+  async "inspector sidebar resizes with min/max, keyboard and persistence"() {
+    const page = makePage({});
+    await settle();
+    const handle = page.$("inspector-resizer");
+    assert.equal(page.run("inspectorWidth"), 344);
+    assert.equal(page.document.documentElement.style["--inspector-width"], "344px");
+    handle.onkeydown({ key: "ArrowRight", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 360);
+    assert.equal(page.document.documentElement.style["--inspector-width"], "360px");
+    for (let i = 0; i < 60; i++) handle.onkeydown({ key: "ArrowRight", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 760);
+    for (let i = 0; i < 80; i++) handle.onkeydown({ key: "ArrowLeft", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 280);
+    handle.onkeydown({ key: "Home", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 280);
+    handle.onkeydown({ key: "End", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 760);
+    handle.ondblclick();
+    assert.equal(page.run("inspectorWidth"), 344);
+    // pointer drag: resizer follows pointer and clamps at max
+    handle.onpointerdown({ button: 0, clientX: 500, preventDefault() {} });
+    assert.ok(handle.classList.contains("dragging"));
+    page.document.listeners.pointermove.at(-1)({ clientX: 700 });
+    assert.equal(page.run("inspectorWidth"), 544);
+    page.document.listeners.pointermove.at(-1)({ clientX: 5000 });
+    assert.equal(page.run("inspectorWidth"), 760);
+    page.document.listeners.pointerup.at(-1)({});
+    assert.ok(!handle.classList.contains("dragging"));
   },
   async "matte idle nodes, neon running nodes, hover activity and click-to-inspect work"() {
     const page = makePage({});
