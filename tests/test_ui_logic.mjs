@@ -49,6 +49,7 @@ function makePage({ files = {}, chat }) {
   Object.assign(document, {
     getElementById: id => { assert.ok(byId[id], `no #${id} in index.html`); return byId[id]; },
     createElement: () => new El(),
+    createElementNS: () => new El(),
     querySelector: () => ({ content: "token" }),
     querySelectorAll: sel => Object.values(byId).flatMap(e => e.querySelectorAll(sel)),
     addEventListener: (type, fn) => { (document.listeners[type] ||= []).push(fn); }
@@ -432,8 +433,10 @@ const tests = {
     assert.equal(scoutNode.dataset.status, "running");
     assert.equal(scoutNode.dataset.role, "scout");
     assert.ok(scoutNode.classList.contains("node-running"));
+    assert.equal(scoutNode.dataset.tone, "neon");
+    assert.ok(scoutNode.classList.contains("node-live"));
     assert.ok(scoutNode.getAttribute("aria-label").includes("Scout"));
-    assert.ok(inner.children.some(c => c.classList.contains("swarm-edge")));
+    assert.ok(inner.querySelectorAll(".swarm-edge").length > 0);
     scoutNode.onclick();
     assert.equal(page.run("drawerWorker"), "scout-1");
     assert.equal(page.$("agent-drawer").inert, false);
@@ -449,6 +452,68 @@ const tests = {
     page.$("swarm-view-graph").onclick();
     assert.ok(!page.$("swarm-graph-wrap").classList.contains("hidden"));
     assert.ok(page.$("swarm-list-wrap").classList.contains("hidden"));
+  },
+  async "matte idle nodes, neon running nodes, hover activity and click-to-inspect work"() {
+    const page = makePage({});
+    await settle();
+    page.server.roles = {
+      scout: { label: "Scout", color: "#38bdf8", default_mode: "light", can_spawn: [] },
+      creator: { label: "Creator", color: "#34d399", default_mode: "overnight", can_spawn: [] },
+      general: { label: "Worker", color: "#94a3b8", default_mode: "light", can_spawn: [] }
+    };
+    page.server.live = [{
+      name: "scout-1", session_id: "s-1", role: "scout", parent: "orchestrator", status: "running",
+      mode: "light", model: "m-light", elapsed_sec: 12, task: "research the cold chain market",
+      last_event: 'Searching web: "cold chain market size"'
+    }];
+    page.run(`sessions[0].workers = ["scout-1", "creator-1"];
+      sessions[0].completed_workers = [{ name: "creator-1", role: "creator", parent: "orchestrator", status: "merged", model: "m-night", elapsed_sec: 31, summary: "Wrote 4 cold chain concepts" }];
+      sessions[0].worker_meta = { "creator-1": { role: "creator", parent: "orchestrator", model: "m-night" } };`);
+    await page.run("fetchState()");
+    const inner = page.$("swarm-graph").children[0];
+    const nodes = inner.children.filter(c => c.dataset.node);
+    const scout = nodes.find(n => n.dataset.node === "scout-1");
+    const creator = nodes.find(n => n.dataset.node === "creator-1");
+    assert.equal(scout.dataset.tone, "neon");
+    assert.ok(scout.classList.contains("node-live"));
+    assert.equal(creator.dataset.tone, "matte");
+    assert.ok(creator.classList.contains("node-matte"));
+    assert.ok(!creator.classList.contains("node-live"));
+    assert.equal(page.run('window.SwarmGraph.nodeColor({ status: "running", color: "#38bdf8" })'), "#38bdf8");
+    const matte = page.run('window.SwarmGraph.nodeColor({ status: "merged", color: "#38bdf8" })');
+    assert.notEqual(matte, "#38bdf8");
+    assert.match(matte, /^#[0-9a-f]{6}$/);
+    assert.equal(page.run('window.SwarmGraph.activityText({ status: "running", summary: \'Searching web: "xyz"\', task: "map" })'), 'Searching web: "xyz"');
+
+    const tip = inner.querySelectorAll(".swarm-tooltip")[0];
+    assert.ok(tip.classList.contains("hidden"));
+    scout.onmouseenter();
+    assert.ok(!tip.classList.contains("hidden"));
+    assert.ok(tip.textContent.includes("Scout"));
+    assert.ok(tip.textContent.includes('Searching web: "cold chain market size"'));
+    assert.ok(tip.textContent.includes("running"));
+    scout.onmouseleave();
+    assert.ok(tip.classList.contains("hidden"));
+    scout.onfocus();
+    assert.ok(!tip.classList.contains("hidden"));
+    scout.onblur();
+    assert.ok(tip.classList.contains("hidden"));
+    creator.onmouseenter();
+    assert.ok(tip.textContent.includes("Wrote 4 cold chain concepts"));
+    creator.onmouseleave();
+
+    creator.onclick();
+    assert.equal(page.run("drawerWorker"), "creator-1");
+    assert.equal(page.$("agent-drawer").inert, false);
+    assert.ok(page.$("drawer-meta").textContent.includes("Creator"));
+    assert.ok(page.$("drawer-meta").textContent.includes("merged"));
+    page.run("closeAgentDrawer()");
+
+    scout.onclick();
+    assert.equal(page.run("drawerWorker"), "scout-1");
+    assert.equal(page.$("agent-drawer").inert, false);
+    assert.ok(page.$("drawer-meta").textContent.includes("Scout"));
+    assert.ok(page.$("drawer-task").textContent.includes("cold chain market"));
   },
   async "plan panel previews steps, saves edits, approves and rejects"() {
     const page = makePage({});

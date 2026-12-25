@@ -1,12 +1,13 @@
-/* Live swarm graph: model builder, deterministic layered layout, and DOM renderer. */
+/* Live swarm graph: model builder, deterministic layered layout, and Obsidian-style renderer. */
 (function (root) {
   "use strict";
 
   const FALLBACK_ROLE = { label: "Worker", color: "#94a3b8" };
-  const NODE_W = 112;
-  const NODE_H = 60;
+  const NODE_W = 116;
+  const NODE_H = 62;
   const GAP_X = 8;
-  const GAP_Y = 26;
+  const GAP_Y = 30;
+  const SVG_NS = "http://www.w3.org/2000/svg";
 
   function roleInfo(roles, role) {
     const key = role || "general";
@@ -20,6 +21,60 @@
 
   function statusLabel(status) {
     return status || "idle";
+  }
+
+  function parseHex(hex) {
+    let h = String(hex || "").trim();
+    if (!/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(h)) return null;
+    if (h.length === 4) h = "#" + h[1] + h[1] + h[2] + h[2] + h[3] + h[3];
+    return { r: parseInt(h.slice(1, 3), 16), g: parseInt(h.slice(3, 5), 16), b: parseInt(h.slice(5, 7), 16) };
+  }
+
+  function toHex(n) {
+    return Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+  }
+
+  function matteColor(hex) {
+    const rgb = parseHex(hex);
+    if (!rgb) return hex;
+    const lum = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
+    const mute = (c) => (c * 0.25 + lum * 0.75) * 0.68;
+    return "#" + toHex(mute(rgb.r)) + toHex(mute(rgb.g)) + toHex(mute(rgb.b));
+  }
+
+  function isLive(node) {
+    return Boolean(node && node.status === "running");
+  }
+
+  function nodeColor(node) {
+    if (!node) return FALLBACK_ROLE.color;
+    return isLive(node) ? node.color : matteColor(node.color);
+  }
+
+  function activityText(node) {
+    if (!node) return "";
+    if (node.isRoot) return isLive(node) ? "Coordinating the swarm" : "Idle, waiting for a goal";
+    const task = String(node.task || "").replace(/\s+/g, " ").trim();
+    const summary = String(node.summary || "").replace(/\s+/g, " ").trim();
+    if (node.status === "planned") return task ? `Planned: ${task}` : "Planned step";
+    if (node.status === "waiting") return summary || "Waiting on helpers";
+    if (node.status === "running") {
+      if (summary) return summary;
+      return task ? `Working on: ${task}` : "Working";
+    }
+    if (node.status === "failed") return summary || "Exited with an error";
+    if (summary) return summary;
+    if (task) return task;
+    return statusLabel(node.status);
+  }
+
+  function tooltipText(node) {
+    if (!node) return "";
+    const activity = activityText(node);
+    const meta = [statusLabel(node.status)];
+    if (node.model) meta.push(node.model);
+    if (node.elapsed) meta.push(`${node.elapsed}s`);
+    return `${node.roleLabel} · ${node.label}\n${activity}\n${meta.join(" · ")}`;
   }
 
   function buildModel(state, session) {
@@ -210,11 +265,11 @@
     if (!model || !model.hasWorkers) {
       const p = document.createElement("div");
       p.className = "swarm-empty";
-      p.textContent = "Subagents spawned by this Orchestrator session appear here as a live tree.";
+      p.textContent = "Subagents spawned by this Orchestrator session appear here as a live graph.";
       container.appendChild(p);
       return;
     }
-    const width = container.clientWidth || 320;
+    const width = Math.max(260, (container.clientWidth || 340) - 8);
     const layout = layoutGraph(model.nodes, width);
     const pos = layout.positions;
     const inner = document.createElement("div");
@@ -223,6 +278,15 @@
     inner.style.height = layout.height + "px";
 
     const byId = new Map(model.nodes.map(n => [n.id, n]));
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "swarm-edges");
+    svg.setAttribute("width", String(width));
+    svg.setAttribute("height", String(layout.height));
+    svg.setAttribute("viewBox", `0 0 ${width} ${layout.height}`);
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    inner.appendChild(svg);
+
     for (const edge of (model.edges || [])) {
       const from = pos[edge.from];
       const to = pos[edge.to];
@@ -232,42 +296,57 @@
       const y1 = from.y + from.h;
       const x2 = to.x + to.w / 2;
       const y2 = to.y;
-      const dx = x2 - x1;
-      const dy = y2 - y1;
-      const length = Math.sqrt(dx * dx + dy * dy);
-      const angle = Math.atan2(dy, dx) * 180 / Math.PI;
-      const line = document.createElement("div");
-      line.className = "swarm-edge edge-" + child.status;
-      line.dataset.key = "edge:" + edge.to;
-      line.style.position = "absolute";
-      line.style.left = x1 + "px";
-      line.style.top = y1 + "px";
-      line.style.width = length + "px";
-      line.style.transform = "rotate(" + angle.toFixed(2) + "deg)";
-      line.style.transformOrigin = "0 0";
-      cssVar(line, "--edge-color", child.color);
-      inner.appendChild(line);
+      const bend = Math.max(16, Math.abs(y2 - y1) * 0.42);
+      const path = document.createElementNS(SVG_NS, "path");
+      path.className = "swarm-edge edge-" + child.status + (isLive(child) ? " edge-live" : " edge-matte");
+      path.dataset.key = "edge:" + edge.to;
+      path.setAttribute("d", `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${(y1 + bend).toFixed(1)}, ${x2.toFixed(1)} ${(y2 - bend).toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`);
+      path.setAttribute("fill", "none");
+      cssVar(path, "--edge-color", nodeColor(child));
+      svg.appendChild(path);
     }
+
+    const tip = document.createElement("div");
+    tip.className = "swarm-tooltip hidden";
+    tip.id = "swarm-graph-tip";
+    tip.setAttribute("role", "tooltip");
+
+    const showTip = (node, p) => {
+      const tipW = Math.min(236, Math.max(186, width - 12));
+      tip.textContent = tooltipText(node);
+      tip.style.width = tipW + "px";
+      let left = Math.round(p.x + p.w / 2 - tipW / 2);
+      left = Math.max(6, Math.min(width - tipW - 6, left));
+      let top = p.y + p.h + 8;
+      if (top + 92 > layout.height) top = Math.max(6, p.y - 92);
+      tip.style.left = left + "px";
+      tip.style.top = top + "px";
+      tip.classList.remove("hidden");
+    };
+    const hideTip = () => tip.classList.add("hidden");
 
     for (const node of model.nodes) {
       const p = pos[node.id];
       if (!p) continue;
+      const live = isLive(node);
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "swarm-node node-" + node.status + (node.isRoot ? " node-root" : "");
+      btn.className = "swarm-node node-" + node.status + (node.isRoot ? " node-root" : "") + (live ? " node-live" : " node-matte");
       btn.dataset.key = "graph:" + node.id;
       btn.dataset.node = node.id;
       btn.dataset.status = node.status;
       btn.dataset.role = node.role;
+      btn.dataset.tone = live ? "neon" : "matte";
+      btn.dataset.activity = activityText(node);
       btn.style.position = "absolute";
       btn.style.left = p.x + "px";
       btn.style.top = p.y + "px";
       btn.style.width = p.w + "px";
       btn.style.minHeight = p.h + "px";
-      cssVar(btn, "--role-color", node.color);
-      const label = `${node.label}: ${node.roleLabel}, ${statusLabel(node.status)}` + (node.model ? `, model ${node.model}` : "");
-      btn.title = label + (node.task ? `\n${node.task}` : "") + (node.summary && !node.isRoot ? `\n${node.summary}` : "");
-      btn.setAttribute("aria-label", label);
+      cssVar(btn, "--role-color", nodeColor(node));
+      btn.title = tooltipText(node);
+      btn.setAttribute("aria-label", `${node.label}: ${node.roleLabel}, ${statusLabel(node.status)}` + (node.model ? `, model ${node.model}` : ""));
+      btn.setAttribute("aria-describedby", "swarm-graph-tip");
 
       const role = document.createElement("span");
       role.className = "node-role";
@@ -279,6 +358,12 @@
       state.className = "node-state";
       state.textContent = statusLabel(node.status);
       btn.append(role, name, state);
+
+      btn.onmouseenter = () => showTip(node, p);
+      btn.onmouseleave = hideTip;
+      btn.onfocus = () => showTip(node, p);
+      btn.onblur = hideTip;
+
       if (!node.isRoot && node.status !== "planned" && typeof options.onOpen === "function") {
         btn.onclick = () => options.onOpen(node.id);
       } else if (node.status === "planned") {
@@ -286,10 +371,14 @@
       }
       inner.appendChild(btn);
     }
+    inner.appendChild(tip);
     container.appendChild(inner);
   }
 
-  const api = { buildModel, layoutGraph, render, statusLabel, roleInfo, NODE_W, NODE_H };
+  const api = {
+    buildModel, layoutGraph, render, statusLabel, roleInfo, matteColor, nodeColor, activityText, tooltipText,
+    isLive, NODE_W, NODE_H
+  };
   if (root) root.SwarmGraph = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : (typeof globalThis !== "undefined" ? globalThis : this));
