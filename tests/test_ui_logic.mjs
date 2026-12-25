@@ -531,12 +531,17 @@ const tests = {
     await settle();
     assert.equal(savedPage.run("inspectorWidth"), 520);
     assert.equal(savedPage.document.documentElement.style["--inspector-width"], "520px");
-    savedPage.run("applyInspectorWidth(760, false)");
+    savedPage.run("setInspectorPreferredWidth(760, false)");
+    assert.equal(savedPage.storage.get("kaynes_factory_inspector_width_v1"), "760");
     savedPage.window.innerWidth = 981;
     savedPage.windowListeners.resize.forEach(fn => fn());
     assert.equal(savedPage.run("inspectorWidth"), 571);
-    assert.equal(savedPage.storage.get("kaynes_factory_inspector_width_v1"), "571");
+    assert.equal(savedPage.storage.get("kaynes_factory_inspector_width_v1"), "760");
     assert.equal(savedPage.$("inspector-resizer").getAttribute("aria-valuemax"), "571");
+    assert.ok(savedPage.$("inspector-resizer").title.includes("280-571px"));
+    savedPage.window.innerWidth = 1280;
+    savedPage.windowListeners.resize.forEach(fn => fn());
+    assert.equal(savedPage.run("inspectorWidth"), 760, "preferred width restored when viewport grows again");
   },
   async "circular layout avoids overlaps and routes every edge"() {
     const page = makePage({});

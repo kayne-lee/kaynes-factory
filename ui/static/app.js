@@ -13,6 +13,8 @@ const INSPECTOR_MIN_WIDTH = 280;
 const INSPECTOR_MAX_WIDTH = 760;
 const INSPECTOR_DEFAULT_WIDTH = 344;
 let inspectorWidth = INSPECTOR_DEFAULT_WIDTH;
+let inspectorPreferredWidth = INSPECTOR_DEFAULT_WIDTH;
+let inspectorRenderRaf = null;
 let sessions = [];
 let currentSessionId = null;
 let chatHistory = [];
@@ -1585,6 +1587,23 @@ function clampInspectorWidth(width) {
   return Math.round(Math.max(INSPECTOR_MIN_WIDTH, Math.min(max, Number.isFinite(n) ? n : INSPECTOR_DEFAULT_WIDTH)));
 }
 
+function scheduleInspectorGraphRender() {
+  const run = () => {
+    inspectorRenderRaf = null;
+    const box = document.getElementById("swarm-graph");
+    if (box && activeInsp === "swarm" && swarmView === "graph") {
+      box.dataSig = "";
+      renderSwarmGraph();
+    }
+  };
+  if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+    if (inspectorRenderRaf !== null) return;
+    inspectorRenderRaf = window.requestAnimationFrame(run);
+  } else {
+    run();
+  }
+}
+
 function applyInspectorWidth(width, rerender = false) {
   inspectorWidth = clampInspectorWidth(width);
   const rootEl = document.documentElement;
@@ -1597,26 +1616,30 @@ function applyInspectorWidth(width, rerender = false) {
     handle.setAttribute("aria-valuemin", String(INSPECTOR_MIN_WIDTH));
     handle.setAttribute("aria-valuemax", String(inspectorMaxWidth()));
     handle.setAttribute("aria-valuenow", String(inspectorWidth));
-    handle.title = `Drag to resize the inspector sidebar (${INSPECTOR_MIN_WIDTH}-${INSPECTOR_MAX_WIDTH}px)`;
+    handle.title = `Drag to resize the inspector sidebar (${INSPECTOR_MIN_WIDTH}-${inspectorMaxWidth()}px)`;
   }
-  if (rerender) {
-    const box = document.getElementById("swarm-graph");
-    if (box && activeInsp === "swarm" && swarmView === "graph") {
-      box.dataSig = "";
-      renderSwarmGraph();
-    }
-  }
+  if (rerender) scheduleInspectorGraphRender();
   return inspectorWidth;
 }
 
 function saveInspectorWidth() {
-  try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(inspectorWidth)); } catch {}
+  try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(inspectorPreferredWidth)); } catch {}
+}
+
+function setInspectorPreferredWidth(width, rerender = true) {
+  const n = Number(width);
+  inspectorPreferredWidth = Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, Number.isFinite(n) ? n : INSPECTOR_DEFAULT_WIDTH));
+  applyInspectorWidth(inspectorPreferredWidth, rerender);
+  saveInspectorWidth();
 }
 
 function initInspectorResizer() {
   let saved = null;
   try { saved = localStorage.getItem(INSPECTOR_WIDTH_KEY); } catch {}
-  applyInspectorWidth(saved ? Number(saved) : INSPECTOR_DEFAULT_WIDTH, false);
+  if (saved != null && Number.isFinite(Number(saved))) {
+    inspectorPreferredWidth = Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, Number(saved)));
+  }
+  applyInspectorWidth(inspectorPreferredWidth, false);
   const handle = document.getElementById("inspector-resizer");
   if (!handle) return;
   handle.onpointerdown = (e) => {
@@ -1630,6 +1653,7 @@ function initInspectorResizer() {
     const up = () => {
       handle.classList.remove("dragging");
       document.body.classList.remove("resizing-inspector");
+      inspectorPreferredWidth = inspectorWidth;
       saveInspectorWidth();
       if (typeof document.removeEventListener === "function") {
         document.removeEventListener("pointermove", move);
@@ -1643,20 +1667,14 @@ function initInspectorResizer() {
   };
   handle.onkeydown = (e) => {
     const key = e.key;
-    let next = null;
-    if (key === "ArrowLeft") next = inspectorWidth - 16;
-    else if (key === "ArrowRight") next = inspectorWidth + 16;
-    else if (key === "Home") next = INSPECTOR_MIN_WIDTH;
-    else if (key === "End") next = INSPECTOR_MAX_WIDTH;
-    if (next == null) return;
+    if (key === "ArrowLeft") setInspectorPreferredWidth(inspectorWidth - 16);
+    else if (key === "ArrowRight") setInspectorPreferredWidth(inspectorWidth + 16);
+    else if (key === "Home") setInspectorPreferredWidth(INSPECTOR_MIN_WIDTH);
+    else if (key === "End") setInspectorPreferredWidth(INSPECTOR_MAX_WIDTH);
+    else return;
     e.preventDefault?.();
-    applyInspectorWidth(next, true);
-    saveInspectorWidth();
   };
-  handle.ondblclick = () => {
-    applyInspectorWidth(INSPECTOR_DEFAULT_WIDTH, true);
-    saveInspectorWidth();
-  };
+  handle.ondblclick = () => setInspectorPreferredWidth(INSPECTOR_DEFAULT_WIDTH);
 }
 
 // Wire events
@@ -1819,9 +1837,7 @@ function pollTick() {
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) fetchState(); });
 if (window.addEventListener) window.addEventListener("resize", () => {
-  const before = inspectorWidth;
-  applyInspectorWidth(inspectorWidth, false);
-  if (inspectorWidth !== before) saveInspectorWidth();
+  applyInspectorWidth(inspectorPreferredWidth, false);
   const box = document.getElementById("swarm-graph");
   if (box) { box.dataSig = ""; renderSwarmGraph(); }
 });

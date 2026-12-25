@@ -241,78 +241,100 @@
 
   function gridRoute(from, to, obstacles, width, height, ignoreIds) {
     const H = height || Math.max(140, to.y + 80, from.y + 80);
-    const xsSet = new Set([from.x, to.x, 4, width - 4]);
-    for (let x = 4; x <= width - 4; x += 8) xsSet.add(x);
+    const cols = Math.min(48, Math.max(2, Math.ceil((width - 8) / 7) + 1));
+    const rows = Math.min(90, Math.max(2, Math.ceil((H - 8) / 7) + 1));
+    const xs = Array.from({ length: cols }, (_, i) => 4 + ((width - 8) * i) / (cols - 1));
+    const ys = Array.from({ length: rows }, (_, i) => 4 + ((H - 8) * i) / (rows - 1));
+    const cell = 24;
+    const buckets = new Map();
+    const put = (ix, iy, ob) => {
+      const k = ix + "," + iy;
+      const list = buckets.get(k);
+      if (list) list.push(ob);
+      else buckets.set(k, [ob]);
+    };
     for (const ob of obstacles || []) {
-      if (ob.kind === "rect") { xsSet.add(ob.x - 5); xsSet.add(ob.x + ob.w + 5); }
-      else { const r = (ob.r || 7) + 7; xsSet.add(ob.x - r); xsSet.add(ob.x + r); }
+      if (ob.id && ignoreIds.has(ob.id)) continue;
+      let x0, y0, x1, y1;
+      if (ob.kind === "rect") {
+        x0 = ob.x - 3; y0 = ob.y - 7; x1 = ob.x + ob.w + 3; y1 = ob.y + ob.h + 7;
+      } else {
+        const r = (ob.r || 7) + 5;
+        x0 = ob.x - r; y0 = ob.y - r; x1 = ob.x + r; y1 = ob.y + r;
+      }
+      for (let ix = Math.floor(x0 / cell); ix <= Math.floor(x1 / cell); ix++) {
+        for (let iy = Math.floor(y0 / cell); iy <= Math.floor(y1 / cell); iy++) put(ix, iy, ob);
+      }
     }
-    const ysSet = new Set([from.y, to.y, 4, H - 4]);
-    for (const ob of obstacles || []) {
-      if (ob.kind === "rect") { ysSet.add(ob.y - 9); ysSet.add(ob.y + ob.h + 9); }
+    const pointBlocked = (px, py) => {
+      const list = buckets.get(Math.floor(px / cell) + "," + Math.floor(py / cell));
+      if (!list) return false;
+      for (const ob of list) {
+        if (pointHitsObstacle(px, py, ob, null)) return true;
+      }
+      return false;
+    };
+    const blocked = new Uint8Array(cols * rows);
+    for (let yi = 0; yi < rows; yi++) {
+      for (let xi = 0; xi < cols; xi++) {
+        if (pointBlocked(xs[xi], ys[yi])) blocked[yi * cols + xi] = 1;
+      }
     }
-    const circles = (obstacles || []).filter(o => o.kind !== "rect").map(o => o.y).sort((a, b) => a - b);
-    const rowYs = [];
-    for (const y of circles) {
-      if (!rowYs.length || y - rowYs[rowYs.length - 1] > 24) rowYs.push(y);
-    }
-    for (let i = 0; i + 1 < rowYs.length; i++) {
-      const gapY = (rowYs[i] + rowYs[i + 1]) / 2;
-      if (gapY > 4 && gapY < H - 4) ysSet.add(gapY);
-    }
-    const xs = [...xsSet].filter(x => x >= 3 && x <= width - 3).sort((a, b) => a - b);
-    const ys = [...ysSet].filter(y => y >= 3 && y <= H - 3).sort((a, b) => a - b);
-    const nx = xs.length;
-    const ny = ys.length;
-    const key = (xi, yi) => xi * ny + yi;
-    const nearest = (arr, value) => {
-      let best = 0;
+    const nearestOpen = (px, py) => {
+      let best = -1;
       let bestD = Infinity;
-      for (let i = 0; i < arr.length; i++) {
-        const d = Math.abs(arr[i] - value);
-        if (d < bestD) { bestD = d; best = i; }
+      for (let yi = 0; yi < rows; yi++) {
+        for (let xi = 0; xi < cols; xi++) {
+          const k = yi * cols + xi;
+          if (blocked[k]) continue;
+          const dx = xs[xi] - px;
+          const dy = ys[yi] - py;
+          const d = dx * dx + dy * dy;
+          if (d < bestD) { bestD = d; best = k; }
+        }
       }
       return best;
     };
-    const start = { xi: nearest(xs, from.x), yi: nearest(ys, from.y) };
-    const goal = { xi: nearest(xs, to.x), yi: nearest(ys, to.y) };
-    const startKey = key(start.xi, start.yi);
-    const goalKey = key(goal.xi, goal.yi);
-    const prev = new Map([[startKey, null]]);
-    const queue = [startKey];
-    let qi = 0;
-    let found = false;
-    while (qi < queue.length && !found) {
-      const k = queue[qi++];
-      if (k === goalKey) { found = true; break; }
-      const xi = Math.floor(k / ny);
-      const yi = k % ny;
+    const startKey = nearestOpen(from.x, from.y);
+    const goalKey = nearestOpen(to.x, to.y);
+    if (startKey < 0 || goalKey < 0) return "";
+    const prev = new Int32Array(cols * rows).fill(-1);
+    const queue = new Int32Array(cols * rows);
+    let head = 0;
+    let tail = 0;
+    prev[startKey] = startKey;
+    queue[tail++] = startKey;
+    while (head < tail && prev[goalKey] === -1) {
+      const k = queue[head++];
+      const xi = k % cols;
+      const yi = Math.floor(k / cols);
       const cx = xs[xi];
       const cy = ys[yi];
       const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
       for (const [dx, dy] of dirs) {
         const nx2 = xi + dx;
         const ny2 = yi + dy;
-        if (nx2 < 0 || nx2 >= nx || ny2 < 0 || ny2 >= ny) continue;
-        const nk = key(nx2, ny2);
-        if (prev.has(nk)) continue;
-        if (!segmentClear(cx, cy, xs[nx2], ys[ny2], obstacles, ignoreIds)) continue;
-        prev.set(nk, k);
-        if (nk === goalKey) { found = true; break; }
-        queue.push(nk);
+        if (nx2 < 0 || nx2 >= cols || ny2 < 0 || ny2 >= rows) continue;
+        const nk = ny2 * cols + nx2;
+        if (prev[nk] !== -1 || blocked[nk]) continue;
+        const mx = (cx + xs[nx2]) / 2;
+        const my = (cy + ys[ny2]) / 2;
+        if (pointBlocked(mx, my)) continue;
+        prev[nk] = k;
+        if (nk === goalKey) break;
+        queue[tail++] = nk;
       }
     }
-    if (!prev.has(goalKey)) return "";
+    if (prev[goalKey] === -1) return "";
     const pts = [];
     let cur = goalKey;
-    while (cur !== null && cur !== undefined) {
-      const xi = Math.floor(cur / ny);
-      const yi = cur % ny;
-      pts.push({ x: xs[xi], y: ys[yi] });
-      cur = prev.get(cur);
+    while (cur !== startKey) {
+      pts.push({ x: xs[cur % cols], y: ys[Math.floor(cur / cols)] });
+      cur = prev[cur];
     }
+    pts.push({ x: xs[startKey % cols], y: ys[Math.floor(startKey / cols)] });
     pts.reverse();
-    return roundedOrthoPath(pts);
+    return roundedOrthoPath([{ x: from.x, y: from.y }, ...pts, { x: to.x, y: to.y }]);
   }
 
   function routeEdge(from, to, obstacles, width, height, fromId, toId) {
