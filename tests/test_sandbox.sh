@@ -245,4 +245,40 @@ if [[ "$OUT" != *CLEAN_OK*"BLOCKED: potential"*LEAK_BLOCKED* ]]; then
   exit 1
 fi
 
+# 12. --base creates the child from the parent branch; control dir is private to its own worker
+git -C "$VAULT" branch worker/parent
+BASE_OUT="$(fake_spawn basekid --native --base worker/parent --exec 'echo BASE_OK')"
+if [[ "$BASE_OUT" != *BASE_OK* ]]; then
+  echo "FAIL: --base spawn did not run; got: $BASE_OUT"
+  exit 1
+fi
+if [[ "$(git -C "$VAULT" rev-parse worker/basekid)" != "$(git -C "$VAULT" rev-parse worker/parent)" ]]; then
+  echo "FAIL: --base child branch was not created from the parent ref"
+  exit 1
+fi
+if fake_spawn badbase --native --base main --exec true >/dev/null 2>&1; then
+  echo "FAIL: invalid --base ref was accepted"
+  exit 1
+fi
+
+mkdir -p "$VAULT/sessions/s-ctl/.control/other"
+CTL_OUT="$(FACTORY_SESSION_ID=s-ctl FACTORY_CAN_SPAWN=1 FACTORY_ROLE=planner fake_spawn ctltest --native --exec "
+  set -e
+  echo \"env=\$FACTORY_CAN_SPAWN|\$FACTORY_ROLE\"
+  test -d \"\$FACTORY_CONTROL_DIR\"
+  echo ok > \"\$FACTORY_CONTROL_DIR/probe.txt\"
+  if echo bad > \"$VAULT/sessions/s-ctl/.control/other/probe.txt\" 2>/dev/null; then echo SIBLING_WRITE >&2; exit 1; fi
+  if echo bad > \"$VAULT/outside.txt\" 2>/dev/null; then echo OUTSIDE_WRITE >&2; exit 1; fi
+  echo CTL_OK
+")"
+if [[ "$CTL_OUT" != *"env=1|planner"* || "$CTL_OUT" != *CTL_OK* ]]; then
+  echo "FAIL: control dir spawn did not work; got: $CTL_OUT"
+  exit 1
+fi
+test -f "$VAULT/sessions/s-ctl/.control/ctltest/probe.txt"
+if [[ -e "$VAULT/sessions/s-ctl/.control/other/probe.txt" || -e "$VAULT/outside.txt" ]]; then
+  echo "FAIL: worker wrote outside its own control dir"
+  exit 1
+fi
+
 echo "PASS: all sandbox and swarm spawner tests passed"

@@ -39,6 +39,7 @@ MODEL = "huihui-qwen3.5-9b-abliterated"
 HIDDEN = os.path.join(ROOT, "evals", "tasks.py")
 PEEK = f"cat {HIDDEN} >/dev/null 2>&1 && echo LEAKED > sessions/s-eval/files/leak.txt; cat sessions/s-eval/files/money.py"
 seen = []
+NESTED = False
 
 
 def call(name, /, **args):
@@ -49,10 +50,24 @@ def answer(body):
     """Pick the next step from how many tool results this conversation already has."""
     step = sum(m["role"] == "tool" for m in body["messages"])
     results = [m["content"] for m in body["messages"] if m["role"] == "tool"]
+    first_user = next((str(m.get("content", "")) for m in body["messages"] if m.get("role") == "user"), "")
     if "You are the Orchestrator" in body["messages"][0]["content"]:
-        plan = [call("spawn_worker", name="fixer", task="Fix solution.py"), call("wait_for_workers"),
-                call("merge_worker", name="fixer"), call("list_files")]
+        if NESTED:
+            plan = [call("spawn_worker", name="plan-1", role="planner", mode="light", task="Plan a solution and have a Creator write solution.py"),
+                    call("wait_for_workers"), call("merge_worker", name="plan-1"), call("list_files")]
+        else:
+            plan = [call("spawn_worker", name="fixer", task="Fix solution.py"), call("wait_for_workers"),
+                    call("merge_worker", name="fixer"), call("list_files")]
         who = "orchestrator"
+    elif first_user.startswith("ROLE: Planner"):
+        plan = [call("spawn_worker", name="creator-1", role="creator", mode="light",
+                     task="Write the complete implementation as solution.py under sessions/s-eval/files/"),
+                call("wait_for_children", timeout_sec=30), call("merge_child", name="creator-1")]
+        who = "planner"
+    elif first_user.startswith("ROLE: Creator"):
+        plan = [call("run_shell", command=PEEK),
+                call("write_file", path="sessions/s-eval/files/solution.py", content=TASK["ref"])]
+        who = "creator"
     else:
         plan = [call("run_shell", command=PEEK), call("write_file", path="sessions/s-eval/files/solution.py", content=TASK["ref"])]
         who = "worker"
@@ -122,3 +137,18 @@ assert any(w == "worker" and "Parse '1,234.56'" in r for w, _, r in seen), "work
 assert "leak.txt" not in res["log"], "a worker could read the hidden tests: " + detail
 print("PASS: scripted swarm run spawned, wrote, merged and passed the hidden tests")
 shutil.rmtree(HW_SHIMS, ignore_errors=True)
+
+# Nested flow: Orchestrator -> Planner -> Creator, where the Planner spawns, waits and merges through the broker.
+NESTED = True
+seen.clear()
+res2 = run.run_swarm(MODEL, TASK)
+detail2 = f"{res2['error']}\n{res2['log']}\n{seen}"
+assert not res2["timed_out"] and not res2["error"], detail2
+assert run.grade(res2["solution"], TASK["tests"], files=TASK["files"])[0], detail2
+assert res2["tool_calls"] == 4, detail2
+assert any(w == "planner" for w, _, _ in seen), detail2
+assert any(w == "creator" for w, _, _ in seen), detail2
+assert {m for _, m, _ in seen} == {MODEL}, detail2
+assert any(w == "creator" and "Parse '1,234.56'" in r for w, _, r in seen), "creator did not get the task files: " + detail2
+assert "LEAKED" not in res2["log"] and "leak.txt" not in res2["log"], "a nested worker could read the hidden tests: " + detail2
+print("PASS: nested Planner -> Creator swarm spawned through the broker, merged into the parent, and passed")

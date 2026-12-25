@@ -333,11 +333,8 @@ async def stop_worker(request: Request):
     worker = body.get("worker")
     if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
-    with wk.SESSIONS_LOCK:
-        session = wk.SESSIONS.get(worker)
-    if session is None:
+    if not await asyncio.to_thread(wk.stop_worker, worker):
         raise HTTPException(status_code=404, detail=f"No live session for '{worker}'")
-    await asyncio.to_thread(session.stop)
     return {"message": f"Stopped worker '{worker}'"}
 
 
@@ -366,8 +363,8 @@ async def cleanup_worker(request: Request):
 
     with wk.SESSIONS_LOCK:
         session = wk.SESSIONS.get(worker)
-    if session is not None and session.status == "running":
-        await asyncio.to_thread(session.stop)
+    if session is not None and session.status in ("running", "waiting"):
+        await asyncio.to_thread(wk.stop_worker, worker)
 
     cmd = [os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), worker]
     if force:
@@ -382,6 +379,8 @@ async def cleanup_worker(request: Request):
     run_git("branch", "-d", f"worker/{worker}")
     with wk.SESSIONS_LOCK:
         wk.SESSIONS.pop(worker, None)
+    if session is not None and session.session_id:
+        wk.cleanup_worker_control(session.session_id, worker)
     return {"message": res.stdout.strip()}
 
 

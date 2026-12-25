@@ -32,6 +32,8 @@ def lm_studio_url(host: str) -> str:
 LM_STUDIO_CHAT_URL = lm_studio_url(os.environ.get("LM_STUDIO_HOST", "")) + "/v1/chat/completions"
 WORKTREE_ROOT = os.path.realpath(os.getcwd())
 BOARD_PATH = os.environ.get("FACTORY_BOARD", "")
+CONTROL_DIR = os.environ.get("FACTORY_CONTROL_DIR", "")
+CAN_SPAWN = os.environ.get("FACTORY_CAN_SPAWN", "0") == "1"
 WORKER_NAME = os.environ.get("FACTORY_WORKER", "worker")
 SESSION_ID = os.environ.get("FACTORY_SESSION_ID", "")
 CONTEXT_TOKENS = int(os.environ.get("FACTORY_CONTEXT_TOKENS", "8192") or "8192")
@@ -137,6 +139,122 @@ TOOLS = [
         },
     },
 ]
+
+if CAN_SPAWN:
+    TOOLS.extend([
+        {
+            "type": "function",
+            "function": {
+                "name": "spawn_worker",
+                "description": "Spawn a leaf helper worker (scout, analyst, or creator) in its own worktree. Give it a distinct scope and an explicit output path. Call wait_for_children and merge_child before finishing.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Lowercase worker name (letters, numbers, hyphens, max 32 chars)."},
+                        "role": {"type": "string", "enum": ["scout", "analyst", "creator"]},
+                        "task": {"type": "string", "description": "Self-contained task brief including the output path."},
+                        "mode": {"type": "string", "enum": ["light", "overnight"], "description": "Optional; omit for the role default."},
+                        "model": {"type": "string", "description": "Optional installed chat model id; omit for the role's default model."},
+                    },
+                    "required": ["name", "role", "task"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_children",
+                "description": "List your direct helper workers with their status and summaries.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "wait_for_children",
+                "description": "Wait until your direct helper workers finish (or timeout seconds elapse, max 120s).",
+                "parameters": {"type": "object", "properties": {"timeout_sec": {"type": "integer"}}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "merge_child",
+                "description": "Merge a finished helper branch into your own branch and clean up its worktree so you can read its files.",
+                "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+            },
+        },
+    ])
+
+
+def _control_request(action: str, params: dict, timeout: float = 15.0) -> dict:
+    """Write one request into the worker control dir and poll for its response."""
+    if not CONTROL_DIR or not os.path.isdir(CONTROL_DIR):
+        return {"error": "Nested spawning is not available in this worker"}
+    req_id = f"{os.getpid()}-{int(time.time() * 1000)}-{int(time.monotonic() * 1000) % 1000}"
+    req_path = os.path.join(CONTROL_DIR, f"req-{req_id}.json")
+    res_path = os.path.join(CONTROL_DIR, f"res-{req_id}.json")
+    tmp_path = os.path.join(CONTROL_DIR, f".req-{req_id}.tmp")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump({"id": req_id, "action": action, "params": params}, f)
+        os.replace(tmp_path, req_path)
+    except OSError as exc:
+        return {"error": f"Could not reach the worker broker: {exc}"}
+    deadline = time.time() + timeout
+    try:
+        while time.time() < deadline:
+            if os.path.isfile(res_path) and not os.path.islink(res_path):
+                try:
+                    with open(res_path, encoding="utf-8") as f:
+                        payload = json.load(f)
+                except (OSError, ValueError):
+                    payload = {"ok": False, "error": "Unreadable broker response"}
+                try:
+                    os.remove(res_path)
+                except OSError:
+                    pass
+                if payload.get("ok"):
+                    return payload.get("data") if isinstance(payload.get("data"), dict) else {"ok": True}
+                return {"error": str(payload.get("error") or "Worker broker failed")}
+            time.sleep(0.1)
+        return {"error": "Worker broker timed out"}
+    finally:
+        try:
+            os.remove(req_path)
+        except OSError:
+            pass
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def worker_spawn_worker(args: dict) -> dict:
+    return _control_request("spawn_worker", {
+        "name": args.get("name", ""),
+        "role": args.get("role", ""),
+        "task": args.get("task", ""),
+        **({"mode": args["mode"]} if args.get("mode") else {}),
+        **({"model": args["model"]} if args.get("model") else {}),
+    })
+
+
+def worker_list_children() -> dict:
+    return _control_request("list_children", {})
+
+
+def worker_wait_for_children(args: dict) -> dict:
+    try:
+        timeout = int(args.get("timeout_sec", 120))
+    except (TypeError, ValueError):
+        timeout = 120
+    timeout = max(5, min(timeout, 120))
+    return _control_request("wait_for_children", {"timeout_sec": timeout}, timeout=timeout + 15)
+
+
+def worker_merge_child(args: dict) -> dict:
+    return _control_request("merge_child", {"name": args.get("name", "")}, timeout=40)
 
 
 def _is_public_url(url: str) -> bool:
@@ -371,6 +489,14 @@ def run_tool(name: str, args: dict) -> dict:
                 fcntl.flock(f, fcntl.LOCK_EX)  # the server rewrites this file when compacting
                 f.write(f"- [{ts}] **{WORKER_NAME}**: {msg}\n")
             return {"ok": True}
+        if name == "spawn_worker" and CAN_SPAWN:
+            return worker_spawn_worker(args)
+        if name == "list_children" and CAN_SPAWN:
+            return worker_list_children()
+        if name == "wait_for_children" and CAN_SPAWN:
+            return worker_wait_for_children(args)
+        if name == "merge_child" and CAN_SPAWN:
+            return worker_merge_child(args)
         return {"error": f"Unknown tool: {name}"}
     except Exception as exc:
         return {"error": str(exc)}
@@ -420,6 +546,12 @@ def main() -> int:
                 "If a tool or command fails, adapt and try another approach instead of giving up. "
                 f"Your working directory is {WORKTREE_ROOT}. Shell commands already start there and you cannot write outside it, so use relative paths, not /tmp. "
                 "Never run git push. When finished writing files, commit them with git add and git commit, then summarize what you did."
+                + (
+                    " You may spawn helpers with spawn_worker(role, task, name) (optional mode and model), "
+                    "wait with wait_for_children, and must merge_child each successful helper before finishing. "
+                    "Keep helper scopes distinct and never spawn more than 3 direct helpers."
+                    if CAN_SPAWN else ""
+                )
             ),
         },
         {"role": "user", "content": task},

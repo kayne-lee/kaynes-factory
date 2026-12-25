@@ -25,6 +25,8 @@ from config import (
     DEFAULT_MODELS,
     FRAMEWORK_ROOT,
     LM_STUDIO_URL,
+    MAX_CHILDREN_PER_WORKER,
+    MAX_WORKER_DEPTH,
     REPO_ROOT,
     SESSION_ID_RE,
     USED_MODELS,
@@ -120,8 +122,8 @@ def unload_idle_lm_studio_models(stopped_sid: str = "", stopped_workers: tuple[s
         if ACTIVE_RUN is not None and ACTIVE_RUN.session_id != stopped_sid:
             return []
     with SESSIONS_LOCK:
-        # None marks a worker that is still starting
-        if any(s is None or s.status == "running" for n, s in SESSIONS.items() if n not in stopped_workers):
+        # None marks a worker that is still starting; waiting workers still need the model.
+        if any(s is None or s.status in ("running", "waiting") for n, s in SESSIONS.items() if n not in stopped_workers):
             return []
     lms = _lms_bin()
     if not lms:
@@ -315,6 +317,8 @@ class WorkerSession:
                     record_completed_worker(owner_sid, completed_rec)
                 except Exception:
                     pass
+            if owner_sid and SESSION_ID_RE.match(owner_sid):
+                shutil.rmtree(os.path.join(session_dir(owner_sid), ".control", self.name), ignore_errors=True)
             self._notify_subs(None)
             threading.Thread(target=unload_idle_lm_studio_models, daemon=True).start()
 
@@ -342,7 +346,7 @@ class WorkerSession:
 
     def stop(self, wait_timeout: float = 2.0) -> None:
         with self._lock:
-            if self.status != "running":
+            if self.status not in ("running", "waiting"):
                 return
             pid = self.proc.pid
         try:
@@ -433,6 +437,9 @@ def list_workers() -> list[dict[str, Any]]:
             "active_worktree": active,
             "dirty": dirty,
             "changed_files": changed_files,
+            "role": (live.get(name) or {}).get("role", "general"),
+            "parent": (live.get(name) or {}).get("parent", "orchestrator"),
+            "model": (live.get(name) or {}).get("model", ""),
             "session": live.get(name),
         })
     return workers
@@ -452,6 +459,13 @@ def running_workers(sid: str) -> set[str]:
     owned = session_worker_names(sid)
     with SESSIONS_LOCK:
         return {n for n, s in SESSIONS.items() if n in owned and s is not None and s.status == "running"}
+
+
+def active_worker_names(sid: str) -> set[str]:
+    """Owned workers still doing work or waiting on helpers (used by Orchestrator waits)."""
+    owned = session_worker_names(sid)
+    with SESSIONS_LOCK:
+        return {n for n, s in SESSIONS.items() if n in owned and s is not None and s.status in ("running", "waiting")}
 
 
 def worker_briefs(sid: str) -> list[dict[str, Any]]:
@@ -512,7 +526,7 @@ def start_worker_session(
 
     with SESSIONS_LOCK:
         existing = SESSIONS.get(worker)
-        if existing is not None and existing.status == "running":
+        if existing is not None and existing.status in ("running", "waiting"):
             return {"message": f"Worker '{worker}' is already running", "session": existing.to_dict()}
         if worker in SESSIONS and existing is None:
             raise HTTPException(status_code=409, detail=f"Worker '{worker}' is already starting")
@@ -550,14 +564,40 @@ def start_worker_session(
             )
         SESSIONS[worker] = None
 
+    parent_branch = ""
+    if parent_name != "orchestrator":
+        parent_branch = f"worker/{parent_name}"
+        if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{parent_branch}").returncode != 0:
+            raise HTTPException(status_code=409, detail=f"Parent branch {parent_branch} not found")
+
     spawn_script = os.path.join(FRAMEWORK_ROOT, "swarm", "spawn.sh")
     argv = [spawn_script, worker, "--native", "--mode", mode, "--model", model]
+    if parent_branch:
+        argv.extend(["--base", parent_branch])
     if task:
         argv.extend(["--task", task])
+
+    rcfg = role_config(role_name)
+    depth = 1 if parent_name == "orchestrator" else 2
+    if parent_name != "orchestrator":
+        meta = session_worker_meta(session_id) if session_id and SESSION_ID_RE.match(session_id) else {}
+        # Walk the stored parent chain so depth stays correct even after a restart.
+        cur_parent = parent_name
+        depth = 1
+        seen = {worker}
+        while cur_parent and cur_parent != "orchestrator" and cur_parent not in seen:
+            seen.add(cur_parent)
+            depth += 1
+            cur_parent = meta.get(cur_parent, {}).get("parent", "orchestrator")
+    can_spawn = bool(rcfg.get("can_spawn")) and depth < MAX_WORKER_DEPTH
 
     spawn_env = os.environ.copy()
     spawn_env["FACTORY_WORKSPACE"] = REPO_ROOT
     spawn_env["LM_STUDIO_HOST"] = LM_STUDIO_URL
+    spawn_env["FACTORY_ROLE"] = role_name
+    spawn_env["FACTORY_PARENT"] = parent_name
+    spawn_env["FACTORY_DEPTH"] = str(depth)
+    spawn_env["FACTORY_CAN_SPAWN"] = "1" if can_spawn else "0"
     if session_id and SESSION_ID_RE.match(session_id):
         spawn_env["FACTORY_SESSION_ID"] = session_id
 
@@ -587,11 +627,17 @@ def start_worker_session(
             SESSIONS[worker] = session
         if session_id and SESSION_ID_RE.match(session_id):
             record_session_worker(session_id, worker, {"role": role_name, "parent": parent_name, "model": model})
+        try:
+            import broker
+            broker.ensure_started()
+        except Exception:
+            pass
         return {
             "message": f"Spawned sandboxed worker '{worker}' ({role_name}, {mode}, {model})",
             "role": role_name,
             "parent": parent_name,
             "model": model,
+            "depth": depth,
             "session": session.to_dict(),
         }
     except OSError as exc:
@@ -611,7 +657,7 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
     branch = f"worker/{worker}"
     with SESSIONS_LOCK:
         live = SESSIONS.get(worker)
-        if worker in SESSIONS and (live is None or live.status == "running"):
+        if worker in SESSIONS and (live is None or live.status in ("running", "waiting")):
             return 409, {"error": f"Worker '{worker}' is still running. Wait for it to finish or stop it before merging"}
     if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
         return 404, {"error": f"Branch {branch} not found"}
@@ -708,6 +754,120 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
     return 200, {"message": msg, "files": rel_files}
 
 
+def checkpoint_worktree(worker: str, reason: str) -> bool:
+    """Commit any uncommitted files in a worker worktree before spawning a child or merging."""
+    wt = os.path.join(REPO_ROOT, ".worktrees", worker)
+    if not os.path.isdir(wt):
+        return False
+    st = subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True, check=False, timeout=10)
+    if st.returncode != 0 or not st.stdout.strip():
+        return False
+    subprocess.run(["git", "-C", wt, "add", "-A"], capture_output=True, text=True, check=False, timeout=15)
+    subprocess.run(
+        ["git", "-C", wt, "-c", "commit.gpgsign=false", "commit", "-m", f"chore: {reason}"],
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    return True
+
+
+def _relative_session_files(owner_sid: str, files: list[str]) -> list[str]:
+    prefix = f"sessions/{owner_sid}/files/" if owner_sid else ""
+    out: list[str] = []
+    for f in files:
+        if not f or f == "BOARD.md" or f.startswith("."):
+            continue
+        out.append(f[len(prefix):] if prefix and f.startswith(prefix) else f)
+    return out
+
+
+def _children_of(sid: str, parent: str) -> list[str]:
+    meta = session_worker_meta(sid) if sid and SESSION_ID_RE.match(sid) else {}
+    return sorted(n for n, info in meta.items() if info.get("parent") == parent)
+
+
+def merge_child_into_parent(child: str, parent: str, session_id: str = "") -> tuple[int, dict[str, Any]]:
+    """Merge a finished child branch into its parent's worktree, then clean up the child."""
+    if not isinstance(child, str) or not WORKER_RE.match(child):
+        return 400, {"error": "Invalid child worker name"}
+    if not isinstance(parent, str) or not WORKER_RE.match(parent):
+        return 400, {"error": "Invalid parent worker name"}
+    owner_sid = session_id if isinstance(session_id, str) and SESSION_ID_RE.match(session_id) else ""
+    with SESSIONS_LOCK:
+        child_live = SESSIONS.get(child)
+        parent_live = SESSIONS.get(parent)
+    if child in SESSIONS and (child_live is None or child_live.status in ("running", "waiting")):
+        return 409, {"error": f"Child '{child}' is still running. Wait for it to finish before merging"}
+    if parent_live is None or parent_live.status not in ("running", "waiting"):
+        return 409, {"error": f"Parent worker '{parent}' is not live"}
+    child_branch = f"worker/{child}"
+    if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{child_branch}").returncode != 0:
+        return 404, {"error": f"Branch {child_branch} not found"}
+    parent_wt = os.path.join(REPO_ROOT, ".worktrees", parent)
+    if not os.path.isdir(parent_wt):
+        return 409, {"error": f"Parent worktree for '{parent}' not found"}
+
+    checkpoint_worktree(parent, f"checkpoint {parent} before merging {child}")
+    before = subprocess.run(["git", "-C", parent_wt, "rev-parse", "HEAD"], capture_output=True, text=True, check=False, timeout=10).stdout.strip()
+    res = subprocess.run(
+        ["git", "-C", parent_wt, "-c", "commit.gpgsign=false", "merge", "--no-edit", child_branch],
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    if res.returncode != 0:
+        unmerged = subprocess.run(
+            ["git", "-C", parent_wt, "diff", "--name-only", "--diff-filter=U"],
+            capture_output=True, text=True, check=False, timeout=10,
+        ).stdout.splitlines()
+        subprocess.run(["git", "-C", parent_wt, "merge", "--abort"], capture_output=True, text=True, check=False, timeout=15)
+        files = ", ".join(f.strip() for f in unmerged if f.strip()) or "unknown files"
+        return 409, {"error": f"Merging {child} into {parent} hit conflicts ({files}); resolve or report them to the Orchestrator"}
+
+    after = subprocess.run(["git", "-C", parent_wt, "rev-parse", "HEAD"], capture_output=True, text=True, check=False, timeout=10).stdout.strip()
+    touched: list[str] = []
+    if before and after and before != after:
+        touched = [ln.strip() for ln in subprocess.run(
+            ["git", "-C", parent_wt, "diff", "--name-only", before, after],
+            capture_output=True, text=True, check=False, timeout=10,
+        ).stdout.splitlines() if ln.strip()]
+
+    child_wt = os.path.join(REPO_ROOT, ".worktrees", child)
+    if os.path.isdir(child_wt):
+        clean_env = os.environ.copy()
+        clean_env["FACTORY_WORKSPACE"] = REPO_ROOT
+        subprocess.run(
+            [os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), child, "--force"],
+            cwd=REPO_ROOT, env=clean_env, capture_output=True, text=True, check=False, timeout=20,
+        )
+    run_git("worktree", "prune")
+    run_git("branch", "-D", child_branch)
+    with SESSIONS_LOCK:
+        prev_sess = SESSIONS.pop(child, None)
+
+    info = session_worker_meta(owner_sid).get(child, {}) if owner_sid else {}
+    role_name = getattr(prev_sess, "role", None) or info.get("role") or GENERAL_ROLE
+    model_name = (getattr(prev_sess, "model", "") if prev_sess else "") or info.get("model") or ""
+    rel_files = _relative_session_files(owner_sid, touched)
+    if owner_sid:
+        record_session_worker(owner_sid, child, {"role": role_name, "parent": parent, "model": model_name})
+        record_completed_worker(owner_sid, {
+            "name": child,
+            "role": role_name,
+            "parent": parent,
+            "model": model_name,
+            "mode": prev_sess.mode if prev_sess else "light",
+            "status": "merged",
+            "exit_code": prev_sess.exit_code if prev_sess else 0,
+            "elapsed_sec": int((prev_sess.finished_at or time.time()) - prev_sess.started_at) if prev_sess else 0,
+            "task": (prev_sess.task if prev_sess else "")[:400],
+            "summary": ("\n".join(prev_sess.output_lines)[-1200:] if prev_sess else "") or f"Merged into {parent}",
+            "events": list(prev_sess.events)[-30:] if prev_sess else [],
+            "reasoning": ("\n".join(prev_sess.reasoning_lines)[-4000:] if prev_sess else ""),
+            "files": rel_files,
+            "finished_at": time.time(),
+        })
+        shutil.rmtree(os.path.join(session_dir(owner_sid), ".control", child), ignore_errors=True)
+    return 200, {"merged": True, "name": child, "parent": parent, "files": rel_files, "message": f"Merged {child} into {parent}"}
+
+
 def delete_session_and_resources(sid: str) -> dict[str, Any]:
     if not isinstance(sid, str) or not SESSION_ID_RE.match(sid):
         raise HTTPException(status_code=400, detail="Invalid session id")
@@ -724,7 +884,7 @@ def delete_session_and_resources(sid: str) -> dict[str, Any]:
         if sess is not None:
             with sess._lock:
                 sess.session_id = ""
-            if sess.status == "running":
+            if sess.status in ("running", "waiting"):
                 sess.stop(wait_timeout=1.5)
         wt_path = os.path.join(REPO_ROOT, ".worktrees", w)
         if os.path.isdir(wt_path):
@@ -752,13 +912,75 @@ def delete_session_and_resources(sid: str) -> dict[str, Any]:
     return {"deleted": sid, "removed_workers": removed_workers}
 
 
-def stop_workers(sid: str) -> list[str]:
-    names = running_workers(sid)
+def cleanup_worker_control(sid: str, worker: str) -> None:
+    if isinstance(sid, str) and SESSION_ID_RE.match(sid) and isinstance(worker, str) and WORKER_RE.match(worker):
+        shutil.rmtree(os.path.join(session_dir(sid), ".control", worker), ignore_errors=True)
+
+
+def _descendants_postorder(sid: str, root: str) -> list[str]:
+    """Direct and indirect descendants of root, deepest first (children before parents)."""
+    meta = session_worker_meta(sid) if sid and SESSION_ID_RE.match(sid) else {}
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def walk(name: str) -> None:
+        for child in sorted(n for n, info in meta.items() if info.get("parent") == name):
+            if child in seen:
+                continue
+            seen.add(child)
+            walk(child)
+            out.append(child)
+
+    walk(root)
+    return out
+
+
+def stop_worker(worker: str, session_id: str = "") -> bool:
+    """Stop a worker and its live descendants (children first). Returns False if no live worker."""
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
+        return False
     with SESSIONS_LOCK:
-        to_stop = [s for n, s in SESSIONS.items() if n in names and s is not None]
-    for sess in to_stop:
-        sess.stop(wait_timeout=1.5)
-    return [sess.name for sess in to_stop]
+        sess = SESSIONS.get(worker)
+    if sess is None:
+        return False
+    sid = session_id or sess.session_id
+    for name in [*_descendants_postorder(sid, worker), worker]:
+        with SESSIONS_LOCK:
+            target = SESSIONS.get(name)
+        if target is not None and target.status in ("running", "waiting"):
+            target.stop(wait_timeout=1.5)
+            with SESSIONS_LOCK:
+                if name not in SESSIONS or SESSIONS.get(name) is target:
+                    # stop_worker keeps the exited record for history; only clear a never-started slot.
+                    pass
+    return True
+
+
+def stop_workers(sid: str) -> list[str]:
+    names = active_worker_names(sid)
+    with SESSIONS_LOCK:
+        to_stop = [n for n, s in SESSIONS.items() if n in names and s is not None]
+    meta = session_worker_meta(sid)
+
+    def depth(name: str) -> int:
+        d = 1
+        cur = name
+        seen: set[str] = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            cur = meta.get(cur, {}).get("parent", "orchestrator")
+            if cur and cur != "orchestrator":
+                d += 1
+        return d
+
+    stopped: list[str] = []
+    for name in sorted(to_stop, key=depth, reverse=True):
+        with SESSIONS_LOCK:
+            sess = SESSIONS.get(name)
+        if sess is not None and sess.status in ("running", "waiting"):
+            sess.stop(wait_timeout=1.5)
+            stopped.append(name)
+    return stopped
 
 
 def stop_all_for_session(sid: str) -> dict[str, Any]:

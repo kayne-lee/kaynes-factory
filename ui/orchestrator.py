@@ -268,7 +268,7 @@ def _status_line(tool: str, t_args: dict[str, Any], res: dict[str, Any], chat_mo
         return f"Spawned worker `{nm}` ({role}, {md} mode)."
     if tool == "wait_for_workers":
         ws = res.get("workers") or []
-        running = [w["name"] for w in ws if w["status"] == "running"]
+        running = [w["name"] for w in ws if w["status"] in ("running", "waiting")]
         if running:
             return f"Workers update: {len(running)} still running ({', '.join(running)})."
         return "All active workers have finished."
@@ -354,11 +354,11 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
         if name == "wait_for_workers":
             timeout_s = max(5, min(int(args.get("timeout_sec", 90) or 90), 120))
             deadline = time.time() + timeout_s
-            initial_running = wk.running_workers(session_id)
+            initial_running = wk.active_worker_names(session_id)
             if not initial_running:
                 return {"status": "no_running_workers", "workers": wk.worker_briefs(session_id)}
             stopping = wk.ACTIVE_RUN.stopping if wk.ACTIVE_RUN else threading.Event()
-            while time.time() < deadline and wk.running_workers(session_id) >= initial_running:
+            while time.time() < deadline and wk.active_worker_names(session_id) >= initial_running:
                 if stopping.wait(2):
                     break
             return {"status": "updated", "workers": wk.worker_briefs(session_id)}
@@ -774,7 +774,7 @@ async def _orchestrate(
                 with wk.SESSIONS_LOCK:
                     active_now = {
                         k: s for k, s in wk.SESSIONS.items()
-                        if s is not None and s.session_id == session_id and s.status == "running"
+                        if s is not None and s.session_id == session_id and s.status in ("running", "waiting")
                     }
                 if not active_now:
                     if last_done_reason == "length":
@@ -794,7 +794,7 @@ async def _orchestrate(
                     with wk.SESSIONS_LOCK:
                         for w_name in list(tracked):
                             sess = wk.SESSIONS.get(w_name)
-                            if sess is None or sess.status != "running":
+                            if sess is None or sess.status not in ("running", "waiting"):
                                 code = sess.exit_code if sess is not None else 0
                                 done_now.append(w_name)
                                 status_lbl = "finished" if code == 0 else f"exited with error ({code})"

@@ -33,6 +33,8 @@ MAX_RUN_SECONDS = 8 * 3600
 CONTEXT_TOKENS = int(os.environ.get("FACTORY_CONTEXT_TOKENS", "8192") or "8192")
 MAX_REPLY_CHARS = 400_000  # shortcut: a longer reply loses its start; save replies in parts if runs ever write this much
 MAX_CONCURRENT_WORKERS = int(os.environ.get("FACTORY_MAX_WORKERS", "0") or "0")
+MAX_WORKER_DEPTH = 2
+MAX_CHILDREN_PER_WORKER = 3
 
 
 def _budget_pct(name: str, default: float) -> float:

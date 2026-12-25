@@ -40,6 +40,7 @@ import sessions  # noqa: E402
 import worker  # noqa: E402
 import workers  # noqa: E402
 import hardware  # noqa: E402
+import broker  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
 for _m in (config, orchestrator, sessions, workers):
@@ -708,6 +709,181 @@ class RolesAndModels(Base):
         self.assertEqual(state["roles"]["critic"]["label"], "Critic")
         live = state["live_sessions"][0]
         self.assertEqual((live["role"], live["parent"]), ("general", "orchestrator"))
+
+
+class NestedDelegation(Base):
+    def setUp(self):
+        super().setUp()
+        broker._PENDING.clear()
+        self.parent = fake_worker("planner-1", "s-1", status="running")
+        self.parent.role = "planner"
+        self.parent.parent = "orchestrator"
+        sessions.record_session_worker("s-1", "planner-1", {"role": "planner", "parent": "orchestrator", "model": "m-night"})
+
+    def spawn_call(self, args):
+        captured = {}
+        def fake_start(worker, mode="light", model="", task="", session_id="", role="general", parent="orchestrator"):
+            captured.update(worker=worker, mode=mode, model=model, task=task, session_id=session_id, role=role, parent=parent)
+            s = fake_worker(worker, session_id, status="running")
+            s.role = role
+            s.parent = parent
+            if session_id:
+                sessions.record_session_worker(session_id, worker, {"role": role, "parent": parent, "model": model})
+            return {"message": "ok", "session": {}}
+        with mock.patch.object(broker, "require_model", side_effect=lambda m: m), \
+             mock.patch.object(workers, "start_worker_session", side_effect=fake_start):
+            res = broker._dispatch("s-1", "planner-1", "spawn_worker", args)
+        return res, captured
+
+    def test_planner_spawns_allowed_child_with_role_and_model(self):
+        res, cap = self.spawn_call({"name": "scout-1", "role": "scout", "task": "map the market", "model": "light-alt"})
+        self.assertEqual((cap["role"], cap["parent"], cap["mode"], cap["model"], cap["session_id"]),
+                         ("scout", "planner-1", "light", "light-alt", "s-1"))
+        self.assertIn("ROLE: Scout", cap["task"])
+        self.assertEqual(res["parent"], "planner-1")
+        self.assertEqual(res["depth"], 2)
+        self.assertEqual(self.parent.status, "running")
+        self.assertEqual(sessions.worker_meta("s-1")["scout-1"]["parent"], "planner-1")
+
+    def test_leaves_and_depth_two_cannot_spawn(self):
+        scatter = fake_worker("scout-1", "s-1", status="running")
+        scatter.role = "scout"; scatter.parent = "planner-1"
+        sessions.record_session_worker("s-1", "scout-1", {"role": "scout", "parent": "planner-1"})
+        with mock.patch.object(broker, "require_model", side_effect=lambda m: m), \
+             mock.patch.object(workers, "start_worker_session") as start:
+            with self.assertRaises(broker.BrokerError) as ctx:
+                broker._dispatch("s-1", "scout-1", "spawn_worker", {"name": "c", "role": "creator", "task": "t"})
+            self.assertIn("cannot spawn", str(ctx.exception))
+            start.assert_not_called()
+        # A depth-2 planner is blocked by depth even though its role can spawn.
+        deep = fake_worker("plan-2", "s-1", status="running")
+        deep.role = "planner"; deep.parent = "planner-1"
+        sessions.record_session_worker("s-1", "plan-2", {"role": "planner", "parent": "planner-1"})
+        with mock.patch.object(broker, "require_model", side_effect=lambda m: m), \
+             mock.patch.object(workers, "start_worker_session") as start:
+            with self.assertRaises(broker.BrokerError) as ctx:
+                broker._dispatch("s-1", "plan-2", "spawn_worker", {"name": "c", "role": "creator", "task": "t"})
+            self.assertIn("depth", str(ctx.exception).lower())
+            start.assert_not_called()
+
+    def test_child_cap_role_allowlist_and_validation(self):
+        for i in range(3):
+            sessions.record_session_worker("s-1", f"kid{i}", {"role": "scout", "parent": "planner-1"})
+        with mock.patch.object(broker, "require_model", side_effect=lambda m: m), \
+             mock.patch.object(workers, "start_worker_session") as start:
+            with self.assertRaises(broker.BrokerError) as ctx:
+                broker._dispatch("s-1", "planner-1", "spawn_worker", {"name": "kid3", "role": "scout", "task": "t"})
+            self.assertIn("Child limit", str(ctx.exception))
+        # fresh parent with no children
+        s2 = fake_worker("plan-9", "s-2", status="running"); s2.role = "planner"; s2.parent = "orchestrator"
+        sessions.record_session_worker("s-2", "plan-9", {"role": "planner", "parent": "orchestrator"})
+        with mock.patch.object(broker, "require_model", side_effect=lambda m: m), \
+             mock.patch.object(workers, "start_worker_session") as start:
+            for args, needle in [
+                ({"name": "critic-1", "role": "critic", "task": "t"}, "cannot be spawned"),
+                ({"name": "Bad Name", "role": "scout", "task": "t"}, "Invalid worker name"),
+                ({"name": "ok-1", "role": "scout", "task": "x" * 4001}, "too long"),
+                ({"name": "ok-1", "role": "scout", "task": "t", "mode": "turbo"}, "Mode must be"),
+            ]:
+                with self.assertRaises(broker.BrokerError) as ctx:
+                    broker._dispatch("s-2", "plan-9", "spawn_worker", args)
+                self.assertIn(needle, str(ctx.exception), args)
+            start.assert_not_called()
+        with mock.patch.object(broker, "require_model", side_effect=HTTPException(status_code=400, detail="not installed")):
+            with self.assertRaises(HTTPException):
+                broker._dispatch("s-2", "plan-9", "spawn_worker", {"name": "ok-1", "role": "scout", "task": "t", "model": "bad"})
+
+    def test_wait_marks_parent_waiting_and_resolves_when_child_exits(self):
+        add_worker("creator-1")
+        child = fake_worker("creator-1", "s-1", status="running")
+        child.role = "creator"; child.parent = "planner-1"
+        sessions.record_session_worker("s-1", "creator-1", {"role": "creator", "parent": "planner-1"})
+        cdir = broker.control_dir("s-1", "planner-1")
+        os.makedirs(cdir, exist_ok=True)
+        broker._begin_wait("s-1", "planner-1", "req1", {"timeout_sec": 30})
+        self.assertEqual(self.parent.status, "waiting")
+        self.assertIn("planner-1", workers.active_worker_names("s-1"))
+        self.assertNotIn("planner-1", workers.running_workers("s-1"))
+        # waiting parent must not count against the hardware cap
+        estimate = {"mode": "light", "budget_pct": 40.0, "max_workers": 2, "parallel_slots": 4,
+                    "gpu_util_pct": 0.0, "ram_free_pct": 60.0, "limits": {"gpu": 2, "ram": 10, "cpu": 4, "env": None}}
+        with mock.patch.object(workers, "require_model", return_value="m"), \
+             mock.patch.object(hardware, "estimate_workers", return_value=estimate), \
+             mock.patch.object(workers.pty, "openpty", side_effect=OSError("stop here")):
+            with self.assertRaises(HTTPException) as ctx:
+                workers.start_worker_session("next", "light", task="t")
+            self.assertEqual(ctx.exception.status_code, 500)  # not 429: waiting did not consume the cap
+        child.status = "exited"; child.exit_code = 0; child.finished_at = 2
+        broker._check_pending()
+        self.assertEqual(self.parent.status, "running")
+        self.assertEqual(broker._PENDING, {})
+        res_path = os.path.join(cdir, "res-req1.json")
+        self.assertTrue(os.path.isfile(res_path))
+        payload = json.loads(read("sessions/s-1/.control/planner-1/res-req1.json"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "updated")
+        self.assertEqual(payload["data"]["children"][0]["name"], "creator-1")
+
+    def test_merge_child_into_parent_branch_and_conflict(self):
+        wt = add_worker("planner-1")
+        parent = self.parent
+        git("worktree", "add", "-q", ".worktrees/creator-1", "-b", "worker/creator-1", "worker/planner-1")
+        cwt = os.path.join(WS, ".worktrees/creator-1")
+        os.makedirs(os.path.join(cwt, "sessions/s-1/files"), exist_ok=True)
+        with open(os.path.join(cwt, "sessions/s-1/files/idea.md"), "w") as f:
+            f.write("child idea\n")
+        git("add", "-A", cwd=cwt); git("commit", "-qm", "child idea", cwd=cwt)
+        child = fake_worker("creator-1", "s-1", status="exited", exit_code=0)
+        child.role = "creator"; child.parent = "planner-1"; child.model = "m2"; child.mode = "overnight"
+        sessions.record_session_worker("s-1", "creator-1", {"role": "creator", "parent": "planner-1", "model": "m2"})
+        code, payload = workers.merge_child_into_parent("creator-1", "planner-1", "s-1")
+        self.assertEqual(code, 200, payload)
+        self.assertTrue(payload["merged"])
+        self.assertIn("idea.md", payload["files"])
+        self.assertTrue(os.path.isfile(os.path.join(wt, "sessions/s-1/files/idea.md")))
+        self.assertFalse(os.path.exists(cwt))
+        self.assertFalse(branch_exists("creator-1"))
+        self.assertNotIn("creator-1", workers.SESSIONS)
+        rec = json.loads(read("sessions/s-1/session.json"))
+        merged = [c for c in rec["completed_workers"] if c["name"] == "creator-1"][0]
+        self.assertEqual((merged["status"], merged["parent"], merged["role"], merged["model"]), ("merged", "planner-1", "creator", "m2"))
+
+        # conflict: child and parent edit the same file differently
+        git("worktree", "add", "-q", ".worktrees/creator-2", "-b", "worker/creator-2", "worker/planner-1")
+        cwt2 = os.path.join(WS, ".worktrees/creator-2")
+        os.makedirs(os.path.join(cwt2, "sessions/s-1/files"), exist_ok=True)
+        with open(os.path.join(cwt2, "sessions/s-1/files/idea.md"), "w") as f:
+            f.write("child branch version\n")
+        git("add", "-A", cwd=cwt2); git("commit", "-qm", "conflicting", cwd=cwt2)
+        child2 = fake_worker("creator-2", "s-1", status="exited")
+        child2.role = "creator"; child2.parent = "planner-1"
+        sessions.record_session_worker("s-1", "creator-2", {"role": "creator", "parent": "planner-1"})
+        with open(os.path.join(wt, "sessions/s-1/files/idea.md"), "w") as f:
+            f.write("parent version\n")
+        code, payload = workers.merge_child_into_parent("creator-2", "planner-1", "s-1")
+        self.assertEqual(code, 409)
+        self.assertIn("conflict", payload["error"].lower())
+        self.assertIn("idea.md", payload["error"])
+        self.assertTrue(os.path.isdir(cwt2))
+        self.assertTrue(branch_exists("creator-2"))
+        self.assertIn("creator-2", workers.SESSIONS)
+        # parent merge was aborted and its worktree is clean enough to continue
+        st = subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True).stdout
+        self.assertNotIn("UU ", st)
+
+    def test_stop_worker_cascades_children_first(self):
+        order = []
+        def make(name, parent, role):
+            s = fake_worker(name, "s-1", status="running")
+            s.role = role; s.parent = parent
+            s.stop = lambda wait_timeout=0, n=name: (order.append(n), setattr(s, "status", "exited"))
+            sessions.record_session_worker("s-1", name, {"role": role, "parent": parent})
+            return s
+        parent = make("plan-x", "orchestrator", "planner")
+        child = make("creator-x", "plan-x", "creator")
+        self.assertTrue(workers.stop_worker("plan-x"))
+        self.assertEqual(order, ["creator-x", "plan-x"])
+        self.assertEqual((parent.status, child.status), ("exited", "exited"))
 
 
 class FakeLMStudio:

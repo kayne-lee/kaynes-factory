@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <worker-name> [--mode light|overnight] [--model <model>] [--native] [--task \"<prompt>\"] [--exec \"<cmd>\"]" >&2
+  echo "Usage: $0 <worker-name> [--mode light|overnight] [--model <model>] [--native] [--base <HEAD|worker/name>] [--task \"<prompt>\"] [--exec \"<cmd>\"]" >&2
   exit 1
 }
 
@@ -15,6 +15,7 @@ MODEL=""
 NATIVE=0
 EXEC_CMD=""
 TASK_PROMPT=""
+BASE_REF="HEAD"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -31,6 +32,11 @@ while [[ $# -gt 0 ]]; do
     --native)
       NATIVE=1
       shift
+      ;;
+    --base)
+      [[ $# -lt 2 || -z "$2" ]] && { echo "ERROR: --base requires a ref" >&2; exit 1; }
+      BASE_REF="$2"
+      shift 2
       ;;
     --task)
       [[ $# -lt 2 || -z "$2" ]] && { echo "ERROR: --task requires a non-empty prompt" >&2; exit 1; }
@@ -95,6 +101,10 @@ if ! LC_ALL=C bash -c '[[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]' _ "$WORKER"; th
   echo "ERROR: worker name must match ^[a-z0-9][a-z0-9_-]{0,31}$ (got '$WORKER')" >&2
   exit 1
 fi
+if [[ "$BASE_REF" != "HEAD" ]] && ! LC_ALL=C bash -c '[[ "$1" =~ ^worker/[a-z0-9][a-z0-9_-]{0,31}$ ]]' _ "$BASE_REF"; then
+  echo "ERROR: --base must be HEAD or worker/<worker-name> (got '$BASE_REF')" >&2
+  exit 1
+fi
 
 if [[ "$NATIVE" -eq 0 ]]; then
   if [[ -n "$EXEC_CMD" || -n "$TASK_PROMPT" ]]; then
@@ -128,7 +138,7 @@ if [[ -e "$WORKTREE_DIR" ]] || git -C "$MAIN_ROOT" show-ref --verify --quiet "re
 fi
 
 mkdir -p "$MAIN_ROOT/.worktrees"
-git -C "$MAIN_ROOT" worktree add -q "$WORKTREE_DIR" -b "$BRANCH"
+git -C "$MAIN_ROOT" worktree add -q "$WORKTREE_DIR" -b "$BRANCH" "$BASE_REF"
 
 if [[ "$NATIVE" -eq 0 ]]; then
   SBX_CMD=(sbx run --name "$WORKER" sbx/opencode:latest "$WORKTREE_DIR")
@@ -173,9 +183,15 @@ WORKER_TMP_REAL="$(realpath_sbpl "$WORKER_TMP")"
 mkdir -p "$COMMON_DIR/refs/heads/worker" "$COMMON_DIR/logs/refs/heads/worker"
 
 BOARD_FILE="$MAIN_REAL/BOARD.md"
+CONTROL_DIR=""
+CONTROL_ALLOW=""
 if [[ -n "${FACTORY_SESSION_ID:-}" ]] && LC_ALL=C bash -c '[[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]]' _ "$FACTORY_SESSION_ID"; then
   mkdir -p "$MAIN_REAL/sessions/$FACTORY_SESSION_ID"
   BOARD_FILE="$MAIN_REAL/sessions/$FACTORY_SESSION_ID/board.md"
+  CONTROL_DIR="$MAIN_REAL/sessions/$FACTORY_SESSION_ID/.control/$WORKER"
+  mkdir -p "$CONTROL_DIR"
+  CONTROL_DIR_REAL="$(realpath_sbpl "$CONTROL_DIR")"
+  CONTROL_ALLOW="  (subpath \"$CONTROL_DIR_REAL\")"
 fi
 touch "$BOARD_FILE"
 
@@ -205,6 +221,7 @@ cat > "$PROFILE" <<EOF
 (allow file-write*
   (subpath "$WORKTREE_REAL")
   (literal "$BOARD_FILE")
+$CONTROL_ALLOW
   (subpath "$WORKER_TMP_REAL")
   (subpath "$COMMON_REAL/worktrees/$WORKER")
   (subpath "$COMMON_REAL/objects")
@@ -233,6 +250,7 @@ cat > "$PROFILE" <<EOF
   (subpath "$WORKTREE_REAL")
   (subpath "$COMMON_REAL")
   (literal "$BOARD_FILE")
+$CONTROL_ALLOW
   (literal "$MAIN_REAL/swarm/pre-commit")
   (literal "$FRAMEWORK_REAL/swarm/pre-commit")
   (literal "$FRAMEWORK_REAL/swarm/worker.py")
@@ -284,6 +302,11 @@ CLEAN_ENV=(
   "FACTORY_CONTEXT_TOKENS=${FACTORY_CONTEXT_TOKENS:-8192}"
   "FACTORY_BOARD=$BOARD_FILE"
   "FACTORY_SESSION_ID=${FACTORY_SESSION_ID:-}"
+  "FACTORY_CONTROL_DIR=${CONTROL_DIR_REAL:-}"
+  "FACTORY_CAN_SPAWN=${FACTORY_CAN_SPAWN:-0}"
+  "FACTORY_ROLE=${FACTORY_ROLE:-general}"
+  "FACTORY_PARENT=${FACTORY_PARENT:-orchestrator}"
+  "FACTORY_DEPTH=${FACTORY_DEPTH:-1}"
 )
 
 RUN_CMD=(env -i "${CLEAN_ENV[@]}")
