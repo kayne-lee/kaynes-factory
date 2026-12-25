@@ -16,6 +16,7 @@ import httpx
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
+import hardware
 from config import (
     CONTEXT_TOKENS,
     DEFAULT_LIGHT_MODEL,
@@ -838,6 +839,17 @@ async def start_run(body: dict[str, Any]) -> StreamingResponse:
         "ERROR RECOVERY: If any tool returns an error or any subagent exits with a non-zero exit_code, do NOT stop. Inspect the error, merge any partial checkpointed work if useful, respawn or adjust the task, and keep going. "
         "Post major milestones to this session's message board with post_board so subagents stay aligned."
     ]
+    est = hardware.estimate_workers(chat_mode)
+    gpu = est["gpu_util_pct"]
+    ram = est["ram_free_pct"]
+    gpu_text = f"{gpu:g}%" if isinstance(gpu, (int, float)) else "unknown"
+    ram_text = f"{ram:g}% free" if isinstance(ram, (int, float)) else "unknown"
+    system_parts.append(
+        f"HARDWARE BUDGET: {chat_mode} mode allows up to {est['budget_pct']:g}% of this Mac's GPU/RAM budget, "
+        f"so at most {est['max_workers']} concurrent subagent workers are allowed right now "
+        f"(GPU {gpu_text}, RAM {ram_text}, LM Studio parallel slots {est['parallel_slots']}). "
+        "Do not spawn more than that at once; if the budget is full, wait for workers or do the work directly."
+    )
     ctx = body.get("context")
     if ctx is not None:
         if not isinstance(ctx, dict) or not isinstance(ctx.get("path"), str):

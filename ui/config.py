@@ -33,6 +33,21 @@ MAX_RUN_SECONDS = 8 * 3600
 CONTEXT_TOKENS = int(os.environ.get("FACTORY_CONTEXT_TOKENS", "8192") or "8192")
 MAX_REPLY_CHARS = 400_000  # shortcut: a longer reply loses its start; save replies in parts if runs ever write this much
 MAX_CONCURRENT_WORKERS = int(os.environ.get("FACTORY_MAX_WORKERS", "0") or "0")
+
+
+def _budget_pct(name: str, default: float) -> float:
+    """Read a percentage env var, clamped to 5..100 with a safe default."""
+    try:
+        value = float(os.environ.get(name, str(default)))
+    except ValueError:
+        value = default
+    return max(5.0, min(100.0, value))
+
+
+MODE_BUDGET_PCT = {
+    "light": _budget_pct("FACTORY_LIGHT_BUDGET", 40.0),
+    "overnight": _budget_pct("FACTORY_OVERNIGHT_BUDGET", 85.0),
+}
 BOARD_MAX_LINES = 80
 
 # Workers run this file alone in their sandbox, so shared helpers live there and are loaded from here.

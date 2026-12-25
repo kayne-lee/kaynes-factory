@@ -2,7 +2,7 @@ const TOKEN = document.querySelector('meta[name="factory-token"]')?.content || "
 const SESSIONS_STORAGE_KEY = "kaynes_factory_sessions_v1";
 const LEGACY_CHAT_KEY = "kaynes_factory_chat_v1";
 
-let state = { files: [], workers: [], live_sessions: [], models: [], default_models: {}, active_coordinator: null };
+let state = { files: [], workers: [], live_sessions: [], models: [], default_models: {}, worker_estimates: {}, mode_budgets: {}, hardware: null, active_coordinator: null };
 let mode = "light";
 let activeInsp = "swarm";
 let sessions = [];
@@ -125,6 +125,24 @@ function setMode(next) {
   document.getElementById("mode-light").classList.toggle("active", mode === "light");
   document.getElementById("mode-overnight").classList.toggle("active", mode === "overnight");
   selectModel(state.default_models[mode]);
+  renderHardwarePill();
+}
+
+function renderHardwarePill() {
+  const el = document.getElementById("hardware-pill");
+  if (!el) return;
+  const est = state.worker_estimates?.[mode];
+  if (!est) {
+    el.textContent = "";
+    el.title = "";
+    return;
+  }
+  const label = mode === "light" ? "Light" : "Overnight";
+  const gpu = est.gpu_util_pct == null ? "GPU ?" : `GPU ${Math.round(est.gpu_util_pct)}%`;
+  const ram = est.ram_free_pct == null ? "RAM ?" : `RAM ${Math.round(est.ram_free_pct)}% free`;
+  const running = est.running_workers ?? 0;
+  el.textContent = `${label} ${Math.round(est.budget_pct)}% | ${running}/${est.max_workers} workers | ${gpu} | ${ram}`;
+  el.title = `${label} mode allows up to ${Math.round(est.budget_pct)}% of GPU/RAM budget (max ${est.max_workers} workers; LM Studio parallel ${est.parallel_slots}). Set FACTORY_LIGHT_BUDGET or FACTORY_OVERNIGHT_BUDGET to change.`;
 }
 
 function selectModel(id) {
@@ -811,6 +829,7 @@ async function fetchState() {
     if (sid !== currentSessionId) return;
     state = next;
   } catch { return; }
+  renderHardwarePill();
 
   const sel = document.getElementById("model-select");
   const picked = sel.value || state.default_models[mode];

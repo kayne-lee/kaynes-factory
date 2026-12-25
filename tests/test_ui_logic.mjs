@@ -68,7 +68,7 @@ function makePage({ files = {}, chat }) {
       return s ? hanging({ history: s.messages, active: false, interrupted: Boolean(s.running) })(page, opts) : json({ detail: "Session not found" }, false);
     }
     if (url === "/api/sessions/stop_all") { server.active = null; page.push?.({ done: true, done_reason: "stopped" }); return json({ message: "Stopped" }); }
-    if (url.startsWith("/api/state")) return json({ files: server.files, workers: server.workers, live_sessions: server.live, models: server.models, default_models: { light: "m-light", overnight: "m-night" }, active_coordinator: server.active });
+    if (url.startsWith("/api/state")) return json({ files: server.files, workers: server.workers, live_sessions: server.live, models: server.models, default_models: { light: "m-light", overnight: "m-night" }, active_coordinator: server.active, hardware: server.hardware || {}, mode_budgets: { light: 40, overnight: 85 }, worker_estimates: server.estimates || {} });
     if (url.startsWith("/api/sessions?")) return json({ sessions: [] });
     if (url === "/api/sessions" && body) { server.saved = body; return json({ session: {} }); }
     if (url === "/api/sessions") return json({ sessions: server.sessions });
@@ -332,6 +332,27 @@ const tests = {
     const sent = page.calls.filter(c => c.url === "/api/chat").at(-1);
     assert.ok(JSON.stringify(sent.body).length < 8 * 1024 * 1024, "send exceeds request cap");
     assert.equal(sent.body.messages[0].content.startsWith("m0"), true, "send lost the goal");
+  },
+  async "the hardware pill shows the mode budget and updates on mode switch"() {
+    const page = makePage({});
+    await settle();
+    assert.equal(page.$("hardware-pill").textContent, "");
+    page.server.estimates = {
+      light: { mode: "light", budget_pct: 40, max_workers: 1, running_workers: 0, gpu_util_pct: 12, ram_free_pct: 60, parallel_slots: 4 },
+      overnight: { mode: "overnight", budget_pct: 85, max_workers: 3, running_workers: 0, gpu_util_pct: 12, ram_free_pct: 60, parallel_slots: 4 }
+    };
+    await page.run("fetchState()");
+    const text = page.$("hardware-pill").textContent;
+    for (const part of ["Light 40%", "0/1 workers", "GPU 12%", "RAM 60% free"]) assert.ok(text.includes(part), text);
+    page.$("mode-overnight").onclick();
+    const next = page.$("hardware-pill").textContent;
+    for (const part of ["Overnight 85%", "0/3 workers"]) assert.ok(next.includes(part), next);
+    assert.ok(page.$("hardware-pill").title.includes("FACTORY_LIGHT_BUDGET"));
+    page.server.estimates.light = { mode: "light", budget_pct: 40, max_workers: 1, running_workers: 1, gpu_util_pct: null, ram_free_pct: null, parallel_slots: 4 };
+    page.$("mode-light").onclick();
+    await page.run("fetchState()");
+    const missing = page.$("hardware-pill").textContent;
+    for (const part of ["Light 40%", "1/1 workers", "GPU ?", "RAM ?"]) assert.ok(missing.includes(part), missing);
   }
 };
 

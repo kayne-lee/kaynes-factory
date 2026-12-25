@@ -19,12 +19,12 @@ from typing import Any
 
 from fastapi import HTTPException
 
+import hardware
 from config import (
     ANSI_RE,
     DEFAULT_MODELS,
     FRAMEWORK_ROOT,
     LM_STUDIO_URL,
-    MAX_CONCURRENT_WORKERS,
     REPO_ROOT,
     SESSION_ID_RE,
     USED_MODELS,
@@ -475,6 +475,8 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
 
     model = model or DEFAULT_MODELS[mode]
     require_model(model)
+    estimate = hardware.estimate_workers(mode)
+    cap = estimate["max_workers"]
 
     with SESSIONS_LOCK:
         existing = SESSIONS.get(worker)
@@ -491,11 +493,28 @@ def start_worker_session(worker: str, mode: str = "light", model: str = "", task
                 status_code=409,
                 detail=f"Worker '{worker}' already has a branch or worktree. Merge it, clean it up, or pick a new name",
             )
-        running_count = sum(1 for s in SESSIONS.values() if s is not None and s.status == "running")
-        if MAX_CONCURRENT_WORKERS > 0 and running_count >= MAX_CONCURRENT_WORKERS:
+        running_count = sum(1 for s in SESSIONS.values() if s is None or s.status == "running")
+        if running_count >= cap:
+            gpu = estimate["gpu_util_pct"]
+            ram = estimate["ram_free_pct"]
+            gpu_text = f"{gpu:g}%" if isinstance(gpu, (int, float)) else "unknown"
+            ram_text = f"{ram:g}% free" if isinstance(ram, (int, float)) else "unknown"
+            budget_env = "FACTORY_LIGHT_BUDGET" if mode == "light" else "FACTORY_OVERNIGHT_BUDGET"
+            if cap == 0:
+                advice = (
+                    f"Wait for GPU/RAM to free up, raise {budget_env}, switch to overnight mode, "
+                    "or raise LM Studio --parallel."
+                )
+                lead = f"Worker budget allows 0 concurrent workers for {mode} mode right now"
+            else:
+                advice = "Wait for one to finish, switch to overnight mode, or raise LM Studio --parallel."
+                lead = f"Worker budget reached for {mode} mode: {running_count}/{cap} workers running"
             raise HTTPException(
                 status_code=429,
-                detail=f"Max concurrent workers ({MAX_CONCURRENT_WORKERS}) reached; wait for one to finish or stop one first",
+                detail=(
+                    f"{lead} (budget {estimate['budget_pct']:g}%, GPU {gpu_text}, RAM {ram_text}, "
+                    f"LM Studio parallel {estimate['parallel_slots']}). {advice}"
+                ),
             )
         SESSIONS[worker] = None
 

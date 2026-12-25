@@ -31,6 +31,7 @@ from config import (
     DEFAULT_MODELS,
     FRAMEWORK_ROOT,
     MAX_FILE_BYTES,
+    MODE_BUDGET_PCT,
     REPO_ROOT,
     UI_DIR,
     WORKER_RE,
@@ -53,6 +54,7 @@ from sessions import (
     save_disk_session,
     sync_private_vault,
 )
+import hardware
 import workers as wk
 
 
@@ -129,8 +131,15 @@ def get_index():
 def get_state(session_id: str = ""):
     with wk.SESSIONS_LOCK:
         live = [s.to_dict() for s in wk.SESSIONS.values() if s is not None]
+        running = sum(1 for s in wk.SESSIONS.values() if s is None or s.status == "running")
     with wk.ORCHESTRATOR_LOCK:
         active_orch = wk.ACTIVE_RUN.session_id if wk.ACTIVE_RUN else None
+    hw = hardware.probe_hardware()
+    estimates = {}
+    for mode_name in ("light", "overnight"):
+        estimate = hardware.estimate_workers(mode_name, hw)
+        estimate["running_workers"] = running
+        estimates[mode_name] = estimate
     return {
         "repo": os.path.basename(REPO_ROOT),
         "files": list_session_files(session_id),
@@ -140,6 +149,9 @@ def get_state(session_id: str = ""):
         "active_orchestrator": active_orch,
         "models": load_models(),
         "default_models": DEFAULT_MODELS,
+        "hardware": hw,
+        "mode_budgets": MODE_BUDGET_PCT,
+        "worker_estimates": estimates,
     }
 
 
