@@ -77,6 +77,7 @@ html, body {
 .crumb { color: var(--ink-3); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .top-actions { display: flex; align-items: center; gap: 8px; }
+.hardware-pill { font-size: 11px; color: var(--ink-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 .seg {
   display: inline-flex;

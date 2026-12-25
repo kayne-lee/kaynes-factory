@@ -7,6 +7,7 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 
 ## Why Kayne's Factory
 
+- **Hardware-aware worker budget:** Each mode uses a share of your Mac's GPU/RAM budget: **Light 40%** and **Overnight 85%** by default. Factory reads live GPU usage (`ioreg`), memory pressure, CPU cores and LM Studio's loaded model parallel slots, shows the estimated worker count in the top bar, and rejects spawns above it. Override with `FACTORY_LIGHT_BUDGET` / `FACTORY_OVERNIGHT_BUDGET` (percent, 5-100); `FACTORY_MAX_WORKERS` remains an optional absolute cap.
 - **Zero API cost, 100% local LM Studio:** Switch between **Light mode** (`huihui-qwen3.5-9b-abliterated`, ~6.5 GB RAM, `nice -n 10` so your laptop stays snappy) and **Overnight mode** (`gpt-oss-20b-abliterated`, ~13 GB RAM, `caffeinate -i`). Models loaded by Factory auto-unload via `lms unload` when a run finishes or when you click **Stop all**.
 - **Clarify upfront, then run autonomously:** New sessions start with an interactive **Clarifying Questions** card (clickable options + custom input + `Skip and run`) so the Orchestrator gathers constraints once, then spawns parallel subagents, waits, merges branches, reads outputs, and loops across waves on its own.
 - **Runs outlive the browser tab:** A run belongs to the server. Close or reload the page and it keeps going; reopen it to pick up the live view. It ends when the goal is done, when you click **Stop all**, or after 8 hours.
@@ -25,6 +26,8 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
   Install the `lms` CLI from LM Studio (usually `~/.lmstudio/bin/lms`) and add it to your `PATH` so idle models can be unloaded. Any other tool-calling model you have installed in LM Studio also shows up in the model list for the Orchestrator. Set `LM_STUDIO_HOST` if LM Studio isn't on its default host/port.
 
   LM Studio's default JIT-loaded context is 8192 tokens, which is what the Orchestrator and worker budgets assume. For longer chats or larger tasks, load the model with a larger context first, for example `lms load huihui-qwen3.5-9b-abliterated --context-length 32768`, then start the app with a matching `FACTORY_CONTEXT_TOKENS=32768` so compaction budgets scale with it.
+
+  The worker estimate scales with LM Studio's `parallel` slots for the loaded model. To allow more concurrent workers, reload the model with a higher slot count, for example `lms load huihui-qwen3.5-9b-abliterated --context-length 8192 --parallel 8`. GPU readings use macOS Apple Silicon `ioreg`; on other platforms or when readings are unavailable, the estimate falls back to RAM/CPU/LM Studio data without blocking runs.
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`)
 - [GitHub CLI](https://cli.github.com) logged in with `gh auth login`, for syncing to a private GitHub vault
 
@@ -51,7 +54,8 @@ FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
 | `ui/orchestrator.py` | Orchestrator tools, start-of-session intake questions, detachable runs with an auto-continue loop, retries |
 | `ui/workers.py` | Sandboxed PTY `WorkerSession`, line-buffered progress parser, git merge/cleanup, LM Studio unload via `lms` |
 | `ui/sessions.py` | Disk-backed `sessions/<id>/` storage, auto-naming, per-session boards, private GitHub sync |
-| `ui/config.py` | Workspace paths, validators, LM Studio address (`LM_STUDIO_HOST`), model loader, symlink/traversal guards |
+| `ui/config.py` | Workspace paths, validators, LM Studio address (`LM_STUDIO_HOST`), mode budgets, model loader, symlink/traversal guards |
+| `ui/hardware.py` | GPU/RAM/CPU/LM Studio probes and the mode worker-budget estimator |
 | `ui/index.html`, `ui/static/` | Frosted dark-glass 3-pane UI (zero build step) |
 | `swarm/spawn.sh` | Isolated git worktree + macOS Seatbelt (`--native`) or Docker `sbx` launcher |
 | `swarm/worker.py` | Zero-dependency Python stdlib headless worker with DuckDuckGo web search, URL fetch, file/shell tools, crash checkpointing |
