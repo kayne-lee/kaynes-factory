@@ -348,6 +348,11 @@ const tests = {
     const next = page.$("hardware-pill").textContent;
     for (const part of ["Overnight 85%", "0/3 workers"]) assert.ok(next.includes(part), next);
     assert.ok(page.$("hardware-pill").title.includes("FACTORY_LIGHT_BUDGET"));
+    page.server.estimates.light = { mode: "light", budget_pct: 40, max_workers: 1, running_workers: 1, gpu_util_pct: null, ram_free_pct: null, parallel_slots: 4 };
+    page.$("mode-light").onclick();
+    await page.run("fetchState()");
+    const missing = page.$("hardware-pill").textContent;
+    for (const part of ["Light 40%", "1/1 workers", "GPU ?", "RAM ?"]) assert.ok(missing.includes(part), missing);
   }
 };
 

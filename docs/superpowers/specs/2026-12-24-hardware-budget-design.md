@@ -66,8 +66,9 @@ Inputs: `mode`, optional hardware snapshot (probed if omitted).
   else the maximum parallel among loaded models, else
   `max(3, min(8, cpu_cores // 2))` (4 when cores are unknown).
 - `context_tokens`: that model's `context_length`, else `config.CONTEXT_TOKENS`.
-- **GPU limit** = `max(0, floor((budget - gpu_util/100) * parallel_slots))`
-  where missing `gpu_util` is treated as `0`.
+- **GPU limit** = `max(0, floor(((budget_pct - max(0, gpu_util - 20)) / 100) * parallel_slots))`
+  where the 20-point baseline covers normal compositor/browser GPU use and missing
+  `gpu_util` is treated as `0`.
 - **RAM limit** = `floor(min(ram_total * budget, ram_total * free_pct/100) /
   max(0.5 GiB, context_tokens * 64_000))`; ignored (set to `parallel_slots`)
   when RAM data is missing.
@@ -84,10 +85,11 @@ gives 3 and 6.
 ### Enforcement (`ui/workers.py`)
 
 `start_worker_session` counts both `None` (starting) and `running` sessions,
-then computes `estimate_workers(mode)`. If the count is at/above `max_workers`,
-raise 429 with the mode, budget, GPU/RAM/parallel readings, and suggestions
-(wait, switch mode, raise LM Studio `--parallel`). The `FACTORY_MAX_WORKERS`
-cap is folded into the estimate.
+then computes `estimate_workers(mode)` before taking the lock. If the count is
+at/above `max_workers`, raise 429 with the mode, budget, GPU/RAM/parallel
+readings, and suggestions: when `max_workers == 0`, wait for GPU/RAM, raise the
+mode budget env, switch mode, or raise LM Studio `--parallel`; otherwise wait
+for a worker to finish. The `FACTORY_MAX_WORKERS` cap is folded into the estimate.
 
 ### Orchestrator prompt (`ui/orchestrator.py`)
 

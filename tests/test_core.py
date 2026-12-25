@@ -25,6 +25,8 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 WS = os.path.realpath(tempfile.mkdtemp(prefix="factory-core-test-"))
 os.environ["FACTORY_WORKSPACE"] = WS
+for _budget_env in ("FACTORY_LIGHT_BUDGET", "FACTORY_OVERNIGHT_BUDGET", "FACTORY_MAX_WORKERS"):
+    os.environ.pop(_budget_env, None)
 os.environ.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@localhost",
                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@localhost")
 sys.dont_write_bytecode = True
@@ -764,6 +766,20 @@ class ModelUnload(Base):
                 workers.start_worker_session("next", "light", task="t")
         self.assertEqual(ctx.exception.status_code, 429)
 
+    def test_zero_budget_message_mentions_budget_env(self):
+        estimate = {"mode": "light", "budget_pct": 40.0, "max_workers": 0, "parallel_slots": 4,
+                    "gpu_util_pct": 65.0, "ram_free_pct": 60.0,
+                    "limits": {"gpu": 0, "ram": 10, "cpu": 4, "env": None}}
+        with mock.patch.object(workers, "require_model", return_value="m"), \
+                mock.patch.object(hardware, "estimate_workers", return_value=estimate):
+            with self.assertRaises(HTTPException) as ctx:
+                workers.start_worker_session("next", "light", task="t")
+        self.assertEqual(ctx.exception.status_code, 429)
+        detail = ctx.exception.detail
+        self.assertIn("0 concurrent workers", detail)
+        self.assertIn("FACTORY_LIGHT_BUDGET", detail)
+        self.assertNotIn("Wait for one to finish", detail)
+
 
 class ModelList(Base):
     def test_installed_models_can_be_picked(self):
@@ -863,11 +879,15 @@ class HardwareBudget(Base):
         ])
         self.assertEqual(hardware.parse_lms_ps("not json"), [])
         self.assertEqual(hardware.parse_lms_ps('[null, 3, {"parallel": 4}]'), [])
+        for bad in ("NaN", "Infinity", "1e400"):
+            parsed = hardware.parse_lms_ps(f'[{{"modelKey":"m","parallel":{bad}}}]')
+            self.assertEqual(parsed[0]["parallel"], None, bad)
 
     def test_mode_budget_defaults_and_clamping(self):
-        self.assertEqual(set(config.MODE_BUDGET_PCT), {"light", "overnight"})
-        self.assertGreaterEqual(config.MODE_BUDGET_PCT["light"], 5)
-        self.assertLessEqual(config.MODE_BUDGET_PCT["light"], 100)
+        self.assertEqual(config.MODE_BUDGET_PCT, {"light": 40.0, "overnight": 85.0})
+        for name in ("FACTORY_LIGHT_BUDGET", "FACTORY_OVERNIGHT_BUDGET"):
+            with mock.patch.dict(os.environ, {name: "55"}):
+                self.assertEqual(config._budget_pct(name, 40), 55.0)
         with mock.patch.dict(os.environ, {"FACTORY_TEST_BUDGET": "1"}):
             self.assertEqual(config._budget_pct("FACTORY_TEST_BUDGET", 40), 5.0)
         with mock.patch.dict(os.environ, {"FACTORY_TEST_BUDGET": "200"}):
@@ -895,6 +915,14 @@ class HardwareBudget(Base):
         self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=60))["max_workers"], 0)
         self.assertEqual(hardware.estimate_workers("overnight", self.hw(gpu_util_pct=60))["max_workers"], 1)
         self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=None))["max_workers"], 1)
+
+    def test_estimate_normal_baseline_gpu_still_allows_light(self):
+        self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=25))["max_workers"], 1)
+        self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=35))["max_workers"], 1)
+        self.assertEqual(hardware.estimate_workers("overnight", self.hw(gpu_util_pct=35))["max_workers"], 2)
+        loaded8 = [{**self.HW["loaded_models"][0], "parallel": 8}]
+        self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=35, loaded_models=loaded8))["max_workers"], 2)
+        self.assertEqual(hardware.estimate_workers("overnight", self.hw(gpu_util_pct=35, loaded_models=loaded8))["max_workers"], 5)
 
     def test_estimate_ram_cpu_and_fallback(self):
         self.assertEqual(hardware.estimate_workers("overnight", self.hw(ram_free_pct=2.0))["max_workers"], 0)

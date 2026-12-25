@@ -27,7 +27,7 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 
   LM Studio's default JIT-loaded context is 8192 tokens, which is what the Orchestrator and worker budgets assume. For longer chats or larger tasks, load the model with a larger context first, for example `lms load huihui-qwen3.5-9b-abliterated --context-length 32768`, then start the app with a matching `FACTORY_CONTEXT_TOKENS=32768` so compaction budgets scale with it.
 
-  The worker estimate scales with LM Studio's `parallel` slots for the loaded model. To allow more concurrent workers, reload the model with a higher slot count, for example `lms load huihui-qwen3.5-9b-abliterated --context-length 8192 --parallel 8`. GPU readings use macOS Apple Silicon `ioreg`; on other platforms or when readings are unavailable, the estimate falls back to RAM/CPU/LM Studio data without blocking runs.
+  The worker estimate scales with LM Studio's `parallel` slots for the loaded model. To allow more concurrent workers, reload the model with a higher slot count, for example `lms load huihui-qwen3.5-9b-abliterated --context-length 8192 --parallel 8`. GPU readings use macOS Apple Silicon `ioreg` with a 20% baseline for normal compositor/browser use; on other platforms or when readings are unavailable, the estimate falls back to RAM/CPU/LM Studio data instead of failing.
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`)
 - [GitHub CLI](https://cli.github.com) logged in with `gh auth login`, for syncing to a private GitHub vault
 

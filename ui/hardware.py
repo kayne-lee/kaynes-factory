@@ -13,6 +13,7 @@ import config
 
 GIB = 1024 ** 3
 KV_BYTES_PER_TOKEN = 64_000
+GPU_BASELINE_PCT = 20.0  # normal compositor/browser GPU use that should not block Light mode
 PROBE_TTL_SECONDS = 5.0
 _PROBE_CACHE: tuple[float, dict[str, Any] | None] = (0.0, None)
 
@@ -42,13 +43,16 @@ def parse_memory_free_pct(text: str) -> float | None:
 def _as_int(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else None
     if isinstance(value, str):
         try:
-            return int(float(value))
-        except ValueError:
+            number = float(value)
+        except (ValueError, OverflowError):
             return None
+        return int(number) if math.isfinite(number) else None
     return None
 
 
@@ -134,7 +138,8 @@ def estimate_workers(mode: str, hw: dict[str, Any] | None = None) -> dict[str, A
     context = (_as_int(model.get("context_length")) if model else None) or config.CONTEXT_TOKENS
     gpu_util = hw.get("gpu_util_pct")
     gpu_util_pct = float(gpu_util) if isinstance(gpu_util, (int, float)) and not isinstance(gpu_util, bool) else 0.0
-    gpu_slots = max(0, math.floor(((budget_pct - gpu_util_pct) / 100.0) * parallel + 1e-9))
+    effective_gpu = max(0.0, gpu_util_pct - GPU_BASELINE_PCT)
+    gpu_slots = max(0, math.floor(((budget_pct - effective_gpu) / 100.0) * parallel + 1e-9))
     per_worker = max(int(0.5 * GIB), int(context) * KV_BYTES_PER_TOKEN)
     ram_total = _as_int(hw.get("ram_total_bytes"))
     free_pct = hw.get("ram_free_pct")

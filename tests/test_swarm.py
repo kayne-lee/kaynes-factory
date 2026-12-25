@@ -13,6 +13,23 @@ import threading
 os.environ.pop("FACTORY_WORKSPACE", None)  # never touch a real private vault
 os.environ["FACTORY_LIGHT_BUDGET"] = "100"
 os.environ["FACTORY_OVERNIGHT_BUDGET"] = "100"
+
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
+
+# Stub the machine probes so a busy GPU or tiny CI runner cannot change the scripted spawn count.
+HW_SHIMS = tempfile.mkdtemp(prefix="factory-hw-shims-")
+for _name, _body in {
+    "ioreg": 'echo \'  "PerformanceStatistics" = {"Device Utilization %"=0,"In use system memory"=0}\'\n',
+    "sysctl": "echo 25769803776\n",
+    "memory_pressure": "echo 'System-wide memory free percentage: 80%'\n",
+    "lms": "echo '[]'\n",
+}.items():
+    _path = os.path.join(HW_SHIMS, _name)
+    with open(_path, "w") as _f:
+        _f.write("#!/bin/sh\n" + _body)
+    os.chmod(_path, 0o755)
+os.environ["PATH"] = HW_SHIMS + os.pathsep + os.environ["PATH"]
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "evals"))
 import run  # noqa: E402
@@ -104,3 +121,4 @@ assert {m for _, m, _ in seen} == {MODEL}, detail
 assert any(w == "worker" and "Parse '1,234.56'" in r for w, _, r in seen), "worker did not get the task files: " + detail
 assert "leak.txt" not in res["log"], "a worker could read the hidden tests: " + detail
 print("PASS: scripted swarm run spawned, wrote, merged and passed the hidden tests")
+shutil.rmtree(HW_SHIMS, ignore_errors=True)
