@@ -6,6 +6,8 @@ let state = { files: [], workers: [], live_sessions: [], models: [], default_mod
 let mode = "light";
 let activeInsp = "swarm";
 let swarmView = "graph";
+let planDraft = null;
+let planDraftKey = "";
 let sessions = [];
 let currentSessionId = null;
 let chatHistory = [];
@@ -889,7 +891,182 @@ async function fetchState() {
 
 function renderSwarm() {
   renderAgentCards();
+  renderPlanPanel();
   if (swarmView === "graph") renderSwarmGraph();
+}
+
+function renderPlanPanel() {
+  const panel = document.getElementById("plan-panel");
+  if (!panel) return;
+  const cur = currentSession();
+  const plan = cur && cur.plan;
+  if (!plan || plan.status !== "proposed" || !Array.isArray(plan.steps) || !plan.steps.length) {
+    planDraft = null;
+    planDraftKey = "";
+    panel.classList.add("hidden");
+    panel.innerHTML = "";
+    return;
+  }
+  const key = `${cur.id}:${plan.updated_at || 0}:${JSON.stringify(plan.steps)}`;
+  if (key !== planDraftKey) {
+    planDraftKey = key;
+    planDraft = plan.steps.map(s => ({
+      name: s.name || "",
+      role: s.role || "general",
+      task: s.task || "",
+      mode: s.mode || "",
+      model: s.model || "",
+    }));
+  }
+  panel.classList.remove("hidden");
+  rebuild(panel, [key, planDraft.length], () => buildPlanPanel(panel));
+}
+
+function buildPlanPanel(panel) {
+  const head = document.createElement("div");
+  head.className = "plan-head";
+  const title = document.createElement("strong");
+  title.textContent = "Proposed plan";
+  const sub = document.createElement("span");
+  sub.className = "plan-sub";
+  sub.textContent = "Approve, edit a step, or reject before the Orchestrator spawns.";
+  head.append(title, sub);
+  panel.appendChild(head);
+
+  planDraft.forEach((step, i) => {
+    const row = document.createElement("div");
+    row.className = "plan-step";
+    const top = document.createElement("div");
+    top.className = "plan-row";
+    const name = document.createElement("input");
+    name.className = "plan-input plan-name";
+    name.value = step.name;
+    name.placeholder = "worker-name";
+    name.setAttribute("aria-label", `Step ${i + 1} name`);
+    name.dataset.key = `plan:${i}:name`;
+    name.oninput = (e) => { step.name = e.target.value; };
+
+    const roleSel = document.createElement("select");
+    roleSel.className = "plan-input plan-role";
+    roleSel.setAttribute("aria-label", `Step ${i + 1} role`);
+    roleSel.dataset.key = `plan:${i}:role`;
+    for (const [rid, info] of Object.entries(state.roles || {})) {
+      if (rid === "orchestrator") continue;
+      const opt = document.createElement("option");
+      opt.value = rid;
+      opt.textContent = info.label || rid;
+      roleSel.appendChild(opt);
+    }
+    roleSel.value = step.role || "general";
+    roleSel.onchange = (e) => { step.role = e.target.value; };
+
+    const modeSel = document.createElement("select");
+    modeSel.className = "plan-input plan-mode";
+    modeSel.setAttribute("aria-label", `Step ${i + 1} mode`);
+    modeSel.dataset.key = `plan:${i}:mode`;
+    for (const m of ["light", "overnight"]) {
+      const opt = document.createElement("option");
+      opt.value = m;
+      opt.textContent = m;
+      modeSel.appendChild(opt);
+    }
+    modeSel.value = step.mode || "light";
+    modeSel.onchange = (e) => { step.mode = e.target.value; };
+
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "btn ghost sm plan-remove";
+    remove.textContent = "Remove";
+    remove.dataset.key = `plan:${i}:remove`;
+    remove.setAttribute("aria-label", `Remove step ${i + 1}`);
+    remove.onclick = () => {
+      planDraft.splice(i, 1);
+      planDraftKey = "";
+      renderPlanPanel();
+    };
+    top.append(name, roleSel, modeSel, remove);
+    row.appendChild(top);
+
+    const task = document.createElement("textarea");
+    task.className = "plan-input plan-task";
+    task.rows = 2;
+    task.value = step.task;
+    task.placeholder = "Focused task brief with output path";
+    task.setAttribute("aria-label", `Step ${i + 1} task`);
+    task.dataset.key = `plan:${i}:task`;
+    task.oninput = (e) => { step.task = e.target.value; };
+    row.appendChild(task);
+
+    const model = document.createElement("select");
+    model.className = "plan-input plan-model";
+    model.setAttribute("aria-label", `Step ${i + 1} model`);
+    model.dataset.key = `plan:${i}:model`;
+    const auto = document.createElement("option");
+    auto.value = "";
+    auto.textContent = "Auto (mode default)";
+    model.appendChild(auto);
+    for (const m of state.models || []) {
+      if (m.installed === false) continue;
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = (m.name || m.id).replace(" (Local)", "");
+      model.appendChild(opt);
+    }
+    model.value = step.model || "";
+    model.onchange = (e) => { step.model = e.target.value; };
+    row.appendChild(model);
+    panel.appendChild(row);
+  });
+
+  const actions = document.createElement("div");
+  actions.className = "plan-actions";
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "btn ghost sm";
+  add.textContent = "+ Step";
+  add.dataset.key = "plan:add";
+  add.onclick = () => {
+    planDraft.push({ name: `step-${planDraft.length + 1}`, role: "general", task: "", mode: "", model: "" });
+    planDraftKey = "";
+    renderPlanPanel();
+  };
+  const reject = document.createElement("button");
+  reject.type = "button";
+  reject.className = "btn danger sm";
+  reject.textContent = "Reject";
+  reject.dataset.key = "plan:reject";
+  reject.onclick = () => submitPlan("reject");
+  const approve = document.createElement("button");
+  approve.type = "button";
+  approve.className = "btn sm";
+  approve.textContent = "Approve";
+  approve.dataset.key = "plan:approve";
+  approve.onclick = () => submitPlan("approve");
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "btn primary sm";
+  save.textContent = "Save & Approve";
+  save.dataset.key = "plan:save-approve";
+  save.onclick = () => submitPlan("approve", planDraft);
+  actions.append(add, reject, approve, save);
+  panel.appendChild(actions);
+}
+
+async function submitPlan(action, steps) {
+  try {
+    const body = { session_id: currentSessionId, action };
+    if (Array.isArray(steps)) body.steps = steps;
+    if (action === "reject") body.reason = "Rejected in Swarm tab";
+    const res = await apiPost("/api/plan", body);
+    notify(action === "approve" ? "Plan approved" : "Plan rejected");
+    const cur = currentSession();
+    if (cur && res && res.plan) cur.plan = res.plan;
+    planDraft = null;
+    planDraftKey = "";
+    fetchState();
+  } catch (err) {
+    notify(err.message || "Plan action failed");
+  }
 }
 
 function roleBadge(role) {

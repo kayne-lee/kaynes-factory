@@ -19,7 +19,7 @@ if [[ -e "$REPO_ROOT/ui/static/painting.jpg" ]]; then
 fi
 
 # 1. Zero AI-slop copy/style checks across HTML, CSS, and JS
-python3 - "$HTML" "$REPO_ROOT/ui/static/styles.css" "$REPO_ROOT/ui/static/app.js" <<'PY'
+python3 - "$HTML" "$REPO_ROOT/ui/static/styles.css" "$REPO_ROOT/ui/static/app.js" "$REPO_ROOT/ui/static/graph.js" <<'PY'
 import sys
 for path in sys.argv[1:]:
     text = open(path, encoding="utf-8").read()
@@ -30,7 +30,7 @@ for path in sys.argv[1:]:
         print(f"FAIL: text-transform: uppercase found in {path}")
         sys.exit(1)
 html_text = open(sys.argv[1], encoding="utf-8").read()
-for required in ("xterm", "agent-cards", "chat-input", "stop-all-btn", "/static/styles.css", "/static/app.js"):
+for required in ("xterm", "agent-cards", "swarm-graph", "plan-panel", "chat-input", "stop-all-btn", "/static/styles.css", "/static/graph.js", "/static/app.js"):
     if required not in html_text:
         print(f"FAIL: missing expected UI element '{required}' in ui/index.html")
         sys.exit(1)
@@ -71,7 +71,8 @@ if [[ -z "$TOKEN" ]]; then
 fi
 CSS_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/static/styles.css")"
 JS_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/static/app.js")"
-[[ "$CSS_CODE" == "200" && "$JS_CODE" == "200" ]] || { echo "FAIL: static assets returned CSS=$CSS_CODE JS=$JS_CODE"; exit 1; }
+GRAPH_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/static/graph.js")"
+[[ "$CSS_CODE" == "200" && "$JS_CODE" == "200" && "$GRAPH_CODE" == "200" ]] || { echo "FAIL: static assets returned CSS=$CSS_CODE JS=$JS_CODE GRAPH=$GRAPH_CODE"; exit 1; }
 
 # 4. GET /api/state returns files, workers, models, and live_sessions
 STATE_JSON="$(curl -sS "http://127.0.0.1:$PORT/api/state?session_id=s-test1")"
@@ -82,7 +83,19 @@ assert isinstance(data["files"], list)
 assert isinstance(data["workers"], list)
 assert isinstance(data["live_sessions"], list)
 assert isinstance(data["models"], list)
+assert isinstance(data["roles"], dict) and "planner" in data["roles"]
+assert "plan" in data
 PY
+
+NO_PLAN_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+  -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" \
+  -d '{"session_id":"s-test1","action":"approve"}' "http://127.0.0.1:$PORT/api/plan")"
+[[ "$NO_PLAN_CODE" == "404" ]] || { echo "FAIL: /api/plan without a plan returned $NO_PLAN_CODE"; exit 1; }
+
+BAD_PLAN_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+  -H "Content-Type: application/json" -H "X-Factory-Token: $TOKEN" \
+  -d '{"session_id":"s-test1","action":"maybe"}' "http://127.0.0.1:$PORT/api/plan")"
+[[ "$BAD_PLAN_CODE" == "400" ]] || { echo "FAIL: /api/plan bad action returned $BAD_PLAN_CODE"; exit 1; }
 
 # 5. Path traversal, bad session_id, and forbidden filenames are blocked on GET/POST /api/file
 TRAV_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/file?session_id=s-test1&path=../../.git/config")"

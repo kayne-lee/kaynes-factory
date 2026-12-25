@@ -28,6 +28,7 @@ from config import (
     MAX_REPLY_CHARS,
     MAX_RUN_SECONDS,
     SESSION_ID_RE,
+    WORKER_RE,
     list_session_files,
     load_models,
     require_model,
@@ -41,7 +42,9 @@ from sessions import (
     append_board_entry,
     clean_chat,
     read_board_text,
+    read_plan,
     read_session,
+    record_plan,
     record_session_worker,
     save_run,
     summarize,
@@ -139,6 +142,37 @@ ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "propose_plan",
+            "description": (
+                "Propose a multi-wave plan before spawning. Blocks until the user approves, edits, or rejects "
+                "the steps in the Swarm tab (auto-approves on timeout). Use for multi-wave research or ideation "
+                "requests; skip for simple requests. Each step is one top-level worker you will spawn after approval."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "Lowercase worker name (letters, numbers, hyphens, max 32 chars)."},
+                                "role": {"type": "string", "enum": list(ROLE_IDS)},
+                                "task": {"type": "string", "description": "Self-contained brief including output path."},
+                                "mode": {"type": "string", "enum": ["light", "overnight"]},
+                                "model": {"type": "string", "description": "Optional installed chat model id; omit for the mode default."},
+                            },
+                            "required": ["name", "role", "task"],
+                        },
+                    },
+                },
+                "required": ["steps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "wait_for_workers",
             "description": "Wait until at least one running worker finishes (or timeout seconds elapse, max 120s).",
             "parameters": {
@@ -180,6 +214,140 @@ ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+MAX_PLAN_STEPS = 12
+PLAN_LOCK = threading.Lock()
+PENDING_PLANS: dict[str, dict[str, Any]] = {}
+try:
+    _plan_env = float(os.environ.get("FACTORY_PLAN_TIMEOUT_SEC", "300") or "300")
+except ValueError:
+    _plan_env = 300.0
+PLAN_TIMEOUT_SECONDS = max(5.0, min(_plan_env, 7200.0))
+
+
+def _normalize_plan_steps(steps: Any) -> list[dict[str, str]]:
+    if not isinstance(steps, list) or not steps:
+        raise HTTPException(status_code=400, detail="Plan must have at least 1 step")
+    if len(steps) > MAX_PLAN_STEPS:
+        raise HTTPException(status_code=400, detail=f"Plan can have at most {MAX_PLAN_STEPS} steps")
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for idx, raw in enumerate(steps):
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail=f"Step {idx + 1} must be an object")
+        name = str(raw.get("name") or "").strip().lower()
+        if not WORKER_RE.match(name):
+            raise HTTPException(status_code=400, detail=f"Step {idx + 1} has an invalid name")
+        if name in seen:
+            raise HTTPException(status_code=400, detail=f"Duplicate step name '{name}'")
+        role = str(raw.get("role") or GENERAL_ROLE).strip().lower()
+        try:
+            cfg = role_config(role)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        task = raw.get("task")
+        if not isinstance(task, str) or not task.strip():
+            raise HTTPException(status_code=400, detail=f"Step '{name}' needs a non-empty task")
+        task = task.strip()
+        if len(task) > 4000:
+            raise HTTPException(status_code=400, detail=f"Step '{name}' task is too long (max 4000 chars)")
+        raw_mode = raw.get("mode")
+        if raw_mode is not None and not isinstance(raw_mode, str):
+            raise HTTPException(status_code=400, detail=f"Step '{name}' mode must be a string")
+        if role == GENERAL_ROLE and not raw_mode:
+            mode = "light"
+        else:
+            mode = (raw_mode or cfg.get("default_mode") or "light").strip().lower()
+        if mode not in ("light", "overnight"):
+            raise HTTPException(status_code=400, detail=f"Step '{name}' mode must be light or overnight")
+        raw_model = raw.get("model")
+        if raw_model is not None and not isinstance(raw_model, str):
+            raise HTTPException(status_code=400, detail=f"Step '{name}' model must be a string")
+        model = (raw_model or "").strip() or DEFAULT_MODELS[mode]
+        model = require_model(model)
+        seen.add(name)
+        out.append({"name": name, "role": role, "task": task, "mode": mode, "model": model})
+    return out
+
+
+def resolve_plan(session_id: str, action: str, steps: Any = None, reason: Any = None) -> dict[str, Any]:
+    """Approve or reject a pending proposed plan (called from POST /api/plan)."""
+    if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    if action not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="action must be approve or reject")
+    stored = read_plan(session_id)
+    if not isinstance(stored, dict):
+        raise HTTPException(status_code=404, detail="No plan for this session")
+    with PLAN_LOCK:
+        entry = PENDING_PLANS.get(session_id)
+    if entry is None:
+        raise HTTPException(status_code=409, detail="No pending plan; ask the Orchestrator to propose one again")
+    if action == "approve":
+        final_steps = _normalize_plan_steps(steps) if steps is not None else list(stored.get("steps") or [])
+        plan = {"status": "approved", "steps": final_steps, "updated_at": time.time()}
+        result = {"approved": True, "plan": plan}
+    else:
+        text = str(reason or "Rejected by user").strip()[:300] or "Rejected by user"
+        plan = {"status": "rejected", "steps": list(stored.get("steps") or []), "reason": text, "updated_at": time.time()}
+        result = {"approved": False, "reason": text, "plan": plan}
+    with PLAN_LOCK:
+        if PENDING_PLANS.get(session_id) is not entry:
+            raise HTTPException(status_code=409, detail="Plan is no longer pending")
+        entry["result"] = result
+        PENDING_PLANS.pop(session_id, None)
+    record_plan(session_id, plan)
+    entry["event"].set()
+    return {"plan": plan}
+
+
+def _propose_plan(args: dict[str, Any], session_id: str, chat_mode: str) -> dict[str, Any]:
+    try:
+        steps = _normalize_plan_steps(args.get("steps"))
+    except HTTPException as exc:
+        return {"error": str(exc.detail)}
+    plan = {"status": "proposed", "steps": steps, "updated_at": time.time()}
+    record_plan(session_id, plan)
+    entry: dict[str, Any] = {"event": threading.Event(), "result": None, "plan": plan}
+    with PLAN_LOCK:
+        prev = PENDING_PLANS.get(session_id)
+        PENDING_PLANS[session_id] = entry
+    if prev is not None:
+        with PLAN_LOCK:
+            if prev.get("result") is None:
+                prev["result"] = {"approved": False, "reason": "Replaced by a newer plan"}
+        prev["event"].set()
+    run = wk.ACTIVE_RUN
+    stopping = run.stopping if run is not None and getattr(run, "session_id", "") == session_id else None
+    deadline = time.time() + max(0.01, float(PLAN_TIMEOUT_SECONDS))
+    while not entry["event"].wait(0.2):
+        if stopping is not None and stopping.is_set():
+            stop_plan = {**plan, "status": "expired", "updated_at": time.time()}
+            won = False
+            with PLAN_LOCK:
+                if PENDING_PLANS.get(session_id) is entry and entry["result"] is None:
+                    PENDING_PLANS.pop(session_id, None)
+                    entry["result"] = {"approved": False, "reason": "Run stopped before the plan was approved", "plan": stop_plan}
+                    won = True
+            if won:
+                record_plan(session_id, stop_plan)
+                break
+            continue
+        if time.time() >= deadline:
+            auto_plan = {**plan, "status": "approved", "auto_approved": True, "updated_at": time.time()}
+            won = False
+            with PLAN_LOCK:
+                if PENDING_PLANS.get(session_id) is entry and entry["result"] is None:
+                    PENDING_PLANS.pop(session_id, None)
+                    entry["result"] = {"approved": True, "auto_approved": True, "plan": auto_plan}
+                    won = True
+            if won:
+                record_plan(session_id, auto_plan)
+                break
+    while entry["result"] is None:
+        entry["event"].wait(0.05)
+    return entry["result"]
 
 
 def _default_intake_questions() -> list[dict[str, Any]]:
@@ -280,11 +448,17 @@ def _status_line(tool: str, t_args: dict[str, Any], res: dict[str, Any], chat_mo
         return "Posted a progress update to the Board."
     if tool == "web_search":
         return f"Searched the web for \"{str(t_args.get('query', ''))[:80]}\"."
+    if tool == "propose_plan":
+        if res.get("approved"):
+            return "Plan approved. Starting the proposed steps."
+        return f"Plan not approved: {res.get('reason', 'cancelled')}."
     return None
 
 
 def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: str) -> dict[str, Any]:
     try:
+        if name == "propose_plan":
+            return _propose_plan(args, session_id, chat_mode)
         if name == "spawn_worker":
             w_name = str(args.get("name", "")).strip().lower()
             w_task = str(args.get("task", "")).strip()
@@ -900,7 +1074,15 @@ async def start_run(body: dict[str, Any]) -> StreamingResponse:
         "(do not paste one worker's conclusions or your preferred thesis into another worker's brief); "
         "pool ideas only after they exist, then critique and synthesize."
     ]
-    system_parts.extend(role_lines + model_lines)
+    plan_lines = [
+        "PLANNING: For multi-wave research or ideation requests, call propose_plan first with the top-level steps "
+        "you intend (name, role, focused task brief with an output path, optional mode/model), then spawn the "
+        "approved steps. The user can edit or reject the plan in the Swarm tab. Skip propose_plan for simple "
+        "requests. For ideation, a typical approved shape is Scouts/Analysts, then 2 or more independent Creators "
+        "on different briefs (and different installed models when the budget allows), then Critic, then Synthesizer; "
+        "for research, Scout then Analyst then Synthesizer."
+    ]
+    system_parts.extend(role_lines + model_lines + plan_lines)
     est = hardware.estimate_workers(chat_mode)
     gpu = est["gpu_util_pct"]
     ram = est["ram_free_pct"]

@@ -886,6 +886,112 @@ class NestedDelegation(Base):
         self.assertEqual((parent.status, child.status), ("exited", "exited"))
 
 
+class PlanGate(Base):
+    def setUp(self):
+        super().setUp()
+        orchestrator.PENDING_PLANS.clear()
+        self.enterContext(mock.patch.object(orchestrator, "require_model", side_effect=lambda m: m))
+
+    def start(self, steps, sid="s-plan"):
+        out = {}
+        def run():
+            out["res"] = orchestrator._execute_tool("propose_plan", {"steps": steps}, sid, "light")
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        for _ in range(200):
+            with orchestrator.PLAN_LOCK:
+                if sid in orchestrator.PENDING_PLANS:
+                    return t, out
+            time.sleep(0.01)
+        self.fail("propose_plan never registered a pending plan")
+
+    def test_plan_step_validation(self):
+        good = {"name": "scout-1", "role": "scout", "task": "map it"}
+        steps = orchestrator._normalize_plan_steps([good])
+        self.assertEqual(steps, [{"name": "scout-1", "role": "scout", "task": "map it", "mode": "light", "model": config.DEFAULT_MODELS["light"]}])
+        self.assertEqual(orchestrator._normalize_plan_steps([{"name": "p-1", "role": "planner", "task": "plan"}])[0]["mode"], "overnight")
+        for bad in [
+            [], "nope", [None],
+            [{"name": "Bad Name", "role": "scout", "task": "x"}],
+            [good, dict(good)],
+            [{"name": "a", "role": "wizard", "task": "x"}],
+            [{"name": "a", "role": "scout", "task": "   "}],
+            [{"name": "a", "role": "scout", "task": "x" * 4001}],
+            [{"name": "a", "role": "scout", "task": "x", "mode": "turbo"}],
+            [{"name": "a", "role": "scout", "task": "x", "model": 3}],
+            [{"name": f"a{i}", "role": "scout", "task": "x"} for i in range(13)],
+        ]:
+            with self.assertRaises(HTTPException) as ctx:
+                orchestrator._normalize_plan_steps(bad)
+            self.assertEqual(ctx.exception.status_code, 400, bad)
+        with mock.patch.object(orchestrator, "require_model", side_effect=HTTPException(400, "not installed")):
+            with self.assertRaises(HTTPException) as ctx:
+                orchestrator._normalize_plan_steps([{**good, "model": "nope"}])
+            self.assertIn("not installed", ctx.exception.detail)
+
+    def test_approve_with_edited_steps_unblocks_orchestrator(self):
+        t, out = self.start([{"name": "scout-1", "role": "scout", "task": "map the market"}])
+        stored = sessions.read_plan("s-plan")
+        self.assertEqual(stored["status"], "proposed")
+        edited = [{"name": "scout-2", "role": "scout", "task": "edited brief", "mode": "overnight", "model": "alt-light"}]
+        res = orchestrator.resolve_plan("s-plan", "approve", edited)
+        self.assertEqual(res["plan"]["status"], "approved")
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(out["res"]["approved"])
+        self.assertEqual(out["res"]["plan"]["steps"][0]["name"], "scout-2")
+        self.assertEqual(out["res"]["plan"]["steps"][0]["mode"], "overnight")
+        self.assertEqual(out["res"]["plan"]["steps"][0]["model"], "alt-light")
+        self.assertEqual(sessions.read_plan("s-plan")["status"], "approved")
+        self.assertEqual(orchestrator.PENDING_PLANS, {})
+
+    def test_reject_unblocks_with_reason(self):
+        t, out = self.start([{"name": "scout-1", "role": "scout", "task": "map"}])
+        res = orchestrator.resolve_plan("s-plan", "reject", reason="too narrow")
+        self.assertEqual(res["plan"]["status"], "rejected")
+        self.assertEqual(res["plan"]["reason"], "too narrow")
+        t.join(5)
+        self.assertEqual(out["res"]["approved"], False)
+        self.assertIn("too narrow", out["res"]["reason"])
+        self.assertEqual(sessions.read_plan("s-plan")["status"], "rejected")
+
+    def test_timeout_auto_approves(self):
+        with mock.patch.object(orchestrator, "PLAN_TIMEOUT_SECONDS", 0.05):
+            t, out = self.start([{"name": "scout-1", "role": "scout", "task": "map"}])
+            t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual((out["res"]["approved"], out["res"]["auto_approved"]), (True, True))
+        stored = sessions.read_plan("s-plan")
+        self.assertEqual((stored["status"], stored["auto_approved"]), ("approved", True))
+
+    def test_run_stop_releases_waiter(self):
+        fake_run = types.SimpleNamespace(session_id="s-plan", stopping=threading.Event())
+        with mock.patch.object(workers, "ACTIVE_RUN", fake_run):
+            t, out = self.start([{"name": "scout-1", "role": "scout", "task": "map"}])
+            fake_run.stopping.set()
+            t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(out["res"]["approved"], False)
+        self.assertIn("stopped", out["res"]["reason"].lower())
+        self.assertEqual(sessions.read_plan("s-plan")["status"], "expired")
+
+    def test_resolve_errors_and_state_plan(self):
+        with self.assertRaises(HTTPException) as ctx:
+            orchestrator.resolve_plan("s-plan", "approve")
+        self.assertEqual(ctx.exception.status_code, 404)
+        sessions.record_plan("s-plan", {"status": "proposed", "steps": [{"name": "a", "role": "scout", "task": "x", "mode": "light", "model": "m"}]})
+        with self.assertRaises(HTTPException) as ctx:
+            orchestrator.resolve_plan("s-plan", "approve")
+        self.assertEqual(ctx.exception.status_code, 409)
+        with self.assertRaises(HTTPException) as ctx:
+            orchestrator.resolve_plan("s-plan", "maybe")
+        self.assertEqual(ctx.exception.status_code, 400)
+        with mock.patch.object(hardware, "probe_hardware", return_value=RolesAndModels.HW), \
+             mock.patch.object(server, "load_models", return_value=[]):
+            state = server.get_state("s-plan")
+        self.assertEqual(state["plan"]["status"], "proposed")
+
+
 class FakeLMStudio:
     """A stub LM Studio on a random port. Queue /v1/chat/completions replies in `chats`: lists of chunks, or an int status."""
 
@@ -1316,6 +1422,28 @@ class Runs(RunBase):
         self.assertIn("light", system.lower())
         self.assertIn("40%", system)
         self.assertIn("1 concurrent", system)
+
+    async def test_propose_plan_waits_for_approval_then_continues(self):
+        step = {"name": "scout-1", "role": "scout", "task": "map the market"}
+        self.stub.chats = [self.tool("propose_plan", steps=[step]), [{"message": {"content": "Plan done."}}, {"done": True}]]
+        response = await self.start()
+
+        async def approver():
+            for _ in range(200):
+                if orchestrator.PENDING_PLANS:
+                    break
+                await asyncio.sleep(0.02)
+            edited = [{"name": "scout-1", "role": "scout", "task": "map the edited market"}]
+            orchestrator.resolve_plan("s-1", "approve", edited)
+
+        task = asyncio.create_task(approver())
+        events = await self.events(response)
+        await task
+        tool_results = [e["tool_result"]["result"] for e in events if "tool_result" in e]
+        self.assertTrue(tool_results and tool_results[0]["approved"])
+        self.assertEqual(tool_results[0]["plan"]["steps"][0]["task"], "map the edited market")
+        self.assertEqual(events[-1], {"done": True, "done_reason": "stop"})
+        self.assertEqual(sessions.read_plan("s-1")["status"], "approved")
 
     async def test_context_limit_400_is_not_retried(self):
         self.stub.chats = [(400, "request (10010 tokens) exceeds the available context size (8192 tokens), try increasing it")]

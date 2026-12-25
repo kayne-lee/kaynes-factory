@@ -72,6 +72,13 @@ function makePage({ files = {}, chat }) {
     if (url === "/api/sessions/stop_all") { server.active = null; page.push?.({ done: true, done_reason: "stopped" }); return json({ message: "Stopped" }); }
     if (url.startsWith("/api/state")) return json({ files: server.files, workers: server.workers, live_sessions: server.live, models: server.models, default_models: { light: "m-light", overnight: "m-night" }, active_coordinator: server.active, hardware: server.hardware || {}, mode_budgets: { light: 40, overnight: 85 }, worker_estimates: server.estimates || {}, roles: server.roles || {}, plan: server.plan || null });
     if (url.startsWith("/api/sessions?")) return json({ sessions: [] });
+    if (url === "/api/plan" && body) {
+      server.planCalls = [...(server.planCalls || []), body];
+      const cur = server.sessions.find(s => s.id === body.session_id) || server.sessions[0];
+      if (body.action === "approve") cur.plan = { status: "approved", steps: body.steps || cur.plan?.steps || [], updated_at: 2 };
+      else cur.plan = { status: "rejected", steps: cur.plan?.steps || [], updated_at: 2 };
+      return json({ plan: cur.plan });
+    }
     if (url === "/api/sessions" && body) { server.saved = body; return json({ session: {} }); }
     if (url === "/api/sessions") return json({ sessions: server.sessions });
     if (url.startsWith("/api/file")) { const f = files[new URLSearchParams(url.split("?")[1]).get("path")]; return json(f.data, f.ok); }
@@ -437,6 +444,40 @@ const tests = {
     page.$("swarm-view-graph").onclick();
     assert.ok(!page.$("swarm-graph-wrap").classList.contains("hidden"));
     assert.ok(page.$("swarm-list-wrap").classList.contains("hidden"));
+  },
+  async "plan panel previews steps, saves edits, approves and rejects"() {
+    const page = makePage({});
+    await settle();
+    page.run(`state.roles = { scout: { label: "Scout", color: "#38bdf8" }, general: { label: "Worker", color: "#94a3b8" } };
+      state.models = [{ id: "m-light", name: "Light (Local)", installed: true }, { id: "m-night", name: "Night (Local)", installed: false }];
+      sessions[0].plan = { status: "proposed", updated_at: 1, steps: [{ name: "scout-1", role: "scout", task: "map market", mode: "light", model: "m-light" }] };
+      renderSwarm();`);
+    const panel = page.$("plan-panel");
+    assert.ok(!panel.classList.contains("hidden"));
+    const all = () => panel.all();
+    assert.ok(all().some(el => el.dataset.key === "plan:0:task" && el.value === "map market"));
+    const graphInner = page.$("swarm-graph").children[0];
+    assert.ok(graphInner.children.some(c => c.dataset.node === "scout-1" && c.dataset.status === "planned"));
+    const task = all().find(el => el.dataset.key === "plan:0:task");
+    task.value = "map market and adjacent niches";
+    task.oninput({ target: task });
+    all().find(el => el.dataset.key === "plan:save-approve").onclick();
+    await settle();
+    const approve = page.server.planCalls.at(-1);
+    assert.equal(approve.action, "approve");
+    assert.equal(approve.session_id, "s-1");
+    assert.equal(approve.steps[0].name, "scout-1");
+    assert.equal(approve.steps[0].task, "map market and adjacent niches");
+    assert.ok(panel.classList.contains("hidden"), "panel hides after approval");
+
+    page.run(`sessions[0].plan = { status: "proposed", updated_at: 3, steps: [{ name: "critic-1", role: "general", task: "review it", mode: "light", model: "" }] };
+      renderSwarm();`);
+    assert.ok(!panel.classList.contains("hidden"));
+    all().find(el => el.dataset.key === "plan:reject").onclick();
+    await settle();
+    assert.equal(page.server.planCalls.at(-1).action, "reject");
+    assert.ok(panel.classList.contains("hidden"));
+    assert.ok(!page.$("swarm-graph-wrap").classList.contains("hidden"));
   }
 };
 

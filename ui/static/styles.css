@@ -839,3 +839,36 @@ details.thinking-box summary { cursor: pointer; color: var(--ink-3); font-weight
   from { background-position: 200% 0; }
   to { background-position: -200% 0; }
 }
+
+/* Plan preview panel */
+.plan-panel {
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: rgba(15, 17, 23, 0.72);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.plan-head { display: flex; flex-direction: column; gap: 2px; }
+.plan-head strong { font-size: 12.5px; font-weight: 600; }
+.plan-sub { font-size: 11.5px; color: var(--ink-3); }
+.plan-step { border: 1px solid var(--border); border-radius: 7px; padding: 7px; display: flex; flex-direction: column; gap: 6px; }
+.plan-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.plan-input {
+  background: rgba(9, 10, 14, 0.66);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  font: inherit;
+  font-size: 11.5px;
+  border-radius: 5px;
+  padding: 4px 6px;
+  min-width: 0;
+}
+.plan-input:focus { outline: none; border-color: var(--border-strong); }
+.plan-name { flex: 1 1 90px; font-family: var(--font-mono); }
+.plan-role, .plan-mode, .plan-model { flex: 0 1 auto; }
+.plan-task { width: 100%; resize: vertical; min-height: 44px; }
+.plan-model { width: 100%; }
+.plan-remove { margin-left: auto; }
+.plan-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }

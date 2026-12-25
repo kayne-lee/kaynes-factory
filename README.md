@@ -7,6 +7,10 @@ A local-first, sandboxed multi-agent **Orchestrator & Swarm** command center for
 
 ## Why Kayne's Factory
 
+- **Role templates and a live swarm graph:** Spawn workers as **Scout**, **Deep-Dive Analyst**, **Planner**, **Creator**, **Critic**, or **Synthesizer** (or an un-roled general worker). The Swarm tab opens on a colour-coded graph of the Orchestrator and its helpers with pulsing running nodes, waiting Planners, dashed planned steps, merged/failed states, and click-through to each worker's drawer. List view is still one click away.
+- **Per-spawn model overrides:** Roles pick a default mode; each `spawn_worker` call (and plan step) may override `model` with any installed chat model so parallel Creators or a Critic can use a different family. Keep `mode` matched to model size because `mode` drives the hardware budget.
+- **Planner-led helpers:** A Planner can spawn up to 3 leaf helpers (`scout`, `analyst`, `creator`) through a private file control directory, wait for them without consuming hardware budget, and merge their branches into its own branch. Depth is capped at 2 (Orchestrator -> Planner -> leaf). The Orchestrator remains the only merger into `main`.
+- **Plan preview gate:** For multi-wave work the Orchestrator can call `propose_plan`; the Swarm tab shows editable dashed planned nodes where you can add/remove/edit steps, change modes or models, approve, or reject before any worker spawns. Timeout auto-approves (`FACTORY_PLAN_TIMEOUT_SEC`, default 300s).
 - **Hardware-aware worker budget:** Each mode uses a share of your Mac's GPU/RAM budget: **Light 40%** and **Overnight 85%** by default. Factory reads live GPU usage (`ioreg`), memory pressure, CPU cores and LM Studio's loaded model parallel slots, shows the estimated worker count in the top bar, and rejects spawns above it. Override with `FACTORY_LIGHT_BUDGET` / `FACTORY_OVERNIGHT_BUDGET` (percent, 5-100); `FACTORY_MAX_WORKERS` remains an optional absolute cap.
 - **Zero API cost, 100% local LM Studio:** Switch between **Light mode** (`huihui-qwen3.5-9b-abliterated`, ~6.5 GB RAM, `nice -n 10` so your laptop stays snappy) and **Overnight mode** (`gpt-oss-20b-abliterated`, ~13 GB RAM, `caffeinate -i`). Models loaded by Factory auto-unload via `lms unload` when a run finishes or when you click **Stop all**.
 - **Clarify upfront, then run autonomously:** New sessions start with an interactive **Clarifying Questions** card (clickable options + custom input + `Skip and run`) so the Orchestrator gathers constraints once, then spawns parallel subagents, waits, merges branches, reads outputs, and loops across waves on its own.
@@ -55,16 +59,45 @@ FACTORY_WORKSPACE=/path/to/your-private-vault ./swarm/ui.sh
 | `ui/workers.py` | Sandboxed PTY `WorkerSession`, line-buffered progress parser, git merge/cleanup, LM Studio unload via `lms` |
 | `ui/sessions.py` | Disk-backed `sessions/<id>/` storage, auto-naming, per-session boards, private GitHub sync |
 | `ui/config.py` | Workspace paths, validators, LM Studio address (`LM_STUDIO_HOST`), mode budgets, model loader, symlink/traversal guards |
+| `ui/roles.py` | Fixed role templates (prompt, colour, default mode, allowed child roles) |
+| `ui/broker.py` | Per-worker control-directory broker for Planner -> leaf spawning, waiting, and parent-branch merges |
 | `ui/hardware.py` | GPU/RAM/CPU/LM Studio probes and the mode worker-budget estimator |
-| `ui/index.html`, `ui/static/` | Frosted dark-glass 3-pane UI (zero build step) |
-| `swarm/spawn.sh` | Isolated git worktree + macOS Seatbelt (`--native`) or Docker `sbx` launcher |
-| `swarm/worker.py` | Zero-dependency Python stdlib headless worker with DuckDuckGo web search, URL fetch, file/shell tools, crash checkpointing |
+| `ui/index.html`, `ui/static/` | Frosted dark-glass 3-pane UI (zero build step); `graph.js` renders the live swarm graph |
+| `swarm/spawn.sh` | Isolated git worktree + macOS Seatbelt (`--native`) or Docker `sbx` launcher; optional `--base` for nested branches |
+| `swarm/worker.py` | Zero-dependency Python stdlib headless worker with DuckDuckGo web search, URL fetch, file/shell tools, crash checkpointing, and optional helper tools for spawning roles |
 | `site/` | Static marketing landing page deployed to Vercel |
-| `tests/` | Automated UI/API/security (`test_ui.sh`), secret guard (`test_pre_commit.sh`), and Seatbelt sandbox (`test_sandbox.sh`) suites |
+| `tests/` | Automated UI/API/security (`test_ui.sh`), secret guard (`test_pre_commit.sh`), Seatbelt sandbox (`test_sandbox.sh`), core, UI-logic, eval, and scripted-swarm suites |
+
+## Roles, models, and nested helpers
+
+Every `spawn_worker` call (from the Orchestrator) and every `propose_plan` step can take a role. The roster is fixed, but the Orchestrator chooses which roles run and in what waves from what it found:
+
+| Role | Default mode | Can spawn | Purpose |
+| :--- | :--- | :--- | :--- |
+| `scout` | light | none | Breadth-first research; captures contrarian and anomalous sources too |
+| `analyst` | light | none | One-thread deep dive; verification, contradictions, open questions |
+| `planner` | overnight | `scout`, `analyst`, `creator` | Turns findings into a plan or directions; may spawn, wait for, and merge up to 3 leaf helpers |
+| `creator` | overnight | none | Concrete artifacts, or 3-6 labelled divergent concepts (incremental / stretch / moonshot) |
+| `critic` | overnight | none | Steelmans ideas, separates fatal flaws from what-would-need-to-be-true, proposes ambitious rewrites |
+| `synthesizer` | overnight | none | Merges inputs into the final deliverable, ranking novelty x feasibility |
+
+Omit `role` for an ad-hoc general worker (the existing behaviour). The Orchestrator prompt lists the roles, tells it to give each worker a focused brief with an explicit output path, and encourages a plan first for multi-wave requests.
+
+**Models.** Roles do not own dedicated models. A role's default `mode` picks `ui/config.py`'s `DEFAULT_MODELS` (`huihui-qwen3.5-9b-abliterated` for light, `gpt-oss-20b-abliterated` for overnight). Pass `model` on `spawn_worker`, a plan step, or a Planner's child spawn to override with any installed tool-capable LM Studio chat model; embedding models are rejected. `mode` still selects the hardware budget and niceness, so when overriding with a larger or smaller model pass the matching `mode` (for example `mode: "overnight", model: "hermes-4-14b-abliterated-mlx"`). For ideation, give parallel Creators or the Critic a different model family when the budget allows so the swarm does not share one model's blind spots.
+
+**Nested delegation.** A Planner runs `spawn_worker`, `wait_for_children`, and `merge_child` through its private control directory under `sessions/<sid>/.control/<worker>/`; it cannot reach the Command Center API. Limits: only roles with `can_spawn` can spawn, depth is capped at 2, and each worker may have at most 3 direct children. A child branches from its parent's branch and merges back into the parent's worktree; conflicts abort the merge and are reported to the Planner for the Orchestrator to resolve, never force-overwritten. Stopping a worker stops its descendants first; a parent that exits naturally leaves its running children to finish under the Orchestrator. Waiting Planners are excluded from the hardware budget (they are not calling the model), while the Orchestrator still waits for active descendants. A spawn-time cap check can be briefly exceeded when a waiting Planner wakes while its child holds the last slot; LM Studio queues the extra request.
+
+**Plan preview.** For multi-wave research or ideation the Orchestrator calls `propose_plan` with top-level steps (name, role, task, optional mode/model). The run waits while the Swarm tab shows dashed planned nodes and an edit form: add or remove steps, change name/role/mode/model/task, then **Approve**, **Save & Approve**, or **Reject**. With no action the plan auto-approves after `FACTORY_PLAN_TIMEOUT_SEC` (default 300, clamped 5-7200); stopping the run releases the waiter. After approval the Orchestrator still issues the `spawn_worker` calls itself.
+
+**Swarm graph.** The Swarm tab defaults to **Graph** (toggle to **List** for the card stack). Nodes are coloured by role and show status: running pulses, waiting uses a dashed ring, planned steps are dashed outlines, merged/finished are steady, failed is red. Clicking a live or completed node opens the existing agent drawer. Role labels and status text are present in the node and aria-label, and `prefers-reduced-motion` disables the pulse/edge animations. The graph can hold up to the 40 completed records plus active workers; older ones are replaced by the completed-record cap.
+
+**Creativity by design.** For ideation the Orchestrator is told to diverge before converging: independent Creators do a blind first pass (no shared conclusions or preferred thesis), produce several labelled concepts with varied mechanisms and one counterintuitive option, and only then pass the pool to the Critic and Synthesizer. The honest limit: local 9B/20B models can still be convergent; this raises the ceiling through diversity, blind passes, and structured divergence, not a guarantee of novelty.
+
+**Not supported:** resuming a dead worker (spawn a new named helper and point it at the old files), trees deeper than Planner -> leaf, persistent agent inboxes, and nested spawning in interactive or `sbx` workers.
 
 ## Security Model
 
-- **Filesystem isolation:** Seatbelt denies `$HOME` reads and sibling worktrees by default, allowing writes only inside the worker's own worktree, its session board, and per-worker `TMPDIR`.
+- **Filesystem isolation:** Seatbelt denies `$HOME` reads and sibling worktrees by default, allowing writes only inside the worker's own worktree, its session board, per-worker `TMPDIR`, and (for session workers) that worker's own control directory under `sessions/<sid>/.control/<worker>/`. Other workers' control directories stay blocked.
 - **Network isolation:** On localhost, `--task` and `--exec` workers can reach only the LM Studio port (1234, or the port in a localhost `LM_STUDIO_HOST`), so they can't call the Command Center or a server they start themselves. Interactive OpenCode workers need their own local server, so they can still reach every localhost port. All workers can reach the internet on ports 80 and 443.
 - **Git RCE protection:** Writes to `.git/hooks`, `.git/config*`, `HEAD`, `refs/heads/main`, and `refs/remotes` are explicitly blocked at the kernel level.
 - **Localhost-only Web UI:** Bound strictly to `127.0.0.1`, protected with Host allowlisting (DNS rebinding), Origin + `Sec-Fetch-Site` + per-startup `X-Factory-Token` (CSRF), and strict CSP.

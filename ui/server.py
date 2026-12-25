@@ -44,7 +44,7 @@ from config import (
     safe_session_file_path,
     tokens_match,
 )
-from orchestrator import attach_run, compact_chat_messages, generate_intake_questions, start_run
+from orchestrator import attach_run, compact_chat_messages, generate_intake_questions, resolve_plan, start_run
 from roles import public_roles
 from sessions import (
     append_board_entry,
@@ -52,6 +52,7 @@ from sessions import (
     generate_session_title,
     list_disk_sessions,
     read_board_text,
+    read_plan,
     save_disk_session,
     sync_private_vault,
 )
@@ -151,6 +152,7 @@ def get_state(session_id: str = ""):
         "models": load_models(),
         "default_models": DEFAULT_MODELS,
         "roles": public_roles(),
+        "plan": read_plan(session_id) if session_id else None,
         "hardware": hw,
         "mode_budgets": MODE_BUDGET_PCT,
         "worker_estimates": estimates,
@@ -210,6 +212,17 @@ async def save_session_api(request: Request):
         body.pop("messages", None)  # the run saves this chat itself, and a page may be behind it
     rec = await asyncio.to_thread(save_disk_session, body)
     return {"session": rec}
+
+
+@app.post("/api/plan")
+async def plan_api(request: Request):
+    body = await read_json_object(request)
+    sid = body.get("session_id")
+    action = body.get("action")
+    if not isinstance(sid, str) or not isinstance(action, str):
+        raise HTTPException(status_code=400, detail="session_id and action are required")
+    res = await asyncio.to_thread(resolve_plan, sid, action, body.get("steps"), body.get("reason"))
+    return res
 
 
 @app.post("/api/sessions/title")
