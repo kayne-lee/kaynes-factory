@@ -562,6 +562,16 @@ class UiServer(Base):
             self.assertEqual(self.get(url).status_code, 200, url)
 
 
+    def test_state_includes_hardware_budget(self):
+        with mock.patch.object(hardware, "probe_hardware", return_value=HardwareBudget.HW):
+            state = server.get_state()
+        self.assertEqual(state["hardware"]["ram_total_bytes"], 24 * 1024**3)
+        self.assertEqual(state["mode_budgets"], config.MODE_BUDGET_PCT)
+        self.assertEqual(state["worker_estimates"]["light"]["max_workers"], 1)
+        self.assertEqual(state["worker_estimates"]["overnight"]["max_workers"], 3)
+        self.assertIn("running_workers", state["worker_estimates"]["light"])
+
+
 def fake_worker(name, sid, status="exited", exit_code=0):
     """A WorkerSession with full buffers and no process behind it."""
     s = workers.WorkerSession.__new__(workers.WorkerSession)
@@ -727,6 +737,32 @@ class ModelUnload(Base):
         with mock.patch.object(workers, "ACTIVE_RUN", types.SimpleNamespace(session_id="s-2")):
             self.assertEqual(workers.stop_all_for_session("s-1")["unloaded_models"], [])
         self.assertIn(self.model_name, self.loaded_now())
+
+
+    def test_hardware_budget_blocks_spawn_with_clear_429(self):
+        fake_worker("busy", "s-1", status="running")
+        estimate = {"mode": "light", "budget_pct": 40.0, "max_workers": 1, "parallel_slots": 4,
+                    "gpu_util_pct": 50.0, "ram_free_pct": 60.0,
+                    "limits": {"gpu": 1, "ram": 10, "cpu": 4, "env": None}}
+        with mock.patch.object(workers, "require_model", return_value="m"), \
+                mock.patch.object(hardware, "estimate_workers", return_value=estimate):
+            with self.assertRaises(HTTPException) as ctx:
+                workers.start_worker_session("next", "light", task="t")
+        self.assertEqual(ctx.exception.status_code, 429)
+        detail = ctx.exception.detail
+        for part in ("light", "1/1", "40%", "GPU 50%", "RAM 60%", "parallel 4"):
+            self.assertIn(part, detail)
+
+    def test_starting_worker_counts_against_hardware_budget(self):
+        workers.SESSIONS["starting"] = None
+        estimate = {"mode": "light", "budget_pct": 40.0, "max_workers": 1, "parallel_slots": 4,
+                    "gpu_util_pct": 0.0, "ram_free_pct": 60.0,
+                    "limits": {"gpu": 1, "ram": 10, "cpu": 4, "env": None}}
+        with mock.patch.object(workers, "require_model", return_value="m"), \
+                mock.patch.object(hardware, "estimate_workers", return_value=estimate):
+            with self.assertRaises(HTTPException) as ctx:
+                workers.start_worker_session("next", "light", task="t")
+        self.assertEqual(ctx.exception.status_code, 429)
 
 
 class ModelList(Base):
@@ -974,6 +1010,15 @@ class Runs(RunBase):
         await self.start()
         await self.finish(workers.ACTIVE_RUN)
         self.assertEqual((await self.events(await self.start("again")))[-1], {"done": True, "done_reason": "stop"})
+
+    async def test_system_prompt_includes_hardware_budget(self):
+        with mock.patch.object(hardware, "probe_hardware", return_value=HardwareBudget.HW):
+            await self.events(await self.start())
+        system = self.stub.requests[0][1]["messages"][0]["content"]
+        self.assertIn("HARDWARE BUDGET", system)
+        self.assertIn("light", system.lower())
+        self.assertIn("40%", system)
+        self.assertIn("1 concurrent", system)
 
     async def test_context_limit_400_is_not_retried(self):
         self.stub.chats = [(400, "request (10010 tokens) exceeds the available context size (8192 tokens), try increasing it")]

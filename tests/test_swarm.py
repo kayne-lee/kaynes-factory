@@ -11,6 +11,8 @@ import sys
 import threading
 
 os.environ.pop("FACTORY_WORKSPACE", None)  # never touch a real private vault
+os.environ["FACTORY_LIGHT_BUDGET"] = "100"
+os.environ["FACTORY_OVERNIGHT_BUDGET"] = "100"
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "evals"))
 import run  # noqa: E402
