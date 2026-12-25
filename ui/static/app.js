@@ -1649,7 +1649,8 @@ function initInspectorResizer() {
     const startWidth = inspectorWidth;
     handle.classList.add("dragging");
     document.body.classList.add("resizing-inspector");
-    const move = (ev) => applyInspectorWidth(startWidth + ((Number(ev.clientX) || 0) - startX), true);
+    // The inspector is on the right edge: dragging the divider left widens it, dragging right narrows it.
+    const move = (ev) => applyInspectorWidth(startWidth - ((Number(ev.clientX) || 0) - startX), true);
     const up = () => {
       handle.classList.remove("dragging");
       document.body.classList.remove("resizing-inspector");
@@ -1667,8 +1668,8 @@ function initInspectorResizer() {
   };
   handle.onkeydown = (e) => {
     const key = e.key;
-    if (key === "ArrowLeft") setInspectorPreferredWidth(inspectorWidth - 16);
-    else if (key === "ArrowRight") setInspectorPreferredWidth(inspectorWidth + 16);
+    if (key === "ArrowLeft") setInspectorPreferredWidth(inspectorWidth + 16);
+    else if (key === "ArrowRight") setInspectorPreferredWidth(inspectorWidth - 16);
     else if (key === "Home") setInspectorPreferredWidth(INSPECTOR_MIN_WIDTH);
     else if (key === "End") setInspectorPreferredWidth(INSPECTOR_MAX_WIDTH);
     else return;
