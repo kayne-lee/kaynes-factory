@@ -1072,13 +1072,15 @@ async function submitPlan(action, steps) {
   }
 }
 
-function roleBadge(role) {
+function roleBadge(role, name) {
   const info = state.roles?.[role || "general"] || { label: role || "Worker", color: "#94a3b8" };
+  let color = info.color || "#94a3b8";
+  if ((!role || role === "general") && window.SwarmGraph) color = window.SwarmGraph.fallbackWorkerColor(name || "");
   const span = document.createElement("span");
   span.className = "role-badge";
   span.textContent = info.label || role || "Worker";
-  span.style.color = info.color || "#94a3b8";
-  span.style.borderColor = (info.color || "#94a3b8") + "66";
+  span.style.color = color;
+  span.style.borderColor = color + "66";
   return span;
 }
 
@@ -1208,7 +1210,7 @@ function buildAgentCards(box, runningList, completedList) {
       dot.className = "dot pulsing";
       const nSpan = document.createElement("span");
       nSpan.textContent = item.name;
-      nameBox.append(dot, roleBadge(sess.role || "general"), nSpan);
+      nameBox.append(dot, roleBadge(sess.role || "general", item.name), nSpan);
       const meta = document.createElement("span");
       meta.className = "agent-sub";
       meta.textContent = `${sess.status === "waiting" ? "waiting " : ""}${sess.mode} ${sess.elapsed_sec}s`;
@@ -1250,7 +1252,7 @@ function buildAgentCards(box, runningList, completedList) {
       dot.className = "dot" + (c.status === "failed" ? " dirty" : "");
       const nSpan = document.createElement("span");
       nSpan.textContent = c.name;
-      nameBox.append(dot, roleBadge(c.role || "general"), nSpan);
+      nameBox.append(dot, roleBadge(c.role || "general", c.name), nSpan);
       const meta = document.createElement("span");
       meta.className = "agent-sub";
       meta.textContent = c.elapsed_sec ? `${c.status} ${c.elapsed_sec}s` : c.status;
@@ -1379,6 +1381,11 @@ function renderAgentDrawer(name) {
   const metaInfo = (cur && cur.worker_meta && cur.worker_meta[name]) || {};
   const roleId = sess?.role || comp?.role || metaInfo.role || "general";
   const roleLabel = state.roles?.[roleId]?.label || (roleId === "general" ? "Worker" : roleId);
+  const roleColor = (roleId === "general" && window.SwarmGraph)
+    ? window.SwarmGraph.fallbackWorkerColor(name)
+    : (state.roles?.[roleId]?.color || "#94a3b8");
+  const drawerDot = document.getElementById("drawer-dot");
+  if (drawerDot) drawerDot.style.background = roleColor;
   const modelShort = (sess && sess.model) || (comp && comp.model) || (sess || comp ? "unknown" : "branch only");
   if (sess) {
     document.getElementById("drawer-meta").textContent = `${roleLabel} | ${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed)`;
@@ -1566,10 +1573,14 @@ function closeFileDrawer() {
   hideDrawer("file-drawer");
 }
 
-function clampInspectorWidth(width) {
+function inspectorMaxWidth() {
   const vw = (typeof window !== "undefined" && window.innerWidth) || 1280;
   const viewportMax = Math.max(INSPECTOR_MIN_WIDTH, vw - 224 - 6 - 180);
-  const max = Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, viewportMax));
+  return Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, viewportMax));
+}
+
+function clampInspectorWidth(width) {
+  const max = inspectorMaxWidth();
   const n = Number(width);
   return Math.round(Math.max(INSPECTOR_MIN_WIDTH, Math.min(max, Number.isFinite(n) ? n : INSPECTOR_DEFAULT_WIDTH)));
 }
@@ -1584,7 +1595,7 @@ function applyInspectorWidth(width, rerender = false) {
   const handle = document.getElementById("inspector-resizer");
   if (handle) {
     handle.setAttribute("aria-valuemin", String(INSPECTOR_MIN_WIDTH));
-    handle.setAttribute("aria-valuemax", String(INSPECTOR_MAX_WIDTH));
+    handle.setAttribute("aria-valuemax", String(inspectorMaxWidth()));
     handle.setAttribute("aria-valuenow", String(inspectorWidth));
     handle.title = `Drag to resize the inspector sidebar (${INSPECTOR_MIN_WIDTH}-${INSPECTOR_MAX_WIDTH}px)`;
   }
@@ -1808,6 +1819,9 @@ function pollTick() {
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) fetchState(); });
 if (window.addEventListener) window.addEventListener("resize", () => {
+  const before = inspectorWidth;
+  applyInspectorWidth(inspectorWidth, false);
+  if (inspectorWidth !== before) saveInspectorWidth();
   const box = document.getElementById("swarm-graph");
   if (box) { box.dataSig = ""; renderSwarmGraph(); }
 });

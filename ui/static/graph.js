@@ -59,6 +59,11 @@
       h ^= text.charCodeAt(i);
       h = Math.imul(h, 16777619);
     }
+    h ^= h >>> 16;
+    h = Math.imul(h, 2246822507);
+    h ^= h >>> 13;
+    h = Math.imul(h, 3266489909);
+    h ^= h >>> 16;
     return h >>> 0;
   }
 
@@ -445,29 +450,82 @@
   }
 
   function layoutGraph(nodes, width) {
-    const W = Math.max(280, Number(width) || 320);
-    const count = Math.max(0, nodes.length - 1);
-    const H = Math.max(260, Math.min(620, Math.round(W * (0.82 + Math.min(0.4, count * 0.03)))));
+    const W = Math.max(180, Number(width) || 320);
+    const root = nodes.find(n => n.isRoot) || nodes[0];
+    const others = nodes.filter(n => n !== root).slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    const count = others.length;
+    const labelW = Math.max(48, Math.min(132, Math.round(W / (Math.sqrt(count + 2) + 0.8))));
+    const rootW = root ? Math.min(132, Math.max(labelW, 78)) : labelW;
+    const halfH = 21;
+    const padX = 4;
+    const rx = Math.max(18, W / 2 - Math.max(labelW, rootW) / 2 - 8);
+    const areaNeeded = (count + 1) * (labelW + 8) * (2 * halfH);
+    const ryNeeded = (areaNeeded / 0.48) / (Math.PI * Math.max(30, rx));
+    const H = Math.max(300, Math.min(1800, Math.round(2 * (ryNeeded + 36))));
     const cx = W / 2;
     const cy = H / 2;
-    const labelW = Math.max(86, Math.min(132, Math.round(W / 2.9)));
-    const maxR = Math.max(48, Math.min(W / 2 - labelW / 2 - 4, H / 2 - DOT_Y - 10));
-    const positions = {};
-    const root = nodes.find(n => n.isRoot) || nodes[0];
+    const boxes = [];
     if (root) {
-      positions[root.id] = { x: Math.round(cx - labelW / 2), y: Math.round(cy - DOT_Y), w: labelW, h: NODE_H };
+      boxes.push({ node: root, x: cx, y: cy, w: rootW, hw: rootW / 2 + padX, fixed: true });
     }
-    const others = nodes.filter(n => n !== root).slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    const n = others.length;
     const golden = Math.PI * (3 - Math.sqrt(5));
     others.forEach((node, i) => {
       const angle = i * golden + (seeded(node.id + ":angle") - 0.5) * 0.7 - Math.PI / 2;
-      const frac = Math.sqrt((i + 1.2) / (n + 0.8));
-      const radius = Math.max(36, maxR * Math.min(1, frac * (0.9 + seeded(node.id + ":r") * 0.18)));
-      const x = cx + Math.cos(angle) * radius;
-      const y = cy + Math.sin(angle) * radius;
-      positions[node.id] = { x: Math.round(x - labelW / 2), y: Math.round(y - DOT_Y), w: labelW, h: NODE_H };
+      const frac = Math.sqrt((i + 1.2) / (count + 0.8));
+      const jitter = 0.9 + seeded(node.id + ":r") * 0.18;
+      const scale = Math.min(1, frac * jitter);
+      boxes.push({
+        node, x: cx + Math.cos(angle) * rx * scale, y: cy + Math.sin(angle) * (H / 2 - 40) * scale,
+        w: labelW, hw: labelW / 2 + padX, fixed: false,
+      });
     });
+    const minX = m => m.w / 2 + padX;
+    const maxX = m => W - m.w / 2 - padX;
+    const minY = 24;
+    const maxY = H - 34;
+    const clampBox = (b) => {
+      b.x = Math.max(minX(b), Math.min(maxX(b), b.x));
+      b.y = Math.max(minY, Math.min(maxY, b.y));
+    };
+    boxes.forEach(clampBox);
+    for (let iter = 0; iter < 180; iter++) {
+      let moved = false;
+      for (let i = 0; i < boxes.length; i++) {
+        for (let j = i + 1; j < boxes.length; j++) {
+          const a = boxes[i];
+          const b = boxes[j];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const reachX = a.hw + b.hw;
+          const reachY = halfH * 2;
+          if (Math.abs(dx) >= reachX || Math.abs(dy) >= reachY) continue;
+          const ox = reachX - Math.abs(dx);
+          const oy = reachY - Math.abs(dy);
+          if (a.fixed && b.fixed) continue;
+          if (ox < oy) {
+            const dir = dx === 0 ? ((i + j) % 2 ? 1 : -1) : Math.sign(dx);
+            const push = ox + 0.5;
+            if (a.fixed) b.x += dir * push;
+            else if (b.fixed) a.x -= dir * push;
+            else { a.x -= dir * push / 2; b.x += dir * push / 2; }
+          } else {
+            const dir = dy === 0 ? (seeded(a.node.id + b.node.id) > 0.5 ? 1 : -1) : Math.sign(dy);
+            const push = oy + 0.5;
+            if (a.fixed) b.y += dir * push;
+            else if (b.fixed) a.y -= dir * push;
+            else { a.y -= dir * push / 2; b.y += dir * push / 2; }
+          }
+          moved = true;
+          clampBox(a);
+          clampBox(b);
+        }
+      }
+      if (!moved) break;
+    }
+    const positions = {};
+    for (const b of boxes) {
+      positions[b.node.id] = { x: Math.round(b.x - b.w / 2), y: Math.round(b.y - DOT_Y), w: b.w, h: NODE_H };
+    }
     return { positions, width: W, height: H };
   }
 
@@ -485,7 +543,7 @@
       container.appendChild(p);
       return;
     }
-    const width = Math.max(280, (container.clientWidth || 340) - 8);
+    const width = Math.max(180, (container.clientWidth || 340) - 8);
     const layout = layoutGraph(model.nodes, width);
     const W = layout.width;
     const pos = layout.positions;

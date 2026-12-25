@@ -8,7 +8,7 @@ const html = readFileSync(new URL("index.html", ui), "utf8");
 const source = readFileSync(new URL("static/app.js", ui), "utf8");
 const graphSource = readFileSync(new URL("static/graph.js", ui), "utf8");
 
-function makePage({ files = {}, chat }) {
+function makePage({ files = {}, chat, storage: initialStorage } = {}) {
   const document = { listeners: {}, hidden: false, body: null };
   class El {
     constructor(id = "") {
@@ -100,9 +100,16 @@ function makePage({ files = {}, chat }) {
     if (url.startsWith("/api/file")) { const f = files[new URLSearchParams(url.split("?")[1]).get("path")]; return json(f.data, f.ok); }
     return json({});
   };
+  const storage = initialStorage || new Map();
+  const windowListeners = {};
+  const win = { innerWidth: 1280, addEventListener: (type, fn) => { (windowListeners[type] ||= []).push(fn); } };
+  page.storage = storage;
+  page.window = win;
+  page.windowListeners = windowListeners;
   const ctx = vm.createContext({
     document, fetch, console, AbortController, TextDecoder, performance, structuredClone,
-    window: {}, localStorage: { getItem: () => null, setItem() {} }, confirm: () => true, prompt: () => null,
+    window: win, localStorage: { getItem: k => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => { storage.set(k, String(v)); } },
+    confirm: () => true, prompt: () => null,
     setInterval: fn => page.timers.push(fn), clearInterval() {}, clearTimeout() {},
     setTimeout: (fn, ms) => { if (ms === 2500) page.wake = fn; }
   });
@@ -505,6 +512,7 @@ const tests = {
     assert.equal(page.run("inspectorWidth"), 280);
     handle.onkeydown({ key: "End", preventDefault() {} });
     assert.equal(page.run("inspectorWidth"), 760);
+    assert.equal(page.storage.get("kaynes_factory_inspector_width_v1"), "760");
     handle.ondblclick();
     assert.equal(page.run("inspectorWidth"), 344);
     // pointer drag: resizer follows pointer and clamps at max
@@ -516,6 +524,57 @@ const tests = {
     assert.equal(page.run("inspectorWidth"), 760);
     page.document.listeners.pointerup.at(-1)({});
     assert.ok(!handle.classList.contains("dragging"));
+    assert.equal(page.storage.get("kaynes_factory_inspector_width_v1"), "760");
+
+    // width loads from storage, then re-clamps when the window shrinks
+    const savedPage = makePage({ storage: new Map([["kaynes_factory_inspector_width_v1", "520"]]) });
+    await settle();
+    assert.equal(savedPage.run("inspectorWidth"), 520);
+    assert.equal(savedPage.document.documentElement.style["--inspector-width"], "520px");
+    savedPage.run("applyInspectorWidth(760, false)");
+    savedPage.window.innerWidth = 981;
+    savedPage.windowListeners.resize.forEach(fn => fn());
+    assert.equal(savedPage.run("inspectorWidth"), 571);
+    assert.equal(savedPage.storage.get("kaynes_factory_inspector_width_v1"), "571");
+    assert.equal(savedPage.$("inspector-resizer").getAttribute("aria-valuemax"), "571");
+  },
+  async "circular layout avoids overlaps and routes every edge"() {
+    const page = makePage({});
+    await settle();
+    const geo = JSON.parse(page.run(`(() => {
+      const nodes = [{ id: "orchestrator", isRoot: true, label: "Orchestrator", status: "idle", color: "#e2e8f0" }];
+      for (let i = 0; i < 11; i++) nodes.push({ id: "worker-" + i, label: "worker-" + i, status: i % 3 ? "merged" : "running", color: "#38bdf8" });
+      const edges = nodes.filter(n => !n.isRoot).map(n => ({ from: "orchestrator", to: n.id }));
+      const L = window.SwarmGraph.layoutGraph(nodes, 332);
+      const pts = nodes.map(n => { const p = L.positions[n.id]; return { id: n.id, x: p.x + p.w / 2, y: p.y + 18, w: p.w, p }; });
+      let overlaps = 0, out = 0;
+      for (const pt of pts) {
+        if (pt.p.x < 0 || pt.p.x + pt.p.w > L.width || pt.p.y < 0 || pt.p.y + pt.p.h > L.height) out++;
+      }
+      for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) {
+        const a = pts[i], b = pts[j];
+        if (Math.abs(a.x - b.x) < (a.w + b.w) / 2 + 6 && Math.abs(a.y - b.y) < 42) overlaps++;
+      }
+      const geom = new Map(pts.map(p => [p.id, { x: p.x, y: p.y, r: window.SwarmGraph.dotSize(nodes.find(n => n.id === p.id), edges) / 2 }]));
+      const obs = [];
+      for (const p of pts) {
+        const g = geom.get(p.id);
+        obs.push({ id: p.id, kind: "circle", x: p.x, y: p.y, r: g.r });
+        obs.push({ id: p.id + ":label", kind: "rect", x: p.p.x + 2, y: p.p.y + 18 + g.r + 5, w: p.p.w - 4, h: 15 });
+      }
+      const modes = {};
+      let fallback = 0;
+      for (const e of edges) {
+        const r = window.SwarmGraph.routeEdge(geom.get(e.from), geom.get(e.to), obs, L.width, L.height, e.from, e.to);
+        modes[r.mode] = (modes[r.mode] || 0) + 1;
+        if (r.mode === "fallback") fallback++;
+      }
+      return JSON.stringify({ overlaps, out, modes, fallback, W: L.width, H: L.height });
+    })()`));
+    assert.equal(geo.overlaps, 0, JSON.stringify(geo));
+    assert.equal(geo.out, 0, JSON.stringify(geo));
+    assert.equal(geo.fallback, 0, JSON.stringify(geo));
+    assert.ok(geo.W <= 332 && geo.H >= 280, JSON.stringify(geo));
   },
   async "matte idle nodes, neon running nodes, hover activity and click-to-inspect work"() {
     const page = makePage({});
