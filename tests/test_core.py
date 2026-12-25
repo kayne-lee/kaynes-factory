@@ -197,6 +197,14 @@ class WorkerBranches(Base):
         self.assertIn("never spawned or failed to spawn", payload["error"])
         self.assertIn("list_workers", payload["error"])
 
+    def test_legacy_merged_record_without_merged_into_says_already_merged(self):
+        sessions.record_completed_worker("s-1", {
+            "name": "old", "parent": "orchestrator", "status": "merged", "summary": "Merged into main",
+        })
+        code, payload = workers.merge_worker_branch("old", "s-1")
+        self.assertEqual(code, 200)
+        self.assertIn("already merged into main", payload["message"])
+
     def test_cleanup_works_when_the_worktree_folder_is_gone(self):
         shutil.rmtree(add_worker("gone"))
         script = os.path.join(ROOT, "swarm", "cleanup.sh")
@@ -279,19 +287,24 @@ class WorkerLoop(Base):
     def alive(self, marker):
         return subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode == 0
 
+    def wait_gone(self, marker, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while self.alive(marker) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return not self.alive(marker)
+
     def test_timeout_ends_child_processes(self):
         res = worker.run_tool("run_shell", {"command": "echo before; sleep 31.4159; true"})
         self.assertIn("timed out", res["error"])
         self.assertIn("before", res["stdout"])
-        self.assertFalse(self.alive("^sleep 31.4159"))
+        self.assertTrue(self.wait_gone("^sleep 31.4159"))
 
     def test_background_processes_end_with_the_worker(self):
         res = worker.run_tool("run_shell", {"command": "sleep 27.1828 >/dev/null 2>&1 &"})
         self.assertEqual(res["exit_code"], 0)
         self.assertTrue(self.alive("^sleep 27.1828"))
         worker.kill_commands()
-        time.sleep(0.2)
-        self.assertFalse(self.alive("^sleep 27.1828"))
+        self.assertTrue(self.wait_gone("^sleep 27.1828"))
 
     def test_stop_ends_a_running_command(self):
         """SIGTERM to the real worker process must also end the command it is running."""
@@ -309,8 +322,7 @@ class WorkerLoop(Base):
             self.fail("command never started")
         proc.terminate()
         self.assertEqual(proc.wait(5), 143)
-        time.sleep(0.2)
-        self.assertFalse(self.alive("^sleep 16.1803"))
+        self.assertTrue(self.wait_gone("^sleep 16.1803"))
 
     def test_lm_studio_host_forms(self):
         for host, url in {
@@ -357,6 +369,18 @@ class WorkerLoop(Base):
         self.assertNotIn(WS, res["error"])
         res = worker.run_tool("read_file", {"path": f"{WS}/nope.md"})
         self.assertIn("File not found: nope.md", res["error"])
+        self.assertNotIn(WS, res["error"])
+
+    def test_wrong_file_type_errors_name_the_actual_path_and_next_tool(self):
+        write("dir/inside.txt", "x")
+        write("file.txt", "x")
+        res = worker.run_tool("read_file", {"path": "dir"})
+        self.assertIn("Not a file: dir", res["error"])
+        self.assertIn("list_files", res["error"])
+        self.assertNotIn(WS, res["error"])
+        res = worker.run_tool("list_files", {"path": "file.txt"})
+        self.assertIn("Not a directory: file.txt", res["error"])
+        self.assertIn("read_file", res["error"])
         self.assertNotIn(WS, res["error"])
 
     def test_session_files_are_consistent_for_read_and_list(self):

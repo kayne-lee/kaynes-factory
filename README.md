@@ -107,6 +107,7 @@ Omit `role` for an ad-hoc general worker (the existing behaviour). The Orchestra
 ## Running Tests
 
 ```bash
+bash tests/test_static.sh   # fast parse check of all shell, Python, and JS sources
 bash tests/test_pre_commit.sh
 bash tests/test_ui.sh
 bash tests/test_sandbox.sh

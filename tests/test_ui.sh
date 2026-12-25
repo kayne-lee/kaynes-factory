@@ -37,14 +37,22 @@ for required in ("xterm", "agent-cards", "swarm-graph", "plan-panel", "chat-inpu
 PY
 
 # 2. Start FastAPI server via uv on an ephemeral localhost port
-PORT=18789
+PORT="$(python3 - <<'PY'
+import socket
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PY
+)"
 LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/kaynes-factory-ui-test.XXXXXX")"
 "$LAUNCHER" "$PORT" >"$LOG_FILE" 2>&1 &
 PID=$!
 cleanup() {
   kill "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
-  rm -rf "$LOG_FILE" "$REPO_ROOT/ideas/_ui_test_note.md" "$REPO_ROOT/BOARD.md" "$REPO_ROOT/sessions"
+  rm -rf "$LOG_FILE" "$REPO_ROOT/ideas/_ui_test_note.md" "$REPO_ROOT/BOARD.md" \
+    "$REPO_ROOT/sessions/s-test1"
+  rmdir "$REPO_ROOT/sessions" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -54,6 +62,7 @@ for _ in $(seq 1 60); do
     READY=1
     break
   fi
+  kill -0 "$PID" 2>/dev/null || break
   sleep 0.25
 done
 if [[ "$READY" -ne 1 ]]; then

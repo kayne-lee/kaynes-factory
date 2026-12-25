@@ -6,9 +6,17 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -17,11 +25,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Install uv
         uses: astral-sh/setup-uv@v4
 
-      - name: Compile Python modules
-        run: python3 -m py_compile ui/config.py ui/roles.py ui/broker.py ui/hardware.py ui/sessions.py ui/workers.py ui/orchestrator.py ui/server.py swarm/worker.py evals/run.py evals/tasks.py
+      - name: Run fast syntax gate
+        run: bash tests/test_static.sh
 
       - name: Run pre-commit secret guard tests
         run: bash tests/test_pre_commit.sh
