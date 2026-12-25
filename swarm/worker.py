@@ -602,20 +602,72 @@ def run_tool(name: str, args: dict) -> dict:
         return {"error": str(exc)}
 
 
+def _poisoned_session_files_path(path: str) -> bool:
+    p = str(path or "").replace("\\", "/").strip("/")
+    if not p:
+        return False
+    parts = p.split("/")
+    return parts[0] == "sessions" and (len(parts) <= 2 or (len(parts) == 3 and parts[2] == "files"))
+
+
+def _status_entries() -> list:
+    try:
+        st = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            cwd=WORKTREE_ROOT, capture_output=True, text=True, timeout=10,
+        )
+    except Exception:
+        return []
+    if st.returncode != 0:
+        return []
+    parts = st.stdout.split("\0")
+    entries = []
+    i = 0
+    while i < len(parts):
+        item = parts[i]
+        i += 1
+        if len(item) < 4:
+            continue
+        xy, path = item[:2], item[3:]
+        entries.append((xy, path))
+        if ("R" in xy or "C" in xy) and i < len(parts) and parts[i]:
+            entries.append((xy, parts[i]))
+            i += 1
+    return entries
+
+
 def checkpoint_worktree(reason: str) -> None:
     """Save any uncommitted files in the worktree and notify the board so work is never lost."""
     try:
-        st = subprocess.run(["git", "status", "--porcelain"], cwd=WORKTREE_ROOT, capture_output=True, text=True, timeout=10)
-        if st.returncode == 0 and st.stdout.strip():
-            subprocess.run(["git", "add", "-A"], cwd=WORKTREE_ROOT, capture_output=True, text=True, timeout=15)
-            subprocess.run(
-                ["git", "-c", "commit.gpgsign=false", "commit", "-m", f"chore: checkpoint {WORKER_NAME} ({reason})"],
-                cwd=WORKTREE_ROOT,
-                capture_output=True,
-                text=True,
-                timeout=15,
+        entries = _status_entries()
+        if entries:
+            skipped = []
+            for xy, p in entries:
+                if _poisoned_session_files_path(p):
+                    skipped.append(p)
+                elif xy == "??":
+                    full = os.path.join(WORKTREE_ROOT, p)
+                    try:
+                        if os.path.isfile(full) and not os.path.islink(full) and os.path.getsize(full) == 0:
+                            skipped.append(p)
+                    except OSError:
+                        pass
+            args = ["git", "add", "-A", "--", "."]
+            args.extend(f":(exclude,literal){p}" for p in sorted(set(skipped)))
+            subprocess.run(args, cwd=WORKTREE_ROOT, capture_output=True, text=True, timeout=15)
+            diff = subprocess.run(
+                ["git", "diff", "--cached", "--name-only"],
+                cwd=WORKTREE_ROOT, capture_output=True, text=True, timeout=10,
             )
-            print(f"\n[Checkpointed uncommitted work: {reason}]", flush=True)
+            if diff.returncode == 0 and diff.stdout.strip():
+                subprocess.run(
+                    ["git", "-c", "commit.gpgsign=false", "commit", "-m", f"chore: checkpoint {WORKER_NAME} ({reason})"],
+                    cwd=WORKTREE_ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                print(f"\n[Checkpointed uncommitted work: {reason}]", flush=True)
     except Exception:
         pass
     if BOARD_PATH:

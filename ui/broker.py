@@ -295,12 +295,10 @@ def _spawn(sid: str, worker: str, params: dict[str, Any]) -> dict[str, Any]:
         raise BrokerError("model must be a string")
     model = (raw_model or "").strip() or DEFAULT_MODELS[mode]
     model = require_model(model)
-    if name in store.worker_meta(sid) or name in wk.SESSIONS:
-        raise BrokerError(f"Worker name '{name}' is already used in this session")
-    if os.path.exists(os.path.join(wk.REPO_ROOT, ".worktrees", name)) or wk.run_git(
-        "show-ref", "--verify", "--quiet", f"refs/heads/worker/{name}"
-    ).returncode == 0:
-        raise BrokerError(f"Worker '{name}' already has a branch or worktree")
+    with wk.SESSIONS_LOCK:
+        live = wk.SESSIONS.get(name)
+        if name in wk.SESSIONS and (live is None or live.status in ("running", "waiting")):
+            raise BrokerError(f"Worker name '{name}' is already running in this session")
 
     brief = compose_role_task(role, task)
     full_task = (
@@ -313,12 +311,13 @@ def _spawn(sid: str, worker: str, params: dict[str, Any]) -> dict[str, Any]:
         res = wk.start_worker_session(name, mode, model, full_task, session_id=sid, role=role, parent=worker)
     finally:
         _set_status(sid, worker, "running", only_from=("waiting",))
+    actual_name = str(res.get("name") or (res.get("session") or {}).get("name") or name)
     parent_now = _live_session(sid, worker)
     if parent_now is None or parent_now.status not in ("running", "waiting"):
-        wk.stop_worker(name, sid)
+        wk.stop_worker(actual_name, sid)
         raise BrokerError("Parent stopped while spawning child; child was stopped")
     return {
-        "name": name,
+        "name": actual_name,
         "role": role,
         "parent": worker,
         "mode": mode,

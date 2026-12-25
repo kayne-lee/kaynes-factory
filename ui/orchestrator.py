@@ -435,7 +435,7 @@ def _status_line(tool: str, t_args: dict[str, Any], res: dict[str, Any], chat_mo
     if res.get("error"):
         return f"Tool {tool} failed: {res['error']}"
     if tool == "spawn_worker":
-        nm = t_args.get("name", "worker")
+        nm = res.get("name") or t_args.get("name", "worker")
         md = t_args.get("mode") or chat_mode
         role = t_args.get("role") or GENERAL_ROLE
         return f"Spawned worker `{nm}` ({role}, {md} mode)."
@@ -499,7 +499,9 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
                 w_name, w_mode, w_model, full_task, session_id=session_id,
                 role=w_role, parent="orchestrator",
             )
-            record_session_worker(session_id, w_name, {"role": w_role, "parent": "orchestrator", "model": w_model})
+            actual_name = str(res.get("name") or (res.get("session") or {}).get("name") or w_name)
+            record_session_worker(session_id, actual_name, {"role": w_role, "parent": "orchestrator", "model": w_model})
+            res["name"] = actual_name
             res["role"] = w_role
             res["model"] = w_model
             return res
