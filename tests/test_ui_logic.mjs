@@ -501,13 +501,15 @@ const tests = {
     const handle = page.$("inspector-resizer");
     assert.equal(page.run("inspectorWidth"), 344);
     assert.equal(page.document.documentElement.style["--inspector-width"], "344px");
-    handle.onkeydown({ key: "ArrowRight", preventDefault() {} });
+    handle.onkeydown({ key: "ArrowLeft", preventDefault() {} });
     assert.equal(page.run("inspectorWidth"), 360);
     assert.equal(page.document.documentElement.style["--inspector-width"], "360px");
+    handle.onkeydown({ key: "ArrowRight", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 344);
     for (let i = 0; i < 60; i++) handle.onkeydown({ key: "ArrowRight", preventDefault() {} });
-    assert.equal(page.run("inspectorWidth"), 760);
-    for (let i = 0; i < 80; i++) handle.onkeydown({ key: "ArrowLeft", preventDefault() {} });
     assert.equal(page.run("inspectorWidth"), 280);
+    for (let i = 0; i < 80; i++) handle.onkeydown({ key: "ArrowLeft", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 760);
     handle.onkeydown({ key: "Home", preventDefault() {} });
     assert.equal(page.run("inspectorWidth"), 280);
     handle.onkeydown({ key: "End", preventDefault() {} });
@@ -518,10 +520,12 @@ const tests = {
     // pointer drag: resizer follows pointer and clamps at max
     handle.onpointerdown({ button: 0, clientX: 500, preventDefault() {} });
     assert.ok(handle.classList.contains("dragging"));
-    page.document.listeners.pointermove.at(-1)({ clientX: 700 });
-    assert.equal(page.run("inspectorWidth"), 544);
+    page.document.listeners.pointermove.at(-1)({ clientX: 300 });
+    assert.equal(page.run("inspectorWidth"), 544, "dragging the divider left widens the inspector");
     page.document.listeners.pointermove.at(-1)({ clientX: 5000 });
-    assert.equal(page.run("inspectorWidth"), 760);
+    assert.equal(page.run("inspectorWidth"), 280, "dragging right narrows to the min");
+    page.document.listeners.pointermove.at(-1)({ clientX: -5000 });
+    assert.equal(page.run("inspectorWidth"), 760, "dragging left widens to the max");
     page.document.listeners.pointerup.at(-1)({});
     assert.ok(!handle.classList.contains("dragging"));
     assert.equal(page.storage.get("kaynes_factory_inspector_width_v1"), "760");
