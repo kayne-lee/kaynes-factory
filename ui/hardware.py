@@ -139,7 +139,9 @@ def estimate_workers(mode: str, hw: dict[str, Any] | None = None) -> dict[str, A
     gpu_util = hw.get("gpu_util_pct")
     gpu_util_pct = float(gpu_util) if isinstance(gpu_util, (int, float)) and not isinstance(gpu_util, bool) else 0.0
     effective_gpu = max(0.0, gpu_util_pct - GPU_BASELINE_PCT)
-    gpu_slots = max(0, math.floor(((budget_pct - effective_gpu) / 100.0) * parallel + 1e-9))
+    # The orchestrator's own inference keeps the GPU near 100%; a busy GPU should queue a
+    # worker, not collapse the budget to zero. Keep one slot; RAM/CPU/env still cap it to 0.
+    gpu_slots = max(1, math.floor(((budget_pct - effective_gpu) / 100.0) * parallel + 1e-9))
     per_worker = max(int(0.5 * GIB), int(context) * KV_BYTES_PER_TOKEN)
     ram_total = _as_int(hw.get("ram_total_bytes"))
     free_pct = hw.get("ram_free_pct")

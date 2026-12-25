@@ -1178,6 +1178,21 @@ class ModelUnload(Base):
         self.assertIn("FACTORY_LIGHT_BUDGET", detail)
         self.assertNotIn("Wait for one to finish", detail)
 
+    def test_busy_gpu_from_inference_does_not_block_spawn_with_cap_zero(self):
+        # #98: observed live snapshot while orchestrator runs; Light must admit one worker (500 from pty stub, not 429).
+        observed = {
+            "gpu_util_pct": 99, "gpu_memory_used_bytes": 0,
+            "ram_total_bytes": 24 * 1024**3, "ram_free_pct": 42.0, "cpu_cores": 10,
+            "loaded_models": [{"id": config.DEFAULT_LIGHT_MODEL, "parallel": 4, "context_length": 8192,
+                               "size_bytes": 6 * 1024**3, "status": "idle"}],
+        }
+        with mock.patch.object(workers, "require_model", return_value="m"), \
+                mock.patch.object(hardware, "probe_hardware", return_value=observed), \
+                mock.patch.object(workers.pty, "openpty", side_effect=OSError("stop here")):
+            with self.assertRaises(HTTPException) as ctx:
+                workers.start_worker_session("budget-probe", "light", task="t")
+        self.assertEqual(ctx.exception.status_code, 500)
+
 
 class ModelList(Base):
     def test_installed_models_can_be_picked(self):
@@ -1309,10 +1324,18 @@ class HardwareBudget(Base):
         self.assertEqual(hardware.estimate_workers("light", self.hw(loaded_models=loaded))["max_workers"], 3)
         self.assertEqual(hardware.estimate_workers("overnight", self.hw(loaded_models=loaded))["max_workers"], 6)
 
-    def test_estimate_gpu_load_reduces_or_zeroes_budget(self):
-        self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=60))["max_workers"], 0)
+    def test_estimate_gpu_load_reduces_budget_but_keeps_one_slot(self):
+        self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=60))["max_workers"], 1)
         self.assertEqual(hardware.estimate_workers("overnight", self.hw(gpu_util_pct=60))["max_workers"], 1)
         self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=None))["max_workers"], 1)
+
+    def test_estimate_active_inference_gpu_99_does_not_zero_light_budget(self):
+        # Regression for #98: orchestrator generation drives GPU to 99%, RAM 42% free.
+        estimate = hardware.estimate_workers("light", self.hw(gpu_util_pct=99, ram_free_pct=42.0))
+        self.assertGreaterEqual(estimate["max_workers"], 1)
+        self.assertGreaterEqual(estimate["limits"]["gpu"], 1)
+        # Genuinely RAM-starved configs still yield 0 even with the GPU floor.
+        self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=99, ram_free_pct=2.0))["max_workers"], 0)
 
     def test_estimate_normal_baseline_gpu_still_allows_light(self):
         self.assertEqual(hardware.estimate_workers("light", self.hw(gpu_util_pct=25))["max_workers"], 1)
@@ -1323,6 +1346,7 @@ class HardwareBudget(Base):
         self.assertEqual(hardware.estimate_workers("overnight", self.hw(gpu_util_pct=35, loaded_models=loaded8))["max_workers"], 5)
 
     def test_estimate_ram_cpu_and_fallback(self):
+        self.assertEqual(hardware.estimate_workers("light", self.hw(ram_free_pct=2.0))["max_workers"], 0)
         self.assertEqual(hardware.estimate_workers("overnight", self.hw(ram_free_pct=2.0))["max_workers"], 0)
         loaded = [{**self.HW["loaded_models"][0], "parallel": 10}]
         self.assertEqual(hardware.estimate_workers("light", self.hw(cpu_cores=3, loaded_models=loaded))["max_workers"], 1)
