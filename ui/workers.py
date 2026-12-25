@@ -949,10 +949,6 @@ def stop_worker(worker: str, session_id: str = "") -> bool:
             target = SESSIONS.get(name)
         if target is not None and target.status in ("running", "waiting"):
             target.stop(wait_timeout=1.5)
-            with SESSIONS_LOCK:
-                if name not in SESSIONS or SESSIONS.get(name) is target:
-                    # stop_worker keeps the exited record for history; only clear a never-started slot.
-                    pass
     return True
 
 

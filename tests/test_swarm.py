@@ -136,7 +136,6 @@ assert {m for _, m, _ in seen} == {MODEL}, detail
 assert any(w == "worker" and "Parse '1,234.56'" in r for w, _, r in seen), "worker did not get the task files: " + detail
 assert "leak.txt" not in res["log"], "a worker could read the hidden tests: " + detail
 print("PASS: scripted swarm run spawned, wrote, merged and passed the hidden tests")
-shutil.rmtree(HW_SHIMS, ignore_errors=True)
 
 # Nested flow: Orchestrator -> Planner -> Creator, where the Planner spawns, waits and merges through the broker.
 NESTED = True
@@ -151,4 +150,5 @@ assert any(w == "creator" for w, _, _ in seen), detail2
 assert {m for _, m, _ in seen} == {MODEL}, detail2
 assert any(w == "creator" and "Parse '1,234.56'" in r for w, _, r in seen), "creator did not get the task files: " + detail2
 assert "LEAKED" not in res2["log"] and "leak.txt" not in res2["log"], "a nested worker could read the hidden tests: " + detail2
+shutil.rmtree(HW_SHIMS, ignore_errors=True)
 print("PASS: nested Planner -> Creator swarm spawned through the broker, merged into the parent, and passed")
