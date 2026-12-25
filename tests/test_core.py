@@ -1677,6 +1677,52 @@ class LongRuns(RunBase):
         self.assertLessEqual(orchestrator._chars(convo), orchestrator.COMPACT_AT_CHARS)
         self.assertIn("a summary", json.dumps(convo))
 
+    async def test_compaction_without_older_history_still_shrinks_below_watermark(self):
+        convo = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "THE GOAL"},
+            {"role": "assistant", "content": "reading", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "z" * 30000},
+            {"role": "user", "content": "THE REQUEST"},
+        ]
+        with mock.patch.object(orchestrator, "summarize") as summarize:
+            await orchestrator._compact_context(convo, convo[-1], "m")
+        summarize.assert_not_called()
+        self.assertLess(orchestrator.COMPACT_TO_CHARS, orchestrator.COMPACT_AT_CHARS)
+        self.assertLessEqual(orchestrator._chars(convo), orchestrator.COMPACT_TO_CHARS)
+        self.assertEqual(convo[1]["content"], "THE GOAL")
+        self.assertIn("THE REQUEST", [m["content"] for m in convo])
+        convo.append({"role": "tool", "tool_call_id": "c1", "content": "x" * 1000})
+        self.assertLess(orchestrator._chars(convo), orchestrator.COMPACT_AT_CHARS)
+
+    async def test_pinned_messages_are_bounded_relative_to_the_target(self):
+        convo = [
+            {"role": "system", "content": "sys" + "s" * 30000},
+            {"role": "user", "content": "THE GOAL " + "g" * 30000},
+            {"role": "assistant", "content": "step " + "z" * 30000},
+            {"role": "user", "content": "THE REQUEST " + "r" * 30000},
+        ]
+        with mock.patch.object(orchestrator, "summarize", return_value="a summary"):
+            await orchestrator._compact_context(convo, convo[-1], "m")
+        self.assertLessEqual(orchestrator._chars(convo), orchestrator.COMPACT_TO_CHARS)
+        cap = max(400, orchestrator.COMPACT_TO_CHARS // 4)
+        self.assertLessEqual(len(convo[0]["content"]), cap)
+        self.assertTrue(convo[1]["content"].startswith("THE GOAL"))
+        self.assertLessEqual(len(convo[1]["content"]), cap)
+        self.assertTrue(convo[-1]["content"].startswith("THE REQUEST"))
+
+    async def test_compaction_status_does_not_repeat_on_next_small_turn(self):
+        write("sessions/s-1/files/big.txt", "x" * 20000)
+        self.stub.chats = [
+            self.tool("read_file", path="big.txt"),
+            self.tool("post_board", message="next"),
+            [{"message": {"content": "done"}}, {"done": True}],
+        ]
+        events = await self.events(await self.start())
+        statuses = [e["status_update"] for e in events if "status_update" in e]
+        self.assertEqual(sum("nearly full" in status for status in statuses), 1)
+        self.assertEqual(events[-1], {"done": True, "done_reason": "stop"})
+
 
 if __name__ == "__main__":
     try:

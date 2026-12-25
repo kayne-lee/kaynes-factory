@@ -55,6 +55,7 @@ import workers as wk
 NUM_CTX = CONTEXT_TOKENS
 # Leave room for the tool schemas and the reply inside LM Studio's default loaded context.
 COMPACT_AT_CHARS = int(NUM_CTX * 0.45 * 3)  # about 3 characters per token
+COMPACT_TO_CHARS = int(NUM_CTX * 0.30 * 3)  # lower watermark with headroom before the next trigger
 MAX_STALLS = 8
 
 ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
@@ -770,18 +771,23 @@ def _chars(messages: list[dict[str, Any]]) -> int:
 def _cut_middle(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
-    return f"{text[:limit // 2]}\n[...cut to fit the context window...]\n{text[-(limit // 2):]}"
+    marker = "\n[...cut to fit the context window...]\n"
+    keep = max(0, limit - len(marker))
+    if not keep:
+        return text[:limit]
+    return f"{text[:keep // 2]}{marker}{text[-(keep // 2):]}" if keep > 1 else text[:limit]
 
 
 async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any], model: str) -> None:
     """Shrink convo in place: keep the system prompt, goal, current request and newest steps, and summarize the rest."""
+    target = COMPACT_TO_CHARS
     pinned = [convo[0], convo[1], request]
+    pinned_cap = max(400, target // 4)  # keep each pinned message bounded relative to the target
     for m in pinned:
-        # Include the system prompt (which may carry a 32KB attached file) in the limit.
-        m["content"] = _cut_middle(m["content"], 15_000)
+        m["content"] = _cut_middle(str(m.get("content") or ""), pinned_cap)
     body = [m for m in convo if not any(m is p for p in pinned)]
-    note_reserve = 8_400  # JSON size of the summary note below
-    budget = max(10_000, COMPACT_AT_CHARS - _chars(pinned) - note_reserve)
+    note_cap = max(400, target // 3)
+    budget = max(200, target - _chars(pinned) - note_cap - 200)
     cut = len(body)
     for i in range(len(body) - 1, -1, -1):
         if body[i]["role"] == "tool":
@@ -792,30 +798,35 @@ async def _compact_context(convo: list[dict[str, Any]], request: dict[str, Any],
     older, recent = body[:cut], body[cut:]
     if _chars(recent) > budget:
         for m in recent:
-            m["content"] = _cut_middle(m["content"], max(200, budget // max(1, len(recent))))
-    if not older:
-        return
-    try:
-        summary = await _in_thread(
-            summarize,
-            model,
-            "Summarize the older part of an autonomous Orchestrator run so that it can continue without it. "
-            "Keep the original goal and constraints, completed waves, workers spawned and merged, files written with their paths, "
-            "key findings, decisions, and the remaining steps.",
-            [_cut_middle(f"{m['role']}: {m['content']} {json.dumps(m['tool_calls']) if m.get('tool_calls') else ''}", 8000) for m in older],
-            300.0,
-        )
-    except (httpx.HTTPError, ValueError):
-        summary = "(No summary is available. Use list_files, read_board and list_workers to see what is done.)"
-    keep = {id(m) for m in (request, *recent)}
-    note = {"role": "user", "content": f"[System] Summary of the earlier steps in this run:\n{summary[:8000]}"}
-    convo[:] = [convo[0], convo[1], note, *(m for m in convo[2:] if id(m) in keep)]
-    while _chars(convo) > COMPACT_AT_CHARS:
-        target = max(convo, key=lambda m: len(str(m.get("content", ""))))
-        text = str(target.get("content", ""))
-        if len(text) <= 200:
+            m["content"] = _cut_middle(str(m.get("content") or ""), max(200, budget // max(1, len(recent))))
+    if older:
+        try:
+            summary = await _in_thread(
+                summarize,
+                model,
+                "Summarize the older part of an autonomous Orchestrator run so that it can continue without it. "
+                "Keep the original goal and constraints, completed waves, workers spawned and merged, files written with their paths, "
+                "key findings, decisions, and the remaining steps.",
+                [_cut_middle(f"{m['role']}: {m['content']} {json.dumps(m['tool_calls']) if m.get('tool_calls') else ''}", 8000) for m in older],
+                300.0,
+            )
+        except (httpx.HTTPError, ValueError):
+            summary = "(No summary is available. Use list_files, read_board and list_workers to see what is done.)"
+        keep = {id(m) for m in (request, *recent)}
+        note = {"role": "user", "content": f"[System] Summary of the earlier steps in this run:\n{_cut_middle(summary, note_cap)}"}
+        convo[:] = [convo[0], convo[1], note, *(m for m in convo[2:] if id(m) in keep)]
+    # Always shrink below the lower watermark, even when there is no older history to summarize.
+    while _chars(convo) > target:
+        options = [m for m in convo if not any(m is p for p in pinned)] or convo
+        shrinkable = [m for m in options if len(str(m.get("content") or "")) > 200]
+        if not shrinkable:
+            shrinkable = [m for m in convo if len(str(m.get("content") or "")) > 200]
+        if not shrinkable:
             break
-        target["content"] = _cut_middle(text, max(200, len(text) - (_chars(convo) - COMPACT_AT_CHARS) - 64))
+        largest = max(shrinkable, key=lambda m: len(str(m.get("content") or "")))
+        text = str(largest.get("content") or "")
+        limit = max(20, len(text) - (_chars(convo) - target) - len(text) // 64)
+        largest["content"] = _cut_middle(text, min(len(text) - 1, limit))
 
 
 def _context_limit_error(status: int, text: str) -> bool:
@@ -828,13 +839,18 @@ async def _orchestrate(
     """Yield the run's events. The last one is the model's final status or an error."""
     request = convo[-1]
     stalls = 0  # token-limit stops since the last step that worked
+    compact_notified = False
     timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         while True:
             # Make room before the prompt gets too long for the model's context window.
             if _chars(convo) > COMPACT_AT_CHARS:
-                yield {"status_update": "Context is nearly full. Summarizing earlier steps and continuing..."}
+                if not compact_notified:
+                    yield {"status_update": "Context is nearly full. Summarizing earlier steps and continuing..."}
                 await _compact_context(convo, request, model)
+                compact_notified = _chars(convo) > COMPACT_AT_CHARS
+            else:
+                compact_notified = False
             payload = {
                 "model": use_model(model),
                 "messages": convo,
