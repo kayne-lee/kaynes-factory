@@ -21,7 +21,8 @@
   }
 
   function statusLabel(status) {
-    return status || "idle";
+    const labels = { no_op: "no-op", failed_spawn: "failed to spawn", unmerged: "unmerged" };
+    return labels[status] || status || "idle";
   }
 
   function parseHex(hex) {
@@ -113,7 +114,11 @@
       if (summary) return summary;
       return task ? `Working on: ${task}` : "Working";
     }
-    if (node.status === "failed") return summary || "Exited with an error";
+    if (node.status === "failed" || node.status === "failed_spawn") return summary || (node.status === "failed_spawn" ? "Failed to spawn" : "Exited with an error");
+    if (node.status === "unmerged" || node.status === "no_op") {
+      if (summary) return summary;
+      return node.status === "no_op" ? "Finished with no changes" : "Finished, not merged";
+    }
     if (summary) return summary;
     if (task) return task;
     return statusLabel(node.status);
@@ -381,17 +386,24 @@
       if (l) {
         if (l.status === "running") status = "running";
         else if (l.status === "waiting") status = "waiting";
-        else status = l.exit_code ? "failed" : "finished";
-      } else if (c) {
-        if (c.status === "merged") status = "merged";
-        else if (c.status === "failed") status = "failed";
+        else if ((l.missing_outputs || []).length || (l.empty_outputs || []).length || l.completion_status === "failed" || l.exit_code) status = "failed";
         else status = "finished";
+      } else if (c) {
+        if (c.status === "merged" || c.merge_status === "merged") status = "merged";
+        else if (c.state === "failed_spawn") status = "failed_spawn";
+        else if (c.status === "failed" || c.merge_status === "failed" || (c.missing_outputs || []).length || (c.empty_outputs || []).length) status = "failed";
+        else if (c.state) status = c.state;
+        else status = "finished";
+      } else if (w) {
+        status = w.state || "finished";
+      } else if (owned.has(name)) {
+        status = "failed_spawn";
       } else {
         status = "finished";
       }
       // A completed merged/failed record wins over a stale live copy after the server pops it.
-      if (c && c.status === "merged") status = "merged";
-      else if (c && c.status === "failed" && status !== "running" && status !== "waiting") status = "failed";
+      if (c && (c.status === "merged" || c.merge_status === "merged")) status = "merged";
+      else if (c && c.state !== "failed_spawn" && (c.status === "failed" || (c.missing_outputs || []).length || (c.empty_outputs || []).length) && status !== "running" && status !== "waiting") status = "failed";
       const r = roleInfo(roles, role);
       const displayColor = (r.role === "general") ? fallbackWorkerColor(name) : r.color;
       nodes.push({

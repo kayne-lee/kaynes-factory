@@ -295,6 +295,12 @@ def _spawn(sid: str, worker: str, params: dict[str, Any]) -> dict[str, Any]:
         raise BrokerError("model must be a string")
     model = (raw_model or "").strip() or DEFAULT_MODELS[mode]
     model = require_model(model)
+    output_files = None
+    if params.get("output_files") is not None:
+        try:
+            output_files = wk.clean_output_files(params.get("output_files"))
+        except ValueError as exc:
+            raise BrokerError(str(exc))
     with wk.SESSIONS_LOCK:
         live = wk.SESSIONS.get(name)
         if name in wk.SESSIONS and (live is None or live.status in ("running", "waiting")):
@@ -308,7 +314,10 @@ def _spawn(sid: str, worker: str, params: dict[str, Any]) -> dict[str, Any]:
     wk.checkpoint_worktree(worker, f"checkpoint {worker} before spawning {name}")
     _set_status(sid, worker, "waiting")
     try:
-        res = wk.start_worker_session(name, mode, model, full_task, session_id=sid, role=role, parent=worker)
+        spawn_kwargs = {"session_id": sid, "role": role, "parent": worker}
+        if output_files is not None:
+            spawn_kwargs["output_files"] = output_files
+        res = wk.start_worker_session(name, mode, model, full_task, **spawn_kwargs)
     finally:
         _set_status(sid, worker, "running", only_from=("waiting",))
     actual_name = str(res.get("name") or (res.get("session") or {}).get("name") or name)

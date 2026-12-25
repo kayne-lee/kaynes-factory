@@ -1142,6 +1142,82 @@ function updateRunBanner() {
   text.textContent = parts.join(" | ");
 }
 
+const WORKER_STATE_LABELS = {
+  running: "running", waiting: "waiting", merged: "merged", unmerged: "unmerged", no_op: "no-op",
+  failed: "failed", failed_spawn: "failed to spawn", finished: "finished", exited: "exited"
+};
+
+function workerStateLabel(state) {
+  return WORKER_STATE_LABELS[state] || state || "unknown";
+}
+
+function workerTrace(name, cur = currentSession()) {
+  cur = cur || {};
+  const w = (state.workers || []).find(x => x && x.name === name) || null;
+  const sess = (state.live_sessions || []).find(x => x && x.name === name) || (w && w.session) || null;
+  const comp = ((cur.completed_workers) || []).find(x => x && x.name === name) || null;
+  const meta = (cur.worker_meta && cur.worker_meta[name]) || {};
+  const live = sess && (sess.status === "running" || sess.status === "waiting") ? sess : null;
+  const owned = Array.isArray(cur.workers) && cur.workers.includes(name);
+  const role = (live && live.role) || (comp && comp.role) || (w && w.role) || meta.role || "general";
+  const model = (live && live.model) || (comp && comp.model) || (w && w.model) || meta.model || "";
+  const mode = (live && live.mode) || (comp && comp.mode) || (w && w.mode) || meta.mode || "light";
+  let workerState;
+  if (live) workerState = live.status;
+  else if (comp && (comp.status === "merged" || comp.merge_status === "merged")) workerState = "merged";
+  else if (comp && comp.state === "failed_spawn") workerState = "failed_spawn";
+  else if ((comp && (comp.status === "failed" || comp.merge_status === "failed" || (comp.missing_outputs || []).length || (comp.empty_outputs || []).length))
+      || (w && (w.state === "failed" || w.merge_status === "failed"))) workerState = "failed";
+  else if (w && w.state) workerState = w.state;
+  else if (comp) workerState = comp.state || "unmerged";
+  else if (owned) workerState = "failed_spawn";
+  else workerState = "unknown";
+  const mergeStatus = workerState === "merged" ? "merged"
+    : ((workerState === "failed" || workerState === "failed_spawn") ? "failed"
+      : ((w || comp) ? "unmerged" : "none"));
+  const files = [];
+  for (const list of [comp && comp.files, w && w.files]) {
+    for (const f of (Array.isArray(list) ? list : [])) {
+      if (typeof f === "string" && f && !files.includes(f)) files.push(f);
+    }
+  }
+  const pickList = (key, fallback) => {
+    if (comp && Array.isArray(comp[key]) && comp[key].length) return comp[key];
+    if (w && Array.isArray(w[key]) && w[key].length) return w[key];
+    return fallback;
+  };
+  const expectedOutputs = pickList("expected_outputs", Array.isArray(meta.output_files) ? meta.output_files : []);
+  const missingOutputs = pickList("missing_outputs", []);
+  const emptyOutputs = pickList("empty_outputs", []);
+  const commits = Number((comp && comp.commits) ?? (w && w.commits) ?? 0) || 0;
+  const commit = (comp && comp.commit) || (w && w.commit) || "";
+  const exitCode = live ? live.exit_code
+    : ((comp && comp.exit_code != null) ? comp.exit_code : (w ? w.exit_code : null));
+  const exitReason = (comp && comp.exit_reason) || (w && w.exit_reason)
+    || (live ? (live.status === "running" ? "running" : live.status) : workerState);
+  const stranded = !live && mergeStatus === "unmerged" && Boolean(w || comp) && (workerState === "unmerged" || workerState === "no_op");
+  return {
+    name, role, model, mode, state: workerState, stateLabel: workerStateLabel(workerState), mergeStatus,
+    commits, commit, files, expectedOutputs, missingOutputs, emptyOutputs,
+    exitCode, exitReason, stranded, live: Boolean(live), hasBranch: Boolean(w),
+    elapsedSec: live ? (live.elapsed_sec || 0) : ((comp && comp.elapsed_sec) || (w && w.elapsed_sec) || 0),
+    task: (live && live.task) || (comp && comp.task) || (w && w.subject) || "",
+    summary: (live && (live.last_event || live.last_line)) || (comp && comp.summary) || (w && w.subject) || ""
+  };
+}
+
+function workerTraceLine(t) {
+  const parts = [];
+  if (t.commits) parts.push(`${t.commits} commit${t.commits === 1 ? "" : "s"}`);
+  if (t.commit) parts.push(t.commit);
+  if (t.mergeStatus === "merged") parts.push("merged");
+  else if (t.mergeStatus === "failed") parts.push(t.state === "failed_spawn" ? "failed to spawn" : "failed");
+  else if (t.mergeStatus === "unmerged") parts.push(t.stranded ? "stranded · unmerged" : "unmerged");
+  if (t.exitReason && t.exitReason !== t.state && t.exitReason !== "merged") parts.push(t.exitReason);
+  if (!parts.length) parts.push(t.stateLabel);
+  return parts.join(" · ");
+}
+
 function renderAgentCards() {
   const box = document.getElementById("agent-cards");
   const cur = currentSession();
@@ -1162,17 +1238,38 @@ function renderAgentCards() {
   for (const w of state.workers) {
     if (owned.has(w.name) && !runningMap.has(w.name) && !completedMap.has(w.name)) {
       const live = state.live_sessions.find(s => s.name === w.name) || w.session;
+      const t = workerTrace(w.name, cur);
       completedMap.set(w.name, {
         name: w.name,
-        mode: live?.mode || "light",
-        status: live?.exit_code ? "failed" : "finished",
-        elapsed_sec: live?.elapsed_sec || 0,
+        role: t.role,
+        model: t.model,
+        mode: t.mode,
+        status: t.state === "failed" ? "failed" : "finished",
+        state: t.state,
+        elapsed_sec: t.elapsedSec || live?.elapsed_sec || 0,
         task: live?.task || w.subject || "",
         summary: live?.last_event || live?.last_line || `${w.changed_files || 0} changed`,
-        files: [],
+        files: t.files,
         dirty: w.dirty
       });
     }
+  }
+  for (const name of owned) {
+    if (runningMap.has(name) || completedMap.has(name)) continue;
+    if (state.workers.some(w => w && w.name === name)) continue;
+    const t = workerTrace(name, cur);
+    completedMap.set(name, {
+      name,
+      role: t.role,
+      model: t.model,
+      mode: t.mode,
+      status: "failed",
+      state: "failed_spawn",
+      elapsed_sec: 0,
+      task: "",
+      summary: "Failed to spawn (no branch or session record)",
+      files: []
+    });
   }
 
   const runningList = [...runningMap.values()].sort((a, b) => a.name.localeCompare(b.name));
@@ -1182,6 +1279,7 @@ function renderAgentCards() {
 }
 
 function buildAgentCards(box, runningList, completedList) {
+  const cur = currentSession();
   if (!runningList.length && !completedList.length) {
     const p = document.createElement("div");
     p.style.color = "var(--ink-3)";
@@ -1202,6 +1300,8 @@ function buildAgentCards(box, runningList, completedList) {
       card.type = "button";
       card.className = "agent-card";
       card.dataset.key = `agent:${item.name}`;
+      card.dataset.state = sess.status;
+      card.dataset.stranded = "false";
       card.onclick = () => openAgentDrawer(item.name);
 
       const top = document.createElement("div");
@@ -1215,7 +1315,7 @@ function buildAgentCards(box, runningList, completedList) {
       nameBox.append(dot, roleBadge(sess.role || "general", item.name), nSpan);
       const meta = document.createElement("span");
       meta.className = "agent-sub";
-      meta.textContent = `${sess.status === "waiting" ? "waiting " : ""}${sess.mode} ${sess.elapsed_sec}s`;
+      meta.textContent = `${sess.status === "waiting" ? "waiting " : ""}${sess.mode}${sess.model ? " · " + sess.model : ""} · ${sess.elapsed_sec}s`;
       top.append(nameBox, meta);
       card.appendChild(top);
 
@@ -1240,10 +1340,14 @@ function buildAgentCards(box, runningList, completedList) {
     h.textContent = `Completed (${completedList.length})`;
     box.appendChild(h);
     for (const c of completedList) {
+      const t = workerTrace(c.name, cur);
+      const failed = t.state === "failed" || t.state === "failed_spawn";
       const card = document.createElement("button");
       card.type = "button";
       card.className = "agent-card";
       card.dataset.key = `agent:${c.name}`;
+      card.dataset.state = t.state;
+      card.dataset.stranded = t.stranded ? "true" : "false";
       card.onclick = () => openAgentDrawer(c.name);
 
       const top = document.createElement("div");
@@ -1251,24 +1355,34 @@ function buildAgentCards(box, runningList, completedList) {
       const nameBox = document.createElement("div");
       nameBox.className = "agent-name";
       const dot = document.createElement("span");
-      dot.className = "dot" + (c.status === "failed" ? " dirty" : "");
+      dot.className = "dot" + (failed ? " failed" : ((t.stranded || t.state === "no_op") ? " dirty" : ""));
       const nSpan = document.createElement("span");
       nSpan.textContent = c.name;
-      nameBox.append(dot, roleBadge(c.role || "general", c.name), nSpan);
+      nameBox.append(dot, roleBadge(t.role, c.name), nSpan);
       const meta = document.createElement("span");
       meta.className = "agent-sub";
-      meta.textContent = c.elapsed_sec ? `${c.status} ${c.elapsed_sec}s` : c.status;
+      meta.textContent = `${t.stateLabel}${t.elapsedSec ? " · " + t.elapsedSec + "s" : ""} · ${t.mode}${t.model ? " · " + t.model : ""}`;
       top.append(nameBox, meta);
       card.appendChild(top);
 
       const detail = document.createElement("div");
       detail.className = "agent-task";
-      if (Array.isArray(c.files) && c.files.length) {
-        detail.textContent = `Wrote ${c.files.join(", ")}`;
+      const missing = [...t.missingOutputs, ...t.emptyOutputs];
+      if (missing.length) {
+        detail.textContent = `Missing outputs: ${missing.join(", ")}`;
+      } else if (t.state === "failed_spawn" && t.expectedOutputs.length) {
+        detail.textContent = `Never produced: ${t.expectedOutputs.join(", ")}`;
+      } else if (t.files.length) {
+        detail.textContent = `Files: ${t.files.join(", ")}`;
       } else {
-        detail.textContent = (c.summary || c.task || "Completed").split("\n")[0];
+        detail.textContent = (t.summary || c.summary || c.task || "Completed").split("\n")[0];
       }
       card.appendChild(detail);
+
+      const traceLine = document.createElement("div");
+      traceLine.className = "agent-trace";
+      traceLine.textContent = workerTraceLine(t);
+      card.appendChild(traceLine);
       box.appendChild(card);
     }
   }
@@ -1376,28 +1490,32 @@ function renderAgentDrawer(name) {
   const w = state.workers.find(x => x.name === name);
   const sess = state.live_sessions.find(x => x.name === name) || (w && w.session);
   const comp = (cur && cur.completed_workers || []).find(x => x.name === name);
+  const t = workerTrace(name, cur);
   const isRun = sess && sess.status === "running";
 
   document.getElementById("drawer-name").textContent = name;
-  document.getElementById("drawer-dot").className = "dot" + (isRun ? " pulsing" : (w && w.dirty ? " dirty" : ""));
-  const metaInfo = (cur && cur.worker_meta && cur.worker_meta[name]) || {};
-  const roleId = sess?.role || comp?.role || metaInfo.role || "general";
+  document.getElementById("drawer-dot").className = "dot"
+    + (isRun ? " pulsing" : ((t.state === "failed" || t.state === "failed_spawn") ? " failed" : ((t.stranded || (w && w.dirty)) ? " dirty" : "")));
+  const roleId = t.role;
   const roleLabel = state.roles?.[roleId]?.label || (roleId === "general" ? "Worker" : roleId);
   const roleColor = (roleId === "general" && window.SwarmGraph)
     ? window.SwarmGraph.fallbackWorkerColor(name)
     : (state.roles?.[roleId]?.color || "#94a3b8");
   const drawerDot = document.getElementById("drawer-dot");
   if (drawerDot) drawerDot.style.background = roleColor;
-  const modelShort = (sess && sess.model) || (comp && comp.model) || (sess || comp ? "unknown" : "branch only");
-  if (sess) {
-    document.getElementById("drawer-meta").textContent = `${roleLabel} | ${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed)`;
-  } else if (comp) {
-    const filesLine = comp.files?.length ? `\nfiles: ${comp.files.join(", ")}` : "";
-    document.getElementById("drawer-meta").textContent = `${roleLabel} | ${comp.status} | mode: ${comp.mode || "light"} | ${comp.elapsed_sec || 0}s\nmodel: ${modelShort}${filesLine}`;
-  } else {
-    document.getElementById("drawer-meta").textContent = `${roleLabel} | idle | branch: worker/${name} (${w?.changed_files || 0} changed)`;
-  }
-  document.getElementById("drawer-task").textContent = (sess && sess.task) || (comp && comp.task) || (w && w.subject) || "No task description recorded.";
+  const metaParts = [
+    `${roleLabel} | ${t.stateLabel}${t.exitReason && t.exitReason !== t.state && t.exitReason !== "merged" && t.exitReason !== t.stateLabel ? " (" + t.exitReason + ")" : ""} | mode: ${t.mode || "light"} | ${t.elapsedSec || 0}s`,
+    `model: ${t.model || "unknown"}`,
+    `merge: ${t.mergeStatus}${t.stranded ? " (stranded / unmerged)" : ""} | ${t.commits} commit${t.commits === 1 ? "" : "s"}${t.commit ? " (" + t.commit + ")" : ""}`,
+    `branch: worker/${name} (${t.files.length} changed)`
+  ];
+  if (t.files.length) metaParts.push(`files: ${t.files.join(", ")}`);
+  if (t.missingOutputs.length) metaParts.push(`missing outputs: ${t.missingOutputs.join(", ")}`);
+  if (t.emptyOutputs.length) metaParts.push(`empty outputs: ${t.emptyOutputs.join(", ")}`);
+  if (t.expectedOutputs.length) metaParts.push(`expected outputs: ${t.expectedOutputs.join(", ")}`);
+  if (t.exitCode != null) metaParts.push(`exit code: ${t.exitCode}`);
+  document.getElementById("drawer-meta").textContent = metaParts.join("\n");
+  document.getElementById("drawer-task").textContent = t.task || "No task description recorded.";
 
   const evBox = document.getElementById("drawer-events");
   let events = (sess && sess.events && sess.events.length) ? sess.events : ((comp && comp.events) || []);

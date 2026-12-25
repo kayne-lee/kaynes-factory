@@ -100,6 +100,9 @@ def list_disk_sessions() -> list[dict[str, Any]]:
                 with open(full, encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict) and isinstance(data.get("id"), str):
+                    data["completed_workers"] = [
+                        _normalize_completed_worker(c) for c in (data.get("completed_workers") or []) if isinstance(c, dict)
+                    ]
                     out.append(data)
             except Exception:
                 continue
@@ -131,6 +134,9 @@ def _read_session_unlocked(sid: str) -> dict[str, Any]:
         except ValueError:
             # The next write would replace the damaged file for good, so keep a copy to recover from.
             os.replace(target, f"{target}.corrupt-{int(time.time())}")
+    data["completed_workers"] = [
+        _normalize_completed_worker(c) for c in (data.get("completed_workers") or []) if isinstance(c, dict)
+    ]
     return data
 
 
@@ -147,14 +153,70 @@ def recorded_workers(sid: str) -> list[str]:
         return [w for w in (_read_session_unlocked(sid).get("workers") or []) if isinstance(w, str)]
 
 
-def _clean_meta(meta: dict[str, Any] | None) -> dict[str, str]:
-    out: dict[str, str] = {}
+def _clean_output_list(raw: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str) and item.strip() and item.strip() not in out:
+                out.append(item.strip()[:200])
+    return out[:50]
+
+
+def _clean_meta(meta: dict[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
     if isinstance(meta, dict):
-        for key in ("role", "parent", "model"):
+        for key in ("role", "parent", "model", "mode"):
             value = meta.get(key)
             if isinstance(value, str) and value.strip():
                 out[key] = value.strip()[:80]
+        outputs = _clean_output_list(meta.get("output_files"))
+        if outputs:
+            out["output_files"] = outputs
     return out
+
+
+def _normalize_completed_worker(rec: dict[str, Any]) -> dict[str, Any]:
+    """Fill per-worker trace fields so old session.json records render like new ones."""
+    c = dict(rec)
+    status = str(c.get("status") or "finished")
+    c["status"] = status
+    c.setdefault("role", "general")
+    c.setdefault("model", "")
+    c.setdefault("mode", "light")
+    if c.get("merge_status") not in ("merged", "unmerged", "failed"):
+        c["merge_status"] = "merged" if status == "merged" else ("failed" if status == "failed" else "unmerged")
+    if "state" not in c:
+        if status == "merged":
+            c["state"] = "merged"
+        elif status == "failed":
+            c["state"] = "failed"
+        elif c.get("commits") == 0 and not c.get("files"):
+            c["state"] = "no_op"
+        else:
+            c["state"] = "unmerged"
+    try:
+        c["commits"] = int(c.get("commits", 0) or 0)
+    except (TypeError, ValueError):
+        c["commits"] = 0
+    c["commit"] = str(c.get("commit") or "")
+    if not isinstance(c.get("files"), list):
+        c["files"] = []
+    for key in ("expected_outputs", "missing_outputs", "empty_outputs"):
+        if not isinstance(c.get(key), list):
+            c[key] = []
+    if "exit_code" not in c:
+        c["exit_code"] = 0 if status == "merged" else None
+    if not c.get("exit_reason"):
+        if status == "merged":
+            c["exit_reason"] = "merged"
+        elif c["missing_outputs"] or c["empty_outputs"]:
+            c["exit_reason"] = "missing_outputs" if c["missing_outputs"] else "empty_outputs"
+        elif c["exit_code"] not in (None, 0):
+            c["exit_reason"] = f"exit_{c['exit_code']}"
+        else:
+            c["exit_reason"] = c["state"]
+    c.setdefault("stranded", status != "merged" and c["state"] in ("unmerged", "no_op"))
+    return c
 
 
 def worker_meta(sid: str) -> dict[str, dict[str, str]]:

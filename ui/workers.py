@@ -92,6 +92,160 @@ def format_worker_tool_line(raw_line: str) -> str:
     return f"Ran {t_name}"
 
 
+def clean_output_files(raw: Any) -> list[str]:
+    """Validate a declared list of expected worker output paths (relative to worktree or session files)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("output_files must be a list of paths")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError("output_files must be a list of paths")
+        p = item.strip().replace("\\", "/")
+        while p.startswith("./"):
+            p = p[2:]
+        if not p or p.startswith("/") or "\0" in p or any(part in ("", ".", "..") for part in p.split("/")):
+            raise ValueError(f"Invalid output path: {item!r}")
+        if len(p) > 200:
+            raise ValueError("Output path is too long")
+        if p not in out:
+            out.append(p)
+    return out[:50]
+
+
+_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+_OUTPUT_TOKEN_RE = re.compile(r"^(?:sessions/[A-Za-z0-9][A-Za-z0-9_-]{0,63}/files|files)/[A-Za-z0-9._/-]+$")
+
+
+def infer_output_files(task: Any, session_id: str = "") -> list[str]:
+    """Conservative inference: only explicit backticked file paths under files/ or sessions/<sid>/files/."""
+    if not isinstance(task, str) or not task:
+        return []
+    prefix = f"sessions/{session_id}/files/" if isinstance(session_id, str) and SESSION_ID_RE.match(session_id) else ""
+    out: list[str] = []
+    for token in _BACKTICK_RE.findall(task):
+        tok = token.strip()
+        if not tok or tok.endswith("/") or not _OUTPUT_TOKEN_RE.match(tok):
+            continue
+        try:
+            cleaned = clean_output_files([tok])[0]
+        except ValueError:
+            continue
+        if cleaned.startswith("files/") and prefix:
+            cleaned = prefix + cleaned[len("files/"):]
+        if cleaned.startswith("sessions/") and prefix and not cleaned.startswith(prefix):
+            continue
+        if cleaned not in out:
+            out.append(cleaned)
+    return out[:20]
+
+
+def _output_candidates(path: str, session_id: str = "") -> list[str]:
+    cands = [path]
+    sid = session_id if isinstance(session_id, str) and SESSION_ID_RE.match(session_id) else ""
+    if path.startswith("files/") and sid:
+        cands.insert(0, f"sessions/{sid}/files/{path[len('files/'):]}")
+    elif path and not path.startswith("sessions/") and sid:
+        cands.append(f"sessions/{sid}/files/{path}")
+    out: list[str] = []
+    for c in cands:
+        if c not in out:
+            out.append(c)
+    return out
+
+
+def _file_state(path: str) -> str:
+    try:
+        if os.path.islink(path):
+            return "missing"
+        if os.path.isfile(path):
+            return "ok" if os.path.getsize(path) > 0 else "empty"
+    except OSError:
+        pass
+    return "missing"
+
+
+def _branch_blob_state(branch: str, path: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", REPO_ROOT, "cat-file", "-s", f"{branch}:{path}"],
+        capture_output=True, text=True, check=False, timeout=10,
+    )
+    if res.returncode != 0:
+        return "missing"
+    try:
+        size = int(res.stdout.strip())
+    except ValueError:
+        return "missing"
+    return "ok" if size > 0 else "empty"
+
+
+def validate_worker_outputs(worker: str, expected: list[str], session_id: str = "") -> dict[str, Any]:
+    """Check expected output files exist and are non-empty in the worker branch or its dirty worktree."""
+    expected = [p for p in (expected or []) if isinstance(p, str) and p]
+    missing: list[str] = []
+    empty: list[str] = []
+    wt = os.path.join(REPO_ROOT, ".worktrees", worker)
+    branch = f"worker/{worker}"
+    has_wt = os.path.isdir(wt)
+    for item in expected:
+        try:
+            clean = clean_output_files([item])
+        except ValueError:
+            missing.append(item)
+            continue
+        best = "missing"
+        for item_path in clean:
+            for cand in _output_candidates(item_path, session_id):
+                st = _file_state(os.path.join(wt, cand)) if has_wt else "missing"
+                if st != "ok":
+                    bst = _branch_blob_state(branch, cand)
+                    if bst == "ok" or (bst == "empty" and st == "missing"):
+                        st = bst
+                if st == "ok":
+                    best = "ok"
+                    break
+                if st == "empty":
+                    best = "empty"
+            if best == "ok":
+                break
+        if best == "missing":
+            missing.append(item)
+        elif best == "empty":
+            empty.append(item)
+    return {
+        "expected_outputs": expected,
+        "missing_outputs": missing,
+        "empty_outputs": empty,
+        "outputs_ok": not missing and not empty,
+    }
+
+
+def _branch_activity(worker: str) -> dict[str, Any]:
+    branch = f"worker/{worker}"
+    has_branch = run_git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
+    commit = run_git("rev-parse", "--short", branch).stdout.strip() if has_branch else ""
+    commits = 0
+    files: list[str] = []
+    dirty = False
+    if has_branch:
+        count = run_git("rev-list", "--count", f"main..{branch}").stdout.strip()
+        if count.isdigit():
+            commits = int(count)
+        for ln in run_git("diff", "--name-only", f"main...{branch}").stdout.splitlines():
+            p = ln.strip()
+            if p and p not in files:
+                files.append(p)
+    wt = os.path.join(REPO_ROOT, ".worktrees", worker)
+    if os.path.isdir(wt):
+        entries = _git_status_entries(wt)
+        dirty = bool(entries)
+        for _, p in entries:
+            if p and p not in files:
+                files.append(p)
+    return {"has_branch": has_branch, "commits": commits, "commit": commit, "files": files, "dirty": dirty}
+
+
 def _lms_bin() -> str | None:
     """Find the LM Studio CLI, or None when it is not installed."""
     found = shutil.which("lms")
@@ -158,6 +312,7 @@ class WorkerSession:
         session_id: str = "",
         role: str = GENERAL_ROLE,
         parent: str = "orchestrator",
+        output_files: Any = None,
     ):
         self.name = name
         self.mode = mode
@@ -172,6 +327,14 @@ class WorkerSession:
         self.finished_at: float | None = None
         self.status = "running"
         self.exit_code: int | None = None
+        self.exit_reason = ""
+        self.completion_status = "running"
+        try:
+            self.expected_outputs = clean_output_files(output_files) if output_files is not None else infer_output_files(task, session_id)
+        except ValueError:
+            self.expected_outputs = []
+        self.missing_outputs: list[str] = []
+        self.empty_outputs: list[str] = []
         self.last_line = "Starting sandboxed worker..."
         self.last_event = "Starting sandboxed worker..."
         self.events: deque[str] = deque(maxlen=60)
@@ -294,20 +457,51 @@ class WorkerSession:
                 self.fd = -1
                 owner_sid = self.session_id
                 if owner_sid:
+                    expected = list(getattr(self, "expected_outputs", []) or [])
+                    check = validate_worker_outputs(self.name, expected, owner_sid) if expected else {
+                        "expected_outputs": [], "missing_outputs": [], "empty_outputs": [], "outputs_ok": True,
+                    }
+                    missing = check["missing_outputs"]
+                    empty = check["empty_outputs"]
+                    failed_outputs = bool(missing or empty)
+                    comp_status = "failed" if (code != 0 or failed_outputs) else "finished"
+                    if failed_outputs:
+                        reason = "missing_outputs" if missing else "empty_outputs"
+                    elif code != 0:
+                        reason = f"exit_{code}"
+                    else:
+                        reason = "completed"
+                    self.missing_outputs = missing
+                    self.empty_outputs = empty
+                    self.completion_status = comp_status
+                    self.exit_reason = reason
+                    activity = _branch_activity(self.name)
+                    rel_files = _relative_session_files(owner_sid, activity["files"])
+                    failed = comp_status == "failed"
+                    state = "failed" if failed else ("no_op" if activity["commits"] == 0 and not activity["files"] else "unmerged")
                     completed_rec = {
                         "name": self.name,
                         "role": getattr(self, "role", GENERAL_ROLE),
                         "parent": getattr(self, "parent", "orchestrator"),
                         "model": self.model,
                         "mode": self.mode,
-                        "status": "finished" if code == 0 else "failed",
+                        "status": comp_status,
+                        "merge_status": "failed" if failed else "unmerged",
+                        "state": state,
+                        "stranded": not failed,
                         "exit_code": code,
+                        "exit_reason": reason,
                         "elapsed_sec": int(self.finished_at - self.started_at),
                         "task": self.task[:400],
                         "summary": "\n".join(self.output_lines)[-1200:] or self.last_event,
                         "events": list(self.events)[-30:],
                         "reasoning": "\n".join(self.reasoning_lines)[-4000:],
-                        "files": [],
+                        "files": rel_files,
+                        "commits": activity["commits"],
+                        "commit": activity["commit"],
+                        "expected_outputs": expected,
+                        "missing_outputs": missing,
+                        "empty_outputs": empty,
                         "finished_at": self.finished_at,
                     }
             if fd >= 0:
@@ -395,7 +589,12 @@ class WorkerSession:
                 "model": self.model,
                 "task": self.task,
                 "status": self.status,
+                "completion_status": getattr(self, "completion_status", self.status),
                 "exit_code": self.exit_code,
+                "exit_reason": getattr(self, "exit_reason", ""),
+                "expected_outputs": list(getattr(self, "expected_outputs", []) or []),
+                "missing_outputs": list(getattr(self, "missing_outputs", []) or []),
+                "empty_outputs": list(getattr(self, "empty_outputs", []) or []),
                 "elapsed_sec": int(end_t - self.started_at),
                 "last_line": self.last_event or self.last_line,
                 "last_event": self.last_event,
@@ -406,11 +605,55 @@ class WorkerSession:
             }
 
 
+def _session_worker_index() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Worker metadata and completed records from disk sessions, by worker name."""
+    meta_by: dict[str, dict[str, Any]] = {}
+    comp_by: dict[str, dict[str, Any]] = {}
+    try:
+        datasets = list_disk_sessions()
+    except Exception:
+        datasets = []
+    for data in datasets:
+        raw_meta = data.get("worker_meta")
+        if isinstance(raw_meta, dict):
+            for name, info in raw_meta.items():
+                if isinstance(name, str) and isinstance(info, dict) and name not in meta_by:
+                    meta_by[name] = info
+        completed = data.get("completed_workers")
+        if isinstance(completed, list):
+            for rec in completed:
+                if isinstance(rec, dict) and isinstance(rec.get("name"), str):
+                    comp_by[rec["name"]] = {**comp_by.get(rec["name"], {}), **rec}
+    return meta_by, comp_by
+
+
+def _worker_state(worker: str, live: dict[str, Any] | None, comp: dict[str, Any] | None,
+                  info: dict[str, Any], has_branch: bool, commits: int, files: list[str],
+                  has_wt: bool) -> tuple[str, str]:
+    """Return (state, merge_status) for a worker trace record."""
+    if live and live.get("status") in ("running", "waiting"):
+        return str(live["status"]), "unmerged" if (has_branch or has_wt) else "none"
+    c = comp or {}
+    if c.get("status") == "merged" or c.get("merge_status") == "merged":
+        return "merged", "merged"
+    missing = c.get("missing_outputs") or []
+    empty = c.get("empty_outputs") or []
+    exit_code = live.get("exit_code") if live and live.get("exit_code") is not None else c.get("exit_code")
+    if c.get("status") == "failed" or c.get("merge_status") == "failed" or missing or empty or (exit_code not in (None, 0)):
+        return "failed", "failed"
+    if has_branch or has_wt:
+        if commits == 0 and not files:
+            return "no_op", "unmerged"
+        return "unmerged", "unmerged"
+    return "failed_spawn", "failed"
+
+
 def list_workers() -> list[dict[str, Any]]:
     res = run_git("for-each-ref", "--format=%(refname:short)|%(objectname:short)|%(subject)", "refs/heads/worker")
     workers: list[dict[str, Any]] = []
     with SESSIONS_LOCK:
         live = {k: v.to_dict() for k, v in SESSIONS.items() if v is not None}
+    meta_by, comp_by = _session_worker_index()
     for line in res.stdout.splitlines():
         if not line.strip():
             continue
@@ -423,26 +666,56 @@ def list_workers() -> list[dict[str, Any]]:
             continue
         wt_path = os.path.join(REPO_ROOT, ".worktrees", name)
         active = os.path.isdir(wt_path)
-        dirty = False
-        changed_files = 0
-        if active:
-            st = subprocess.run(["git", "-C", wt_path, "status", "--porcelain"], capture_output=True, text=True, check=False, timeout=10)
-            if st.returncode == 0:
-                lines = [l for l in st.stdout.splitlines() if l.strip()]
-                dirty = bool(lines)
-                changed_files = len(lines)
+        activity = _branch_activity(name)
+        l = live.get(name)
+        c = comp_by.get(name)
+        info = meta_by.get(name, {})
+        role = (l or {}).get("role") or (c or {}).get("role") or info.get("role") or "general"
+        parent = (l or {}).get("parent") or (c or {}).get("parent") or info.get("parent") or "orchestrator"
+        model = (l or {}).get("model") or (c or {}).get("model") or info.get("model") or ""
+        mode = (l or {}).get("mode") or (c or {}).get("mode") or info.get("mode") or "light"
+        state, merge_status = _worker_state(
+            name, l, c, info, activity["has_branch"], activity["commits"], activity["files"], active,
+        )
+        expected = list((c or {}).get("expected_outputs") or info.get("output_files") or [])
+        missing = list((c or {}).get("missing_outputs") or [])
+        empty = list((c or {}).get("empty_outputs") or [])
+        exit_code = (l or {}).get("exit_code") if (l or {}).get("exit_code") is not None else (c or {}).get("exit_code")
+        if exit_code is None and activity["has_branch"]:
+            exit_code = 0 if ((c or {}).get("status") in ("finished", "merged") and not missing and not empty) else None
+        exit_reason = (c or {}).get("exit_reason") or (l or {}).get("exit_reason") or ""
+        if not exit_reason:
+            if state in ("failed",) and (missing or empty):
+                exit_reason = "missing_outputs" if missing else "empty_outputs"
+            elif state == "failed" and exit_code not in (None, 0):
+                exit_reason = f"exit_{exit_code}"
+            elif state == "merged":
+                exit_reason = "merged"
+            else:
+                exit_reason = state
         workers.append({
             "name": name,
             "branch": branch,
-            "commit": parts[1] if len(parts) > 1 else "",
+            "commit": activity["commit"] or (parts[1] if len(parts) > 1 else ""),
             "subject": parts[2] if len(parts) > 2 else "",
             "active_worktree": active,
-            "dirty": dirty,
-            "changed_files": changed_files,
-            "role": (live.get(name) or {}).get("role", "general"),
-            "parent": (live.get(name) or {}).get("parent", "orchestrator"),
-            "model": (live.get(name) or {}).get("model", ""),
-            "session": live.get(name),
+            "dirty": activity["dirty"],
+            "changed_files": len(activity["files"]),
+            "files": activity["files"],
+            "commits": activity["commits"],
+            "role": role,
+            "parent": parent,
+            "model": model,
+            "mode": mode,
+            "state": state,
+            "merge_status": merge_status,
+            "stranded": merge_status == "unmerged",
+            "exit_code": exit_code,
+            "exit_reason": exit_reason,
+            "expected_outputs": expected,
+            "missing_outputs": missing,
+            "empty_outputs": empty,
+            "session": l,
         })
     return workers
 
@@ -478,22 +751,54 @@ def worker_briefs(sid: str) -> list[dict[str, Any]]:
         live = {n: s.to_dict() for n, s in SESSIONS.items() if n in owned and s is not None}
     names = sorted(branches.keys() | live.keys())
     meta = session_worker_meta(sid)
+    completed: dict[str, dict[str, Any]] = {}
+    if sid and SESSION_ID_RE.match(sid):
+        try:
+            for rec in read_session(sid).get("completed_workers") or []:
+                if isinstance(rec, dict) and rec.get("name"):
+                    completed[rec["name"]] = rec
+        except HTTPException:
+            pass
     briefs = []
     for name in names:
         sess = live.get(name) or {}
-        text = sess.get("final_output") or sess.get("last_event") or branches.get(name, {}).get("subject", "")
+        branch = branches.get(name, {})
+        comp = completed.get(name, {})
+        text = (
+            sess.get("final_output") or sess.get("last_event")
+            or (comp.get("summary") if isinstance(comp.get("summary"), str) else "")
+            or branch.get("subject", "")
+        )
         info = meta.get(name, {}) if isinstance(meta, dict) else {}
-        briefs.append({
+        status = sess.get("status", "exited")
+        if status not in ("running", "waiting"):
+            status = comp.get("status") or branch.get("state") or status
+            if comp.get("missing_outputs") or comp.get("empty_outputs") or branch.get("state") in ("failed", "failed_spawn"):
+                status = "failed"
+            elif status == "finished":
+                status = "unmerged" if branch.get("state") in ("unmerged", "no_op") else status
+        exit_code = sess.get("exit_code")
+        if exit_code is None:
+            exit_code = comp.get("exit_code")
+        if exit_code is None:
+            exit_code = branch.get("exit_code")
+        missing = comp.get("missing_outputs") or sess.get("missing_outputs") or branch.get("missing_outputs") or []
+        brief = {
             "name": name,
-            "role": sess.get("role") or info.get("role") or GENERAL_ROLE,
-            "parent": sess.get("parent") or info.get("parent") or "orchestrator",
-            "model": sess.get("model") or info.get("model") or "",
-            "status": sess.get("status", "exited"),
-            "exit_code": sess.get("exit_code"),
-            "elapsed_sec": sess.get("elapsed_sec", 0),
-            "changed_files": branches.get(name, {}).get("changed_files", 0),
+            "role": sess.get("role") or comp.get("role") or info.get("role") or GENERAL_ROLE,
+            "parent": sess.get("parent") or comp.get("parent") or info.get("parent") or "orchestrator",
+            "model": sess.get("model") or comp.get("model") or info.get("model") or "",
+            "mode": sess.get("mode") or comp.get("mode") or info.get("mode") or "light",
+            "status": status,
+            "exit_code": exit_code,
+            "elapsed_sec": sess.get("elapsed_sec", comp.get("elapsed_sec", 0)),
+            "changed_files": branch.get("changed_files", 0),
+            "commits": branch.get("commits", comp.get("commits", 0)),
             "summary": text[-max(40, min(400, 4000 // len(names))):],
-        })
+        }
+        if missing:
+            brief["missing_outputs"] = list(missing)[:10]
+        briefs.append(brief)
     return briefs
 
 
@@ -578,6 +883,36 @@ def _stage_and_commit(wt: str, message: str, skipped: list[str]) -> bool:
     return res.returncode == 0
 
 
+def _record_failed_spawn(
+    worker: str, session_id: str, role: str, parent: str, model: str, mode: str,
+    error: Any, expected: list[str] | None = None,
+) -> None:
+    if not (isinstance(session_id, str) and SESSION_ID_RE.match(session_id)):
+        return
+    if not isinstance(worker, str) or not WORKER_RE.match(worker):
+        return
+    try:
+        meta: dict[str, Any] = {
+            "role": role or GENERAL_ROLE, "parent": parent or "orchestrator",
+            "model": model or "", "mode": mode if mode in ("light", "overnight") else "light",
+        }
+        if expected:
+            meta["output_files"] = list(expected)
+        record_session_worker(session_id, worker, meta)
+        record_completed_worker(session_id, {
+            "name": worker, "role": meta["role"], "parent": meta["parent"],
+            "model": meta["model"], "mode": meta["mode"],
+            "status": "failed", "merge_status": "failed", "state": "failed_spawn", "stranded": False,
+            "exit_code": None, "exit_reason": "spawn_failed", "error": str(error)[:300],
+            "elapsed_sec": 0, "task": "", "summary": f"Failed to spawn: {str(error)[:200]}",
+            "events": [], "reasoning": "", "files": [], "commits": 0, "commit": "",
+            "expected_outputs": list(expected or []), "missing_outputs": [], "empty_outputs": [],
+            "finished_at": time.time(),
+        })
+    except Exception:
+        pass
+
+
 def _worker_name_taken(name: str, session_id: str = "") -> bool:
     if name in SESSIONS:
         return True
@@ -609,27 +944,41 @@ def start_worker_session(
     session_id: str = "",
     role: str = GENERAL_ROLE,
     parent: str = "orchestrator",
+    output_files: Any = None,
 ) -> dict[str, Any]:
     if not isinstance(worker, str) or not WORKER_RE.match(worker):
         raise HTTPException(status_code=400, detail="Invalid worker name")
+    try:
+        expected_outputs = clean_output_files(output_files) if output_files is not None else infer_output_files(task, session_id)
+    except ValueError as exc:
+        _record_failed_spawn(worker, session_id, str(role or GENERAL_ROLE), str(parent or "orchestrator"), str(model or ""), str(mode or ""), exc, [])
+        raise HTTPException(status_code=400, detail=str(exc))
     if not isinstance(mode, str) or mode not in ("light", "overnight"):
+        _record_failed_spawn(worker, session_id, str(role or GENERAL_ROLE), str(parent or "orchestrator"), str(model or ""), str(mode or ""), "Mode must be light or overnight", expected_outputs)
         raise HTTPException(status_code=400, detail="Mode must be light or overnight")
     if not isinstance(model, str):
+        _record_failed_spawn(worker, session_id, str(role or GENERAL_ROLE), str(parent or "orchestrator"), "", mode, "Invalid model", expected_outputs)
         raise HTTPException(status_code=400, detail="Invalid model")
     try:
         role_name = (role or GENERAL_ROLE).strip().lower()
         role_config(role_name)
     except ValueError as exc:
+        _record_failed_spawn(worker, session_id, str(role or GENERAL_ROLE), str(parent or "orchestrator"), model, mode, exc, expected_outputs)
         raise HTTPException(status_code=400, detail=str(exc))
     parent_name = (parent or "orchestrator").strip().lower()
     if parent_name != "orchestrator" and not WORKER_RE.match(parent_name):
+        _record_failed_spawn(worker, session_id, role_name, str(parent or ""), model, mode, "Invalid parent worker name", expected_outputs)
         raise HTTPException(status_code=400, detail="Invalid parent worker name")
 
     model = model or DEFAULT_MODELS[mode]
     ensured = lm_studio.ensure_model(model)
     if isinstance(ensured, dict) and ensured.get("model"):
         model = str(ensured["model"])
-    require_model(model)
+    try:
+        require_model(model)
+    except HTTPException as exc:
+        _record_failed_spawn(worker, session_id, role_name, parent_name, model, mode, exc.detail, expected_outputs)
+        raise
     estimate = hardware.estimate_workers(mode)
     cap = estimate["max_workers"]
 
@@ -638,6 +987,7 @@ def start_worker_session(
     if parent_name != "orchestrator":
         parent_branch = f"worker/{parent_name}"
         if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{parent_branch}").returncode != 0:
+            _record_failed_spawn(worker, session_id, role_name, parent_name, model, mode, f"Parent branch {parent_branch} not found", expected_outputs)
             raise HTTPException(status_code=409, detail=f"Parent branch {parent_branch} not found")
 
     rcfg = role_config(role_name)
@@ -678,13 +1028,12 @@ def start_worker_session(
             else:
                 advice = "Wait for one to finish, switch to overnight mode, or raise LM Studio --parallel."
                 lead = f"Worker budget reached for {mode} mode: {running_count}/{cap} workers running"
-            raise HTTPException(
-                status_code=429,
-                detail=(
-                    f"{lead} (budget {estimate['budget_pct']:g}%, GPU {gpu_text}, RAM {ram_text}, "
-                    f"LM Studio parallel {estimate['parallel_slots']}). {advice}"
-                ),
+            detail = (
+                f"{lead} (budget {estimate['budget_pct']:g}%, GPU {gpu_text}, RAM {ram_text}, "
+                f"LM Studio parallel {estimate['parallel_slots']}). {advice}"
             )
+            _record_failed_spawn(worker, session_id, role_name, parent_name, model, mode, detail, expected_outputs)
+            raise HTTPException(status_code=429, detail=detail)
         SESSIONS[worker] = None
 
     spawn_script = os.path.join(FRAMEWORK_ROOT, "swarm", "spawn.sh")
@@ -722,15 +1071,22 @@ def start_worker_session(
         )
         os.close(slave_fd)
         slave_fd = -1
+        session_kwargs: dict[str, Any] = {
+            "task": task, "session_id": session_id, "role": role_name, "parent": parent_name,
+        }
+        if expected_outputs:
+            session_kwargs["output_files"] = expected_outputs
         session = WorkerSession(
-            worker, mode, model, proc, master_fd, task=task, session_id=session_id,
-            role=role_name, parent=parent_name,
+            worker, mode, model, proc, master_fd, **session_kwargs,
         )
         master_fd = -1
         with SESSIONS_LOCK:
             SESSIONS[worker] = session
         if session_id and SESSION_ID_RE.match(session_id):
-            record_session_worker(session_id, worker, {"role": role_name, "parent": parent_name, "model": model})
+            meta: dict[str, Any] = {"role": role_name, "parent": parent_name, "model": model, "mode": mode}
+            if expected_outputs:
+                meta["output_files"] = expected_outputs
+            record_session_worker(session_id, worker, meta)
         try:
             import broker
             broker.ensure_started()
@@ -742,7 +1098,9 @@ def start_worker_session(
             "role": role_name,
             "parent": parent_name,
             "model": model,
+            "mode": mode,
             "depth": depth,
+            "expected_outputs": expected_outputs,
             "session": session.to_dict(),
         }
     except Exception as exc:
@@ -752,6 +1110,7 @@ def start_worker_session(
             os.close(slave_fd)
         if master_fd >= 0:
             os.close(master_fd)
+        _record_failed_spawn(worker, session_id, role_name, parent_name, model, mode, exc, expected_outputs)
         raise HTTPException(status_code=500, detail=f"Failed to spawn worker: {exc}")
 
 
@@ -835,6 +1194,8 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
 
     touched_out = run_git("diff", "--name-only", f"HEAD...{branch}").stdout.splitlines()
     touched_files = [ln.strip() for ln in touched_out if ln.strip()]
+    merge_trace = _branch_activity(worker)
+    prior_rec = _completed_worker_record(worker, session_id) or {}
     res = run_git("merge", "--no-edit", branch)
     if res.returncode != 0:
         if run_git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
@@ -890,21 +1251,39 @@ def merge_worker_branch(worker: str, session_id: str = "", auto_commit_dirty: bo
         parent_name = getattr(prev_sess, "parent", None) or info.get("parent") or "orchestrator"
         model_name = (getattr(prev_sess, "model", "") if prev_sess else "") or info.get("model") or ""
         record_session_worker(owner_sid, worker, {"role": role_name, "parent": parent_name, "model": model_name})
+        expected_outputs = list(
+            getattr(prev_sess, "expected_outputs", None) or prior_rec.get("expected_outputs") or info.get("output_files") or []
+        )
+        missing_outputs = list(
+            getattr(prev_sess, "missing_outputs", None) or prior_rec.get("missing_outputs") or []
+        )
+        empty_outputs = list(
+            getattr(prev_sess, "empty_outputs", None) or prior_rec.get("empty_outputs") or []
+        )
         record_completed_worker(owner_sid, {
             "name": worker,
             "role": role_name,
             "parent": parent_name,
             "model": model_name,
-            "mode": prev_sess.mode if prev_sess else "light",
+            "mode": prev_sess.mode if prev_sess else (prior_rec.get("mode") or info.get("mode") or "light"),
             "status": "merged",
+            "merge_status": "merged",
+            "state": "merged",
+            "stranded": False,
             "merged_into": "main",
-            "exit_code": prev_sess.exit_code if prev_sess else 0,
+            "exit_code": prev_sess.exit_code if prev_sess else (prior_rec.get("exit_code") if prior_rec.get("exit_code") is not None else 0),
+            "exit_reason": "merged",
             "elapsed_sec": int((prev_sess.finished_at or time.time()) - prev_sess.started_at) if prev_sess else 0,
-            "task": (prev_sess.task if prev_sess else "")[:400],
+            "task": (prev_sess.task if prev_sess else (prior_rec.get("task") or ""))[:400],
             "summary": ("\n".join(prev_sess.output_lines)[-1200:] if prev_sess else "") or f"Merged into main ({len(rel_files)} file(s))",
-            "events": list(prev_sess.events)[-30:] if prev_sess else [],
-            "reasoning": ("\n".join(prev_sess.reasoning_lines)[-4000:] if prev_sess else ""),
+            "events": list(prev_sess.events)[-30:] if prev_sess else list(prior_rec.get("events") or [])[-30:],
+            "reasoning": ("\n".join(prev_sess.reasoning_lines)[-4000:] if prev_sess else (prior_rec.get("reasoning") or "")),
             "files": rel_files,
+            "commits": merge_trace["commits"],
+            "commit": merge_trace["commit"],
+            "expected_outputs": expected_outputs,
+            "missing_outputs": missing_outputs,
+            "empty_outputs": empty_outputs,
             "finished_at": time.time(),
         })
     msg = f"Merged {branch} into main and cleaned up worktree and branch"
@@ -994,6 +1373,7 @@ def merge_child_into_parent(child: str, parent: str, session_id: str = "") -> tu
             capture_output=True, text=True, check=False, timeout=10,
         ).stdout.splitlines() if ln.strip()]
 
+    child_trace = _branch_activity(child)
     child_wt = os.path.join(REPO_ROOT, ".worktrees", child)
     warnings: list[str] = []
     if os.path.isdir(child_wt):
@@ -1023,16 +1403,25 @@ def merge_child_into_parent(child: str, parent: str, session_id: str = "") -> tu
             "role": role_name,
             "parent": parent,
             "model": model_name,
-            "mode": prev_sess.mode if prev_sess else "light",
+            "mode": prev_sess.mode if prev_sess else (info.get("mode") or "light"),
             "status": "merged",
+            "merge_status": "merged",
+            "state": "merged",
+            "stranded": False,
             "merged_into": parent,
             "exit_code": prev_sess.exit_code if prev_sess else 0,
+            "exit_reason": "merged",
             "elapsed_sec": int((prev_sess.finished_at or time.time()) - prev_sess.started_at) if prev_sess else 0,
             "task": (prev_sess.task if prev_sess else "")[:400],
             "summary": ("\n".join(prev_sess.output_lines)[-1200:] if prev_sess else "") or f"Merged into {parent}",
             "events": list(prev_sess.events)[-30:] if prev_sess else [],
             "reasoning": ("\n".join(prev_sess.reasoning_lines)[-4000:] if prev_sess else ""),
             "files": rel_files,
+            "commits": child_trace["commits"],
+            "commit": child_trace["commit"],
+            "expected_outputs": list(getattr(prev_sess, "expected_outputs", None) or info.get("output_files") or []),
+            "missing_outputs": list(getattr(prev_sess, "missing_outputs", None) or []),
+            "empty_outputs": list(getattr(prev_sess, "empty_outputs", None) or []),
             "finished_at": time.time(),
         })
         shutil.rmtree(os.path.join(session_dir(owner_sid), ".control", child), ignore_errors=True)
