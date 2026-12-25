@@ -791,7 +791,7 @@ details.thinking-box summary { cursor: pointer; color: var(--ink-3); font-weight
   font-size: 9px;
   line-height: 1.3;
   letter-spacing: 0.04em;
-  color: var(--role-color, #8f93a8);
+  color: var(--role-ink, var(--role-color, #8f93a8));
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -821,7 +821,10 @@ details.thinking-box summary { cursor: pointer; color: var(--ink-3); font-weight
 .swarm-node.node-live::before { opacity: 1; box-shadow: 0 0 10px var(--role-color, #38bdf8); }
 .swarm-node.node-live .node-name { color: #fff; }
 .swarm-node.node-waiting { border-style: dashed; }
-.swarm-node.node-planned { border-style: dashed; opacity: 0.68; cursor: default; }
+.swarm-node.node-planned { border-style: dashed; cursor: default; }
+.swarm-node.node-planned .node-name { color: #b9bfd0; }
+.swarm-node.node-planned:hover { transform: none; }
+.swarm-node[aria-disabled="true"] { cursor: default; }
 .swarm-node.node-failed { border-color: #8d5560; }
 .swarm-node.node-merged .node-state { color: #7fc7a1; }
 .swarm-node.node-finished .node-state, .swarm-node.node-exited .node-state { color: #c9a86a; }

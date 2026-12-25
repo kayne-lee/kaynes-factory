@@ -51,6 +51,18 @@
     return isLive(node) ? node.color : matteColor(node.color);
   }
 
+  function lighten(hex, amount) {
+    const rgb = parseHex(hex);
+    if (!rgb) return hex;
+    const up = (c) => c + (255 - c) * amount;
+    return "#" + toHex(up(rgb.r)) + toHex(up(rgb.g)) + toHex(up(rgb.b));
+  }
+
+  function nodeInk(node) {
+    if (!node) return "#c7ccd8";
+    return isLive(node) ? node.color : lighten(matteColor(node.color), 0.42);
+  }
+
   function activityText(node) {
     if (!node) return "";
     if (node.isRoot) return isLive(node) ? "Coordinating the swarm" : "Idle, waiting for a goal";
@@ -269,8 +281,9 @@
       container.appendChild(p);
       return;
     }
-    const width = Math.max(260, (container.clientWidth || 340) - 8);
+    const width = Math.max(280, (container.clientWidth || 340) - 8);
     const layout = layoutGraph(model.nodes, width);
+    const W = layout.width;
     const pos = layout.positions;
     const inner = document.createElement("div");
     inner.className = "swarm-graph-inner";
@@ -280,9 +293,9 @@
     const byId = new Map(model.nodes.map(n => [n.id, n]));
     const svg = document.createElementNS(SVG_NS, "svg");
     svg.setAttribute("class", "swarm-edges");
-    svg.setAttribute("width", String(width));
+    svg.setAttribute("width", String(W));
     svg.setAttribute("height", String(layout.height));
-    svg.setAttribute("viewBox", `0 0 ${width} ${layout.height}`);
+    svg.setAttribute("viewBox", `0 0 ${W} ${layout.height}`);
     svg.setAttribute("aria-hidden", "true");
     svg.setAttribute("focusable", "false");
     inner.appendChild(svg);
@@ -298,7 +311,7 @@
       const y2 = to.y;
       const bend = Math.max(16, Math.abs(y2 - y1) * 0.42);
       const path = document.createElementNS(SVG_NS, "path");
-      path.className = "swarm-edge edge-" + child.status + (isLive(child) ? " edge-live" : " edge-matte");
+      path.setAttribute("class", "swarm-edge edge-" + child.status + (isLive(child) ? " edge-live" : " edge-matte"));
       path.dataset.key = "edge:" + edge.to;
       path.setAttribute("d", `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${(y1 + bend).toFixed(1)}, ${x2.toFixed(1)} ${(y2 - bend).toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`);
       path.setAttribute("fill", "none");
@@ -311,19 +324,33 @@
     tip.id = "swarm-graph-tip";
     tip.setAttribute("role", "tooltip");
 
-    const showTip = (node, p) => {
-      const tipW = Math.min(236, Math.max(186, width - 12));
+    let hoveredNode = null;
+    let focusedNode = null;
+    const showTipFor = (node) => {
+      const p = pos[node.id];
+      if (!p) return;
       tip.textContent = tooltipText(node);
+      const tipW = Math.min(236, Math.max(186, W - 12));
       tip.style.width = tipW + "px";
+      tip.classList.remove("hidden");
+      const tipH = tip.offsetHeight || 72;
       let left = Math.round(p.x + p.w / 2 - tipW / 2);
-      left = Math.max(6, Math.min(width - tipW - 6, left));
+      left = Math.max(6, Math.min(W - tipW - 6, left));
       let top = p.y + p.h + 8;
-      if (top + 92 > layout.height) top = Math.max(6, p.y - 92);
+      if (top + tipH > layout.height) top = p.y - tipH - 8;
+      top = Math.max(4, Math.min(Math.max(4, layout.height - tipH - 4), top));
       tip.style.left = left + "px";
       tip.style.top = top + "px";
-      tip.classList.remove("hidden");
     };
     const hideTip = () => tip.classList.add("hidden");
+    const refreshTip = () => {
+      const current = hoveredNode || focusedNode;
+      if (!current) {
+        hideTip();
+        return;
+      }
+      showTipFor(current);
+    };
 
     for (const node of model.nodes) {
       const p = pos[node.id];
@@ -344,9 +371,10 @@
       btn.style.width = p.w + "px";
       btn.style.minHeight = p.h + "px";
       cssVar(btn, "--role-color", nodeColor(node));
-      btn.title = tooltipText(node);
+      cssVar(btn, "--role-ink", nodeInk(node));
       btn.setAttribute("aria-label", `${node.label}: ${node.roleLabel}, ${statusLabel(node.status)}` + (node.model ? `, model ${node.model}` : ""));
       btn.setAttribute("aria-describedby", "swarm-graph-tip");
+      if (node.status === "planned") btn.setAttribute("aria-disabled", "true");
 
       const role = document.createElement("span");
       role.className = "node-role";
@@ -359,15 +387,13 @@
       state.textContent = statusLabel(node.status);
       btn.append(role, name, state);
 
-      btn.onmouseenter = () => showTip(node, p);
-      btn.onmouseleave = hideTip;
-      btn.onfocus = () => showTip(node, p);
-      btn.onblur = hideTip;
+      btn.onmouseenter = () => { hoveredNode = node; refreshTip(); };
+      btn.onmouseleave = () => { if (hoveredNode === node) hoveredNode = null; refreshTip(); };
+      btn.onfocus = () => { focusedNode = node; refreshTip(); };
+      btn.onblur = () => { if (focusedNode === node) focusedNode = null; refreshTip(); };
 
       if (!node.isRoot && node.status !== "planned" && typeof options.onOpen === "function") {
         btn.onclick = () => options.onOpen(node.id);
-      } else if (node.status === "planned") {
-        btn.disabled = true;
       }
       inner.appendChild(btn);
     }
@@ -376,7 +402,7 @@
   }
 
   const api = {
-    buildModel, layoutGraph, render, statusLabel, roleInfo, matteColor, nodeColor, activityText, tooltipText,
+    buildModel, layoutGraph, render, statusLabel, roleInfo, matteColor, nodeColor, nodeInk, activityText, tooltipText,
     isLive, NODE_W, NODE_H
   };
   if (root) root.SwarmGraph = api;

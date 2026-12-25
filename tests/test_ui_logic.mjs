@@ -49,7 +49,19 @@ function makePage({ files = {}, chat }) {
   Object.assign(document, {
     getElementById: id => { assert.ok(byId[id], `no #${id} in index.html`); return byId[id]; },
     createElement: () => new El(),
-    createElementNS: () => new El(),
+    createElementNS: () => {
+      const el = new El();
+      Object.defineProperty(el, "className", {
+        get: () => [...el.classes].join(" "),
+        set: () => { throw new TypeError("SVG className is read-only"); }
+      });
+      const setAttr = el.setAttribute.bind(el);
+      el.setAttribute = (k, v) => {
+        if (k === "class") el.classes = new Set(String(v).split(/\s+/).filter(Boolean));
+        setAttr(k, v);
+      };
+      return el;
+    },
     querySelector: () => ({ content: "token" }),
     querySelectorAll: sel => Object.values(byId).flatMap(e => e.querySelectorAll(sel)),
     addEventListener: (type, fn) => { (document.listeners[type] ||= []).push(fn); }
@@ -435,8 +447,13 @@ const tests = {
     assert.ok(scoutNode.classList.contains("node-running"));
     assert.equal(scoutNode.dataset.tone, "neon");
     assert.ok(scoutNode.classList.contains("node-live"));
+    assert.equal(scoutNode.getAttribute("title"), null, "no duplicate native title tooltip");
     assert.ok(scoutNode.getAttribute("aria-label").includes("Scout"));
-    assert.ok(inner.querySelectorAll(".swarm-edge").length > 0);
+    const edges = inner.querySelectorAll(".swarm-edge");
+    assert.ok(edges.length > 0);
+    assert.ok(edges.some(e => e.classList.contains("edge-live")));
+    const liveEdge = edges.find(e => e.dataset.key === "edge:scout-1");
+    assert.ok(liveEdge && liveEdge.getAttribute("d").includes(" C "), "curved SVG path");
     scoutNode.onclick();
     assert.equal(page.run("drawerWorker"), "scout-1");
     assert.equal(page.$("agent-drawer").inert, false);
@@ -468,12 +485,14 @@ const tests = {
     }];
     page.run(`sessions[0].workers = ["scout-1", "creator-1"];
       sessions[0].completed_workers = [{ name: "creator-1", role: "creator", parent: "orchestrator", status: "merged", model: "m-night", elapsed_sec: 31, summary: "Wrote 4 cold chain concepts" }];
-      sessions[0].worker_meta = { "creator-1": { role: "creator", parent: "orchestrator", model: "m-night" } };`);
+      sessions[0].worker_meta = { "creator-1": { role: "creator", parent: "orchestrator", model: "m-night" } };
+      sessions[0].plan = { status: "proposed", updated_at: 1, steps: [{ name: "plan-1", role: "scout", task: "explore pricing", mode: "light" }] };`);
     await page.run("fetchState()");
     const inner = page.$("swarm-graph").children[0];
     const nodes = inner.children.filter(c => c.dataset.node);
     const scout = nodes.find(n => n.dataset.node === "scout-1");
     const creator = nodes.find(n => n.dataset.node === "creator-1");
+    const planned = nodes.find(n => n.dataset.node === "plan-1");
     assert.equal(scout.dataset.tone, "neon");
     assert.ok(scout.classList.contains("node-live"));
     assert.equal(creator.dataset.tone, "matte");
@@ -496,10 +515,21 @@ const tests = {
     assert.ok(tip.classList.contains("hidden"));
     scout.onfocus();
     assert.ok(!tip.classList.contains("hidden"));
+    scout.onmouseenter();
+    scout.onmouseleave();
+    assert.ok(!tip.classList.contains("hidden"), "focus keeps tooltip while pointer leaves");
     scout.onblur();
+    assert.ok(tip.classList.contains("hidden"));
+    assert.equal(planned.getAttribute("aria-disabled"), "true");
+    planned.onmouseenter();
+    assert.ok(!tip.classList.contains("hidden"));
+    assert.ok(tip.textContent.includes("Planned: explore pricing"));
+    assert.equal(planned.onclick, undefined);
+    planned.onmouseleave();
     assert.ok(tip.classList.contains("hidden"));
     creator.onmouseenter();
     assert.ok(tip.textContent.includes("Wrote 4 cold chain concepts"));
+    assert.ok(!tip.classList.contains("hidden"));
     creator.onmouseleave();
 
     creator.onclick();

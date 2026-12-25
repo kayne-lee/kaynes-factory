@@ -1374,7 +1374,7 @@ function renderAgentDrawer(name) {
   const metaInfo = (cur && cur.worker_meta && cur.worker_meta[name]) || {};
   const roleId = sess?.role || comp?.role || metaInfo.role || "general";
   const roleLabel = state.roles?.[roleId]?.label || (roleId === "general" ? "Worker" : roleId);
-  const modelShort = sess?.model || (comp ? (comp.model || comp.status) : "branch only");
+  const modelShort = (sess && sess.model) || (comp && comp.model) || (sess || comp ? "unknown" : "branch only");
   if (sess) {
     document.getElementById("drawer-meta").textContent = `${roleLabel} | ${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed)`;
   } else if (comp) {
