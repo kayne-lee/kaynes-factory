@@ -1371,14 +1371,17 @@ function renderAgentDrawer(name) {
 
   document.getElementById("drawer-name").textContent = name;
   document.getElementById("drawer-dot").className = "dot" + (isRun ? " pulsing" : (w && w.dirty ? " dirty" : ""));
-  const modelShort = sess?.model || (comp ? comp.status : "branch only");
+  const metaInfo = (cur && cur.worker_meta && cur.worker_meta[name]) || {};
+  const roleId = sess?.role || comp?.role || metaInfo.role || "general";
+  const roleLabel = state.roles?.[roleId]?.label || (roleId === "general" ? "Worker" : roleId);
+  const modelShort = (sess && sess.model) || (comp && comp.model) || (sess || comp ? "unknown" : "branch only");
   if (sess) {
-    document.getElementById("drawer-meta").textContent = `${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed)`;
+    document.getElementById("drawer-meta").textContent = `${roleLabel} | ${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed)`;
   } else if (comp) {
     const filesLine = comp.files?.length ? `\nfiles: ${comp.files.join(", ")}` : "";
-    document.getElementById("drawer-meta").textContent = `${comp.status} | mode: ${comp.mode || "light"} | ${comp.elapsed_sec || 0}s${filesLine}`;
+    document.getElementById("drawer-meta").textContent = `${roleLabel} | ${comp.status} | mode: ${comp.mode || "light"} | ${comp.elapsed_sec || 0}s\nmodel: ${modelShort}${filesLine}`;
   } else {
-    document.getElementById("drawer-meta").textContent = `idle | branch: worker/${name} (${w?.changed_files || 0} changed)`;
+    document.getElementById("drawer-meta").textContent = `${roleLabel} | idle | branch: worker/${name} (${w?.changed_files || 0} changed)`;
   }
   document.getElementById("drawer-task").textContent = (sess && sess.task) || (comp && comp.task) || (w && w.subject) || "No task description recorded.";
 
