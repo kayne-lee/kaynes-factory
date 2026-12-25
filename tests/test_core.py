@@ -357,6 +357,170 @@ class WorkerBranches(Base):
         self.assertEqual(subprocess.run([script, "gone"], capture_output=True).returncode, 1)
 
 
+class WorkerOutputsAndTrace(Base):
+    def finish_worker(self, name, sid="s-1", exit_code=0, output_files=None, task="t"):
+        r_fd, w_fd = os.pipe()
+
+        class Proc:
+            pid = 12345
+
+            def wait(self):
+                return exit_code
+
+        with mock.patch.object(workers.os, "killpg", lambda *a: None):
+            sess = workers.WorkerSession(
+                name, "light", "m", Proc(), r_fd, task=task, session_id=sid,
+                role="creator", parent="orchestrator", output_files=output_files,
+            )
+            os.close(w_fd)
+            sess._thread.join(timeout=5)
+        return sess
+
+    def test_declared_output_present_in_branch_passes(self):
+        wt = add_worker("out-ok")
+        out = os.path.join(wt, "sessions/s-1/files/report.md")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("# Report\n")
+        git("add", "-A", cwd=wt)
+        git("commit", "-qm", "add report", cwd=wt)
+        sess = self.finish_worker("out-ok", output_files=["sessions/s-1/files/report.md"])
+        self.assertEqual(sess.completion_status, "finished")
+        rec = workers._completed_worker_record("out-ok", "s-1")
+        self.assertEqual(rec["status"], "finished")
+        self.assertEqual(rec["expected_outputs"], ["sessions/s-1/files/report.md"])
+        self.assertEqual((rec["missing_outputs"], rec["empty_outputs"]), ([], []))
+        self.assertEqual(rec["commits"], 2)
+        self.assertIn("report.md", rec["files"])
+
+    def test_dirty_untracked_output_also_counts(self):
+        wt = add_worker("out-dirty")
+        out = os.path.join(wt, "sessions/s-1/files/dirty.md")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("written, not committed\n")
+        self.finish_worker("out-dirty", output_files=["files/dirty.md"])
+        rec = workers._completed_worker_record("out-dirty", "s-1")
+        self.assertEqual(rec["status"], "finished")
+        self.assertEqual(rec["missing_outputs"], [])
+
+    def test_missing_output_marks_worker_failed_everywhere(self):
+        add_worker("out-missing")
+        sess = self.finish_worker("out-missing", output_files=["sessions/s-1/files/nope.md"])
+        self.assertEqual(sess.status, "exited")
+        self.assertEqual(sess.completion_status, "failed")
+        rec = workers._completed_worker_record("out-missing", "s-1")
+        self.assertEqual(rec["status"], "failed")
+        self.assertEqual(rec["exit_reason"], "missing_outputs")
+        self.assertIn("sessions/s-1/files/nope.md", rec["missing_outputs"])
+        brief = [b for b in workers.worker_briefs("s-1") if b["name"] == "out-missing"][0]
+        self.assertEqual(brief["status"], "failed")
+        self.assertIn("sessions/s-1/files/nope.md", brief["missing_outputs"])
+        state = [w for w in workers.list_workers() if w["name"] == "out-missing"][0]
+        self.assertEqual((state["state"], state["merge_status"]), ("failed", "failed"))
+        self.assertIn("sessions/s-1/files/nope.md", state["missing_outputs"])
+
+    def test_zero_byte_output_marks_worker_failed(self):
+        wt = add_worker("out-empty")
+        out = os.path.join(wt, "sessions/s-1/files/empty.md")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        open(out, "w", encoding="utf-8").close()
+        self.finish_worker("out-empty", output_files=["sessions/s-1/files/empty.md"])
+        rec = workers._completed_worker_record("out-empty", "s-1")
+        self.assertEqual(rec["status"], "failed")
+        self.assertEqual(rec["missing_outputs"], [])
+        self.assertIn("sessions/s-1/files/empty.md", rec["empty_outputs"])
+        self.assertEqual(rec["exit_reason"], "empty_outputs")
+
+    def test_task_inferred_output_path_is_validated(self):
+        wt = add_worker("out-inferred")
+        out = os.path.join(wt, "sessions/s-1/files/findings.md")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("findings\n")
+        task = "Save your notes to `sessions/s-1/files/findings.md` and commit. Ignore `sessions/s-1/files/` and `files/<name>.md`."
+        self.assertEqual(workers.infer_output_files(task, "s-1"), ["sessions/s-1/files/findings.md"])
+        self.finish_worker("out-inferred", task=task, output_files=workers.infer_output_files(task, "s-1"))
+        rec = workers._completed_worker_record("out-inferred", "s-1")
+        self.assertEqual(rec["status"], "finished")
+        self.assertEqual(rec["expected_outputs"], ["sessions/s-1/files/findings.md"])
+
+    def test_spawn_worker_passes_declared_output_files_and_plan_steps_keep_them(self):
+        captured = {}
+
+        def fake_start(worker, mode="light", model="", task="", session_id="", role="general", parent="orchestrator", output_files=None):
+            captured.update(output_files=output_files)
+            return {"message": "ok", "session": {"name": worker}, "name": worker}
+
+        with mock.patch.object(orchestrator, "require_model", side_effect=lambda m: m), \
+             mock.patch.object(workers, "start_worker_session", side_effect=fake_start):
+            res = orchestrator._execute_tool(
+                "spawn_worker",
+                {"name": "declared", "role": "creator", "task": "make it", "output_files": ["files/declared.md"]},
+                "s-1", "light",
+            )
+        self.assertNotIn("error", res)
+        self.assertEqual(captured["output_files"], ["files/declared.md"])
+        self.assertEqual(sessions.worker_meta("s-1")["declared"]["output_files"], ["files/declared.md"])
+        step = orchestrator._normalize_plan_steps([{"name": "step-1", "role": "creator", "task": "make it", "output_files": ["files/out.md"]}])[0]
+        self.assertEqual(step["output_files"], ["files/out.md"])
+        schema = next(t for t in orchestrator.ORCHESTRATOR_TOOLS if t["function"]["name"] == "spawn_worker")
+        self.assertIn("output_files", schema["function"]["parameters"]["properties"])
+
+    def test_failed_spawn_is_recorded_for_session_trace(self):
+        estimate = {"mode": "light", "budget_pct": 40.0, "max_workers": 4, "parallel_slots": 4,
+                    "gpu_util_pct": 0.0, "ram_free_pct": 60.0,
+                    "limits": {"gpu": 2, "ram": 10, "cpu": 4, "env": None}}
+        with mock.patch.object(workers, "require_model", return_value="m"), \
+             mock.patch.object(hardware, "estimate_workers", return_value=estimate), \
+             mock.patch.object(workers.pty, "openpty", side_effect=OSError("no pty")):
+            with self.assertRaises(HTTPException) as ctx:
+                workers.start_worker_session("spawn-fail", "light", "m", "t", session_id="s-1", role="scout")
+        self.assertEqual(ctx.exception.status_code, 500)
+        rec = workers._completed_worker_record("spawn-fail", "s-1")
+        self.assertEqual((rec["status"], rec["state"], rec["merge_status"], rec["exit_reason"]),
+                         ("failed", "failed_spawn", "failed", "spawn_failed"))
+        self.assertEqual(rec["role"], "scout")
+        self.assertIn("spawn-fail", sessions.read_session("s-1")["workers"])
+        self.assertEqual(sessions.worker_meta("s-1")["spawn-fail"]["role"], "scout")
+
+    def test_branch_trace_fields_and_merge_record(self):
+        wt = add_worker("trace-1")
+        sessions.record_session_worker("s-1", "trace-1", {
+            "role": "creator", "parent": "orchestrator", "model": "m-night", "mode": "overnight",
+            "output_files": ["files/mine.txt"],
+        })
+        os.makedirs(os.path.join(wt, "sessions/s-1/files"), exist_ok=True)
+        with open(os.path.join(wt, "sessions/s-1/files/artifact.md"), "w", encoding="utf-8") as f:
+            f.write("artifact\n")
+        with mock.patch.object(hardware, "probe_hardware", return_value={}), \
+             mock.patch.object(server, "load_models", return_value=[]):
+            state = server.get_state("s-1")
+        entry = [w for w in state["workers"] if w["name"] == "trace-1"][0]
+        self.assertEqual((entry["role"], entry["model"], entry["mode"]), ("creator", "m-night", "overnight"))
+        self.assertEqual((entry["state"], entry["merge_status"], entry["stranded"]), ("unmerged", "unmerged", True))
+        self.assertEqual(entry["commits"], 1)
+        self.assertRegex(entry["commit"], r"^[0-9a-f]{7,}$")
+        self.assertIn("mine.txt", entry["files"])
+        self.assertIn("sessions/s-1/files/artifact.md", entry["files"])
+        self.assertEqual(entry["expected_outputs"], ["files/mine.txt"])
+        sha = entry["commit"]
+
+        code, _ = workers.merge_worker_branch("trace-1", "s-1")
+        self.assertEqual(code, 200)
+        rec = sessions.read_session("s-1")["completed_workers"][-1]
+        self.assertEqual(rec["status"], "merged")
+        self.assertEqual((rec["merge_status"], rec["state"], rec["stranded"]), ("merged", "merged", False))
+        # merge auto-committed the dirty artifact onto the branch and merged that tip.
+        self.assertEqual(rec["commits"], 2)
+        self.assertRegex(rec["commit"], r"^[0-9a-f]{7,}$")
+        self.assertNotEqual(rec["commit"], sha)
+        self.assertIn("mine.txt", rec["files"])
+        api = server.get_sessions_api("s-1")
+        stored = api["sessions"][0]["completed_workers"][0]
+        self.assertEqual((stored["merge_status"], stored["state"]), ("merged", "merged"))
+
+
 class NoDataLoss(Base):
     def test_damaged_session_file_is_kept(self):
         write("sessions/s-1/session.json", '{"id": "s-1", "messages": [{"content": "long hist')

@@ -156,6 +156,11 @@ if CAN_SPAWN:
                         "task": {"type": "string", "description": "Self-contained task brief including the output path."},
                         "mode": {"type": "string", "enum": ["light", "overnight"], "description": "Optional; omit for the role default."},
                         "model": {"type": "string", "description": "Optional installed chat model id; omit for the role's default model."},
+                        "output_files": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional expected output file paths to validate when you finish.",
+                        },
                     },
                     "required": ["name", "role", "task"],
                 },
@@ -232,12 +237,14 @@ def _control_request(action: str, params: dict, timeout: float = 15.0) -> dict:
 
 
 def worker_spawn_worker(args: dict) -> dict:
+    outputs = args.get("output_files")
     return _control_request("spawn_worker", {
         "name": args.get("name", ""),
         "role": args.get("role", ""),
         "task": args.get("task", ""),
         **({"mode": args["mode"]} if args.get("mode") else {}),
         **({"model": args["model"]} if args.get("model") else {}),
+        **({"output_files": outputs} if outputs is not None else {}),
     }, timeout=120)
 
 

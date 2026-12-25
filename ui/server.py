@@ -33,6 +33,7 @@ from config import (
     MAX_FILE_BYTES,
     MODE_BUDGET_PCT,
     REPO_ROOT,
+    SESSION_ID_RE,
     UI_DIR,
     WORKER_RE,
     is_private_vault,
@@ -53,6 +54,7 @@ from sessions import (
     list_disk_sessions,
     read_board_text,
     read_plan,
+    read_session,
     reconcile_workspace,
     save_disk_session,
     sync_private_vault,
@@ -155,10 +157,17 @@ def get_state(session_id: str = ""):
         estimate["queued_workers"] = len(queued_names)
         estimate["queued_worker_names"] = queued_names
         estimates[mode_name] = estimate
+    completed_workers = []
+    if session_id and SESSION_ID_RE.match(session_id):
+        try:
+            completed_workers = read_session(session_id).get("completed_workers") or []
+        except HTTPException:
+            pass
     return {
         "repo": os.path.basename(REPO_ROOT),
         "files": list_session_files(session_id),
         "workers": wk.list_workers(),
+        "completed_workers": completed_workers,
         "live_sessions": live,
         "active_coordinator": active_orch,
         "active_orchestrator": active_orch,
@@ -351,7 +360,11 @@ async def spawn_worker(request: Request):
     sid = str(body.get("session_id", ""))
     if not isinstance(task, str):
         raise HTTPException(status_code=400, detail="task must be a string")
-    return await asyncio.to_thread(wk.start_worker_session, worker, mode, model, task, session_id=sid)
+    start_args = (worker, mode, model, task)
+    start_kwargs = {"session_id": sid}
+    if body.get("output_files") is not None:
+        start_kwargs["output_files"] = body.get("output_files")
+    return await asyncio.to_thread(wk.start_worker_session, *start_args, **start_kwargs)
 
 
 @app.post("/api/workers/stop")

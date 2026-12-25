@@ -740,6 +740,100 @@ const tests = {
     assert.equal(page.server.planCalls.at(-1).action, "reject");
     assert.ok(panel.classList.contains("hidden"));
     assert.ok(!page.$("swarm-graph-wrap").classList.contains("hidden"));
+  },
+  async "worker trace surfaces model mode merge commits artifacts and failures (#108)"() {
+    const page = makePage({});
+    await settle();
+    page.server.roles = {
+      scout: { label: "Scout", color: "#38bdf8" },
+      analyst: { label: "Analyst", color: "#a78bfa" },
+      creator: { label: "Creator", color: "#34d399" },
+      general: { label: "Worker", color: "#94a3b8" }
+    };
+    page.server.live = [{
+      name: "live-1", session_id: "s-1", role: "creator", parent: "orchestrator", status: "running",
+      mode: "overnight", model: "m-night", elapsed_sec: 4, task: "write report"
+    }];
+    page.server.workers = [
+      {
+        name: "unmerged-1", role: "analyst", parent: "orchestrator", model: "m-night", mode: "overnight",
+        state: "unmerged", merge_status: "unmerged", stranded: true, commits: 2, commit: "abc1234",
+        files: ["sessions/s-1/files/a.md"], changed_files: 1, dirty: true,
+        expected_outputs: ["sessions/s-1/files/a.md"], missing_outputs: [], empty_outputs: []
+      },
+      {
+        name: "noop-1", role: "scout", parent: "orchestrator", model: "m-light", mode: "light",
+        state: "no_op", merge_status: "unmerged", stranded: true, commits: 0, commit: "",
+        files: [], changed_files: 0, dirty: false
+      }
+    ];
+    page.run(`sessions[0].workers = ["live-1", "unmerged-1", "noop-1", "ghost-1", "merged-1", "failed-1"];
+      sessions[0].worker_meta = {
+        "ghost-1": { role: "scout", parent: "orchestrator", model: "m-light", mode: "light", output_files: ["files/never.md"] },
+        "merged-1": { role: "creator", parent: "orchestrator", model: "m-night", mode: "overnight" }
+      };
+      sessions[0].completed_workers = [
+        { name: "merged-1", role: "creator", parent: "orchestrator", status: "merged", merge_status: "merged", state: "merged",
+          model: "m-night", mode: "overnight", commits: 3, commit: "def5678", files: ["report.md"], exit_reason: "merged",
+          stranded: false, elapsed_sec: 20 },
+        { name: "failed-1", role: "analyst", parent: "orchestrator", status: "failed", merge_status: "failed", state: "failed",
+          model: "m-night", mode: "overnight", commits: 1, commit: "aaa1111", files: [],
+          expected_outputs: ["sessions/s-1/files/out.md"], missing_outputs: ["sessions/s-1/files/out.md"],
+          exit_reason: "missing_outputs", stranded: false, elapsed_sec: 7, summary: "ended without output" }
+      ];`);
+    await page.run("fetchState()");
+    const cards = page.$("agent-cards");
+    const card = name => cards.all().find(el => el.dataset.key === `agent:${name}`);
+    const merged = card("merged-1");
+    assert.ok(merged);
+    assert.equal(merged.dataset.state, "merged");
+    const mergedText = merged.all().map(el => el.textContent).join(" ");
+    for (const part of ["merged", "m-night", "overnight", "3 commits", "def5678"]) assert.ok(mergedText.includes(part), mergedText);
+
+    const unmerged = card("unmerged-1");
+    assert.ok(unmerged);
+    assert.equal(unmerged.dataset.state, "unmerged");
+    assert.equal(unmerged.dataset.stranded, "true");
+    const unmergedText = unmerged.all().map(el => el.textContent).join(" ");
+    for (const part of ["unmerged", "stranded", "overnight", "m-night", "2 commits", "abc1234", "sessions/s-1/files/a.md"]) {
+      assert.ok(unmergedText.includes(part), unmergedText);
+    }
+
+    const noop = card("noop-1");
+    assert.ok(noop);
+    assert.equal(noop.dataset.state, "no_op");
+    assert.ok(noop.all().map(el => el.textContent).join(" ").includes("no-op"));
+
+    const ghost = card("ghost-1");
+    assert.ok(ghost, "failed spawn is shown");
+    assert.equal(ghost.dataset.state, "failed_spawn");
+    const ghostText = ghost.all().map(el => el.textContent).join(" ");
+    for (const part of ["failed to spawn", "Scout", "m-light", "files/never.md"]) assert.ok(ghostText.includes(part), ghostText);
+
+    const failed = card("failed-1");
+    assert.ok(failed);
+    assert.equal(failed.dataset.state, "failed");
+    assert.ok(failed.all().map(el => el.textContent).join(" ").includes("sessions/s-1/files/out.md"));
+
+    page.run('openAgentDrawer("unmerged-1")');
+    let meta = page.$("drawer-meta").textContent;
+    for (const part of ["Analyst", "m-night", "overnight", "unmerged", "stranded", "2 commits", "abc1234", "a.md"]) {
+      assert.ok(meta.includes(part), meta);
+    }
+    page.run('openAgentDrawer("failed-1")');
+    meta = page.$("drawer-meta").textContent;
+    for (const part of ["Analyst", "failed", "missing_outputs", "sessions/s-1/files/out.md"]) {
+      assert.ok(meta.includes(part), meta);
+    }
+    page.run('openAgentDrawer("ghost-1")');
+    meta = page.$("drawer-meta").textContent;
+    assert.ok(meta.includes("failed to spawn") || meta.includes("failed_spawn"), meta);
+    assert.ok(meta.includes("files/never.md"), meta);
+    const trace = JSON.parse(page.run('JSON.stringify(workerTrace("unmerged-1"))'));
+    assert.equal(trace.commit, "abc1234");
+    assert.equal(trace.commits, 2);
+    assert.equal(trace.mergeStatus, "unmerged");
+    assert.equal(trace.stranded, true);
   }
 };
 

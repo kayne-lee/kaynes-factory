@@ -84,6 +84,11 @@ ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
                     "role": {"type": "string", "enum": list(ROLE_IDS), "description": "Optional role template. Omit for a general worker."},
                     "mode": {"type": "string", "enum": ["light", "overnight"]},
                     "model": {"type": "string", "description": "Optional installed chat model id; omit for the mode's default model."},
+                    "output_files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional expected output file paths (relative to sessions/<session>/files/ or the worktree); missing or empty files flag the worker as failed.",
+                    },
                 },
                 "required": ["name", "task"],
             },
@@ -166,6 +171,11 @@ ORCHESTRATOR_TOOLS: list[dict[str, Any]] = [
                                 "task": {"type": "string", "description": "Self-contained brief including output path."},
                                 "mode": {"type": "string", "enum": ["light", "overnight"]},
                                 "model": {"type": "string", "description": "Optional installed chat model id; omit for the mode default."},
+                                "output_files": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Optional expected output file paths to check when the worker finishes.",
+                                },
                             },
                             "required": ["name", "role", "task"],
                         },
@@ -271,8 +281,16 @@ def _normalize_plan_steps(steps: Any) -> list[dict[str, str]]:
             raise HTTPException(status_code=400, detail=f"Step '{name}' model must be a string")
         model = (raw_model or "").strip() or DEFAULT_MODELS[mode]
         model = require_model(model)
+        raw_outputs = raw.get("output_files")
+        try:
+            outputs = wk.clean_output_files(raw_outputs) if raw_outputs is not None else []
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Step '{name}' {exc}")
         seen.add(name)
-        out.append({"name": name, "role": role, "task": task, "mode": mode, "model": model})
+        step = {"name": name, "role": role, "task": task, "mode": mode, "model": model}
+        if outputs:
+            step["output_files"] = outputs
+        out.append(step)
     return out
 
 
@@ -451,6 +469,13 @@ def _status_line(tool: str, t_args: dict[str, Any], res: dict[str, Any], chat_mo
         running = [w["name"] for w in ws if w["status"] in ("running", "waiting")]
         if running:
             return f"Workers update: {len(running)} still running ({', '.join(running)})."
+        failed = [w for w in ws if w.get("status") in ("failed", "failed_spawn") or w.get("missing_outputs")]
+        if failed:
+            details = []
+            for w in failed[:6]:
+                miss = w.get("missing_outputs") or []
+                details.append(f"{w['name']} ({'missing ' + ', '.join(miss) if miss else w.get('status', 'failed')})")
+            return f"Workers finished with failures: {'; '.join(details)}."
         return "All active workers have finished."
     if tool == "merge_worker":
         return f"Merged `{t_args.get('name', 'worker')}` into main and cleaned up its branch."
@@ -497,17 +522,27 @@ def _execute_tool(name: str, args: dict[str, Any], session_id: str, chat_mode: s
                 return {"error": str(exc.detail)}
             if not w_task:
                 return {"error": "task is required"}
+            raw_outputs = args.get("output_files")
+            output_files = None
+            if raw_outputs is not None:
+                try:
+                    output_files = wk.clean_output_files(raw_outputs)
+                except ValueError as exc:
+                    return {"error": str(exc)}
             brief = compose_role_task(w_role, w_task)
             full_task = (
                 f"{brief}\n\n"
                 f"Save all output files inside `sessions/{session_id}/files/` in this git worktree, then git add and git commit."
             )
-            res = wk.start_worker_session(
-                w_name, w_mode, w_model, full_task, session_id=session_id,
-                role=w_role, parent="orchestrator",
-            )
+            start_kwargs: dict[str, Any] = {"session_id": session_id, "role": w_role, "parent": "orchestrator"}
+            if output_files is not None:
+                start_kwargs["output_files"] = output_files
+            res = wk.start_worker_session(w_name, w_mode, w_model, full_task, **start_kwargs)
             actual_name = str(res.get("name") or (res.get("session") or {}).get("name") or w_name)
-            record_session_worker(session_id, actual_name, {"role": w_role, "parent": "orchestrator", "model": w_model})
+            meta_update: dict[str, Any] = {"role": w_role, "parent": "orchestrator", "model": w_model}
+            if output_files:
+                meta_update["output_files"] = output_files
+            record_session_worker(session_id, actual_name, meta_update)
             res["name"] = actual_name
             res["role"] = w_role
             res["model"] = w_model
