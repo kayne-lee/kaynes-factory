@@ -53,6 +53,7 @@ from sessions import (
     list_disk_sessions,
     read_board_text,
     read_plan,
+    reconcile_workspace,
     save_disk_session,
     sync_private_vault,
 )
@@ -65,6 +66,7 @@ import workers as wk
 async def lifespan(_app: FastAPI):
     lm_studio.start_watcher()
     try:
+        await asyncio.to_thread(reconcile_workspace)
         yield
     finally:
         lm_studio.stop_watcher()
@@ -164,6 +166,7 @@ def get_state(session_id: str = ""):
         "default_models": DEFAULT_MODELS,
         "roles": public_roles(),
         "plan": read_plan(session_id) if session_id else None,
+        "reconcile": reconcile_workspace(session_id),
         "hardware": hw,
         "mode_budgets": MODE_BUDGET_PCT,
         "worker_estimates": estimates,

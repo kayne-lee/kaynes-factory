@@ -32,6 +32,7 @@ from config import (
     SESSION_ID_RE,
     USED_MODELS,
     WORKER_RE,
+    ensure_session_files_dir,
     require_model,
     run_git,
     safe_session_file_path,
@@ -820,6 +821,11 @@ def start_worker_session(
     parent_name = (parent or "orchestrator").strip().lower()
     if parent_name != "orchestrator" and not WORKER_RE.match(parent_name):
         raise HTTPException(status_code=400, detail="Invalid parent worker name")
+
+    if session_id and SESSION_ID_RE.match(session_id):
+        report = ensure_session_files_dir(session_id)
+        if not report.get("ok"):
+            raise HTTPException(status_code=409, detail=report.get("error") or "Could not prepare the session files directory")
 
     model = model or DEFAULT_MODELS[mode]
     ensured = lm_studio.ensure_model(model)

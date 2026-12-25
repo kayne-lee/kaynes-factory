@@ -430,8 +430,89 @@ def fit_context(messages: list, budget: int = MAX_CONTEXT_CHARS) -> None:
             total -= before - _size(m)
 
 
+SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
+
+
+def repair_session_files_dir(root: str, session_id: str) -> dict:
+    """Ensure sessions/<sid>/files is a directory; preserve a colliding file as recovered.md."""
+    if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
+        return {"ok": False, "repaired": False, "error": "Invalid session id"}
+    shown = f"sessions/{session_id}/files"
+    sdir = os.path.join(root, "sessions", session_id)
+    fdir = os.path.join(sdir, "files")
+    if os.path.isdir(fdir) and not os.path.islink(fdir):
+        return {"ok": True, "repaired": False, "created": False}
+    if os.path.islink(fdir):
+        return {"ok": False, "repaired": False, "error": f"`{shown}` is a symlink; replace it with a directory and retry"}
+    if not os.path.lexists(fdir):
+        try:
+            os.makedirs(fdir, exist_ok=True)
+        except OSError as exc:
+            return {"ok": False, "repaired": False, "error": f"Could not create `{shown}/`: {exc}"}
+        return {"ok": True, "repaired": False, "created": True, "message": f"created `{shown}/`"}
+    if not os.path.isfile(fdir):
+        return {"ok": False, "repaired": False, "error": f"`{shown}` exists but is not a regular file or directory; move it aside and retry"}
+    temp = os.path.join(sdir, f".files-recovering-{os.getpid()}-{time.time_ns()}")
+    try:
+        os.replace(fdir, temp)
+    except OSError as exc:
+        return {"ok": False, "repaired": False, "error": f"Could not move `{shown}` aside: {exc}"}
+    try:
+        os.makedirs(fdir)
+    except OSError as exc:
+        try:
+            os.replace(temp, fdir)
+        except OSError:
+            pass
+        return {"ok": False, "repaired": False, "error": f"Could not create `{shown}/` directory: {exc}. Content is in `{temp}`"}
+    recovered = None
+    try:
+        with open(temp, "rb") as f:
+            content = f.read()
+        if content.strip():
+            name = "recovered.md"
+            n = 2
+            while os.path.lexists(os.path.join(fdir, name)):
+                name = f"recovered-{n}.md"
+                n += 1
+            target = os.path.join(fdir, name)
+            try:
+                with open(target, "wb") as f:
+                    f.write(content)
+            except OSError:
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+                raise
+            recovered = f"{shown}/{name}"
+    except OSError as exc:
+        try:
+            if os.path.isdir(fdir) and not os.listdir(fdir):
+                os.rmdir(fdir)
+                os.replace(temp, fdir)
+        except OSError:
+            pass
+        note = f" Original content is preserved at `{temp}`." if os.path.lexists(temp) else ""
+        return {"ok": False, "repaired": False, "error": f"Could not preserve `{shown}` as recovered.md: {exc}.{note}"}
+    try:
+        os.remove(temp)
+    except OSError:
+        pass  # leftover hidden temp is harmless; the content is already preserved in recovered.md
+    message = f"repaired `{shown}`: replaced the file with a directory"
+    if recovered:
+        message += f"; preserved its content as `{recovered}`"
+    return {"ok": True, "repaired": True, "created": False, "recovered": recovered, "message": message}
+
+
+def _repair_required_session_files() -> dict:
+    if not _session_files_prefix():
+        return None
+    return repair_session_files_dir(WORKTREE_ROOT, SESSION_ID)
+
+
 def _session_files_prefix() -> str:
-    if SESSION_ID and re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z", SESSION_ID):
+    if SESSION_ID and SESSION_ID_RE.match(SESSION_ID):
         return f"sessions/{SESSION_ID}/files/"
     return ""
 
@@ -516,18 +597,30 @@ def safe_path(rel: str, for_write: bool = False) -> str:
 
 
 def run_tool(name: str, args: dict) -> dict:
+    repair = None
+    if name in ("write_file", "read_file", "list_files"):
+        repair = _repair_required_session_files()
+        if repair and not repair.get("ok"):
+            return {"error": repair.get("error") or "Could not repair the session files directory"}
+    repaired_msg = repair.get("message") if repair and repair.get("repaired") else ""
     try:
         if name == "write_file":
             p = safe_path(str(args.get("path", "")), for_write=True)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "w", encoding="utf-8") as f:
                 f.write(str(args.get("content", "")))
-            return {"ok": True, "path": os.path.relpath(p, WORKTREE_ROOT)}
+            result = {"ok": True, "path": os.path.relpath(p, WORKTREE_ROOT)}
+            if repaired_msg:
+                result["repaired"] = repaired_msg
+            return result
         if name == "read_file":
             raw = str(args.get("path", ""))
             p = safe_path(raw)
             try:
-                return read_chunk(p, int(args.get("offset") or 0))
+                result = read_chunk(p, int(args.get("offset") or 0))
+                if repaired_msg:
+                    result["repaired"] = repaired_msg
+                return result
             except FileNotFoundError:
                 shown = _relative_display(raw, p)
                 return {"error": f"File not found: {shown}. Create it with write_file, or call list_files ."}
@@ -565,7 +658,10 @@ def run_tool(name: str, args: dict) -> dict:
                         names.update(os.listdir(scoped_dir))
                     except OSError:
                         pass
-            return {"entries": sorted(names)[:100]}
+            result = {"entries": sorted(names)[:100]}
+            if repaired_msg:
+                result["repaired"] = repaired_msg
+            return result
         if name == "run_shell":
             return run_shell(str(args.get("command", "")))
         if name == "web_search":
@@ -599,7 +695,10 @@ def run_tool(name: str, args: dict) -> dict:
             return worker_merge_child(args)
         return {"error": f"Unknown tool: {name}"}
     except Exception as exc:
-        return {"error": str(exc)}
+        error = str(exc)
+        if repaired_msg:
+            error += f" ({repaired_msg})"
+        return {"error": error}
 
 
 def _poisoned_session_files_path(path: str) -> bool:

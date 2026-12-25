@@ -60,6 +60,19 @@ done
 
 FRAMEWORK_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
+repair_session_files_dir() {
+  python3 - "$FRAMEWORK_ROOT/swarm/worker.py" "$1" "$2" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("factory_worker", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+report = mod.repair_session_files_dir(sys.argv[2], sys.argv[3])
+if not report.get("ok"):
+    print(f"ERROR: {report.get('error')}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
 default_model() {
   python3 - "$FRAMEWORK_ROOT/ui/config.py" "$1" <<'PY'
 import ast, sys
@@ -141,6 +154,7 @@ mkdir -p "$MAIN_ROOT/.worktrees"
 git -C "$MAIN_ROOT" worktree add -q "$WORKTREE_DIR" -b "$BRANCH" "$BASE_REF"
 
 if [[ -n "${FACTORY_SESSION_ID:-}" ]] && LC_ALL=C bash -c '[[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]]' _ "$FACTORY_SESSION_ID"; then
+  repair_session_files_dir "$WORKTREE_DIR" "$FACTORY_SESSION_ID"
   mkdir -p "$WORKTREE_DIR/sessions/$FACTORY_SESSION_ID/files"
 fi
 
@@ -190,6 +204,7 @@ BOARD_FILE="$MAIN_REAL/BOARD.md"
 CONTROL_DIR=""
 CONTROL_ALLOW=""
 if [[ -n "${FACTORY_SESSION_ID:-}" ]] && LC_ALL=C bash -c '[[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]]' _ "$FACTORY_SESSION_ID"; then
+  repair_session_files_dir "$MAIN_REAL" "$FACTORY_SESSION_ID"
   mkdir -p "$MAIN_REAL/sessions/$FACTORY_SESSION_ID/files"
   BOARD_FILE="$MAIN_REAL/sessions/$FACTORY_SESSION_ID/board.md"
   CONTROL_DIR="$MAIN_REAL/sessions/$FACTORY_SESSION_ID/.control/$WORKER"
