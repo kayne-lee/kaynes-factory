@@ -34,6 +34,7 @@ WORKTREE_ROOT = os.path.realpath(os.getcwd())
 BOARD_PATH = os.environ.get("FACTORY_BOARD", "")
 CONTROL_DIR = os.environ.get("FACTORY_CONTROL_DIR", "")
 CAN_SPAWN = os.environ.get("FACTORY_CAN_SPAWN", "0") == "1"
+ALLOWED_ROLES = [r.strip() for r in os.environ.get("FACTORY_ALLOWED_ROLES", "").split(",") if r.strip()]
 WORKER_NAME = os.environ.get("FACTORY_WORKER", "worker")
 SESSION_ID = os.environ.get("FACTORY_SESSION_ID", "")
 CONTEXT_TOKENS = int(os.environ.get("FACTORY_CONTEXT_TOKENS", "8192") or "8192")
@@ -151,7 +152,7 @@ if CAN_SPAWN:
                     "type": "object",
                     "properties": {
                         "name": {"type": "string", "description": "Lowercase worker name (letters, numbers, hyphens, max 32 chars)."},
-                        "role": {"type": "string", "enum": ["scout", "analyst", "creator"]},
+                        "role": {"type": "string", "enum": ALLOWED_ROLES or ["scout", "analyst", "creator"]},
                         "task": {"type": "string", "description": "Self-contained task brief including the output path."},
                         "mode": {"type": "string", "enum": ["light", "overnight"], "description": "Optional; omit for the role default."},
                         "model": {"type": "string", "description": "Optional installed chat model id; omit for the role's default model."},
@@ -237,11 +238,11 @@ def worker_spawn_worker(args: dict) -> dict:
         "task": args.get("task", ""),
         **({"mode": args["mode"]} if args.get("mode") else {}),
         **({"model": args["model"]} if args.get("model") else {}),
-    })
+    }, timeout=120)
 
 
 def worker_list_children() -> dict:
-    return _control_request("list_children", {})
+    return _control_request("list_children", {}, timeout=60)
 
 
 def worker_wait_for_children(args: dict) -> dict:
@@ -254,7 +255,7 @@ def worker_wait_for_children(args: dict) -> dict:
 
 
 def worker_merge_child(args: dict) -> dict:
-    return _control_request("merge_child", {"name": args.get("name", "")}, timeout=40)
+    return _control_request("merge_child", {"name": args.get("name", "")}, timeout=180)
 
 
 def _is_public_url(url: str) -> bool:

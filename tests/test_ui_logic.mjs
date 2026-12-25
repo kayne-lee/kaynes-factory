@@ -406,6 +406,11 @@ const tests = {
     assert.equal(byId["scout-planned"].roleLabel, "Scout");
     assert.ok(model.edges.some(e => e.from === "plan-1" && e.to === "creator-1"));
     assert.ok(!model.nodes.some(n => n.id === "ghost"));
+    // A stale state.plan from another session must not add planned nodes.
+    const stale = JSON.parse(page.run(`JSON.stringify(window.SwarmGraph.buildModel({
+      roles: {}, workers: [], live_sessions: [], plan: { status: "proposed", steps: [{ name: "ghost-plan", role: "scout", task: "x" }] }
+    }, { id: "s-2", workers: [], completed_workers: [], plan: null }))`));
+    assert.ok(!stale.nodes.some(n => n.id === "ghost-plan"));
   },
   async "swarm graph renders glowing nodes, opens the drawer, and toggles to list"() {
     const page = makePage({});
@@ -461,11 +466,23 @@ const tests = {
     const task = all().find(el => el.dataset.key === "plan:0:task");
     task.value = "map market and adjacent niches";
     task.oninput({ target: task });
+    // Add a step, then remove it: edits and the added/removed step must survive the rebuild.
+    all().find(el => el.dataset.key === "plan:add").onclick();
+    assert.equal(page.run("planDraft.length"), 2);
+    const addedTask = all().find(el => el.dataset.key === "plan:1:task");
+    assert.ok(addedTask, "added step row rendered");
+    addedTask.value = "scratch";
+    addedTask.oninput({ target: addedTask });
+    all().find(el => el.dataset.key === "plan:1:remove").onclick();
+    assert.equal(page.run("planDraft.length"), 1);
+    assert.equal(page.run("planDraft[0].task"), "map market and adjacent niches");
+    assert.equal(all().find(el => el.dataset.key === "plan:0:task").value, "map market and adjacent niches");
     all().find(el => el.dataset.key === "plan:save-approve").onclick();
     await settle();
     const approve = page.server.planCalls.at(-1);
     assert.equal(approve.action, "approve");
     assert.equal(approve.session_id, "s-1");
+    assert.equal(approve.steps.length, 1);
     assert.equal(approve.steps[0].name, "scout-1");
     assert.equal(approve.steps[0].task, "map market and adjacent niches");
     assert.ok(panel.classList.contains("hidden"), "panel hides after approval");

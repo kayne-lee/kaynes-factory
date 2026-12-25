@@ -981,7 +981,6 @@ function buildPlanPanel(panel) {
     remove.setAttribute("aria-label", `Remove step ${i + 1}`);
     remove.onclick = () => {
       planDraft.splice(i, 1);
-      planDraftKey = "";
       renderPlanPanel();
     };
     top.append(name, roleSel, modeSel, remove);
@@ -1027,7 +1026,6 @@ function buildPlanPanel(panel) {
   add.dataset.key = "plan:add";
   add.onclick = () => {
     planDraft.push({ name: `step-${planDraft.length + 1}`, role: "general", task: "", mode: "", model: "" });
-    planDraftKey = "";
     renderPlanPanel();
   };
   const reject = document.createElement("button");
@@ -1087,6 +1085,7 @@ function renderSwarmGraph() {
     box.textContent = "Graph unavailable.";
     return;
   }
+  // Session data is already populated from disk; never borrow another session's state.plan here.
   const cur = currentSession();
   const model = window.SwarmGraph.buildModel(state, cur || {});
   rebuild(box, model, () => window.SwarmGraph.render(box, model, { onOpen: openAgentDrawer }));

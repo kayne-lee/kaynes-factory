@@ -11,6 +11,7 @@ the Orchestrator uses.
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 from typing import Any
@@ -105,38 +106,45 @@ def _scan_once() -> None:
 
 
 def _process_request_file(sid: str, worker: str, path: str) -> None:
+    req = None
     try:
-        with open(path, encoding="utf-8") as f:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, encoding="utf-8") as f:
             req = json.load(f)
     except (OSError, ValueError):
         req = None
-    try:
-        if not isinstance(req, dict):
-            return
-        req_id = str(req.get("id") or "")
-        action = str(req.get("action") or "")
-        params = req.get("params") if isinstance(req.get("params"), dict) else {}
-        if not _REQ_ID_RE.match(req_id):
-            return
-        if os.path.basename(path) != f"req-{req_id}.json":
-            _write_response(sid, worker, req_id, {"ok": False, "error": "Request id does not match file name"})
-            return
-        if action == "wait_for_children":
-            _begin_wait(sid, worker, req_id, params)
-            return
-        try:
-            data = _dispatch(sid, worker, action, params)
-            _write_response(sid, worker, req_id, {"ok": True, "data": data})
-        except (BrokerError, HTTPException) as exc:
-            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-            _write_response(sid, worker, req_id, {"ok": False, "error": str(detail)})
-        except Exception as exc:
-            _write_response(sid, worker, req_id, {"ok": False, "error": f"Broker error: {exc}"})
     finally:
+        # Remove the request file before doing any work so the next scan cannot process it twice.
         try:
             os.remove(path)
         except OSError:
             pass
+    if not isinstance(req, dict):
+        return
+    req_id = str(req.get("id") or "")
+    action = str(req.get("action") or "")
+    params = req.get("params") if isinstance(req.get("params"), dict) else {}
+    if not _REQ_ID_RE.match(req_id):
+        return
+    if os.path.basename(path) != f"req-{req_id}.json":
+        _write_response(sid, worker, req_id, {"ok": False, "error": "Request id does not match file name"})
+        return
+    if action == "wait_for_children":
+        _begin_wait(sid, worker, req_id, params)
+        return
+    # Spawn/merge/list run in their own threads so one slow git merge cannot stall other workers' requests.
+    threading.Thread(target=_run_action, args=(sid, worker, req_id, action, params), daemon=True).start()
+
+
+def _run_action(sid: str, worker: str, req_id: str, action: str, params: dict[str, Any]) -> None:
+    try:
+        data = _dispatch(sid, worker, action, params)
+        _write_response(sid, worker, req_id, {"ok": True, "data": data})
+    except (BrokerError, HTTPException) as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        _write_response(sid, worker, req_id, {"ok": False, "error": str(detail)})
+    except Exception as exc:
+        _write_response(sid, worker, req_id, {"ok": False, "error": f"Broker error: {exc}"})
 
 
 def _write_response(sid: str, worker: str, req_id: str, payload: dict[str, Any]) -> None:
@@ -146,16 +154,18 @@ def _write_response(sid: str, worker: str, req_id: str, payload: dict[str, Any])
     if not os.path.isdir(cdir) or os.path.islink(cdir):
         return
     target = os.path.join(cdir, f"res-{req_id}.json")
-    tmp = os.path.join(cdir, f".res-{req_id}-{os.getpid()}-{threading.get_ident()}.tmp")
+    tmp = ""
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        fd, tmp = tempfile.mkstemp(prefix=".res-", dir=cdir)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f)
         os.replace(tmp, target)
     except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def _live_session(sid: str, worker: str):
@@ -303,6 +313,10 @@ def _spawn(sid: str, worker: str, params: dict[str, Any]) -> dict[str, Any]:
         res = wk.start_worker_session(name, mode, model, full_task, session_id=sid, role=role, parent=worker)
     finally:
         _set_status(sid, worker, "running", only_from=("waiting",))
+    parent_now = _live_session(sid, worker)
+    if parent_now is None or parent_now.status not in ("running", "waiting"):
+        wk.stop_worker(name, sid)
+        raise BrokerError("Parent stopped while spawning child; child was stopped")
     return {
         "name": name,
         "role": role,

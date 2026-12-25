@@ -83,7 +83,7 @@
       });
     }
 
-    const plan = session.plan || state.plan || null;
+    const plan = session.plan || null;
     if (plan && Array.isArray(plan.steps) && (plan.status === "proposed" || plan.status === "approved")) {
       for (const step of plan.steps) {
         if (!step || !step.name || names.has(step.name)) continue;

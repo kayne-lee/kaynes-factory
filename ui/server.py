@@ -67,6 +67,7 @@ async def lifespan(_app: FastAPI):
     finally:
         run = wk.ACTIVE_RUN
         if run is not None:
+            run.stopping.set()  # release a plan waiter or wait loop before cancelling
             run.task.cancel()
             await asyncio.wait([run.task], timeout=5)
         with wk.SESSIONS_LOCK:

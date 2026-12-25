@@ -524,6 +524,45 @@ def start_worker_session(
     estimate = hardware.estimate_workers(mode)
     cap = estimate["max_workers"]
 
+    # Resolve every ref/env value before reserving a SESSIONS slot so a validation error cannot leak None there.
+    parent_branch = ""
+    if parent_name != "orchestrator":
+        parent_branch = f"worker/{parent_name}"
+        if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{parent_branch}").returncode != 0:
+            raise HTTPException(status_code=409, detail=f"Parent branch {parent_branch} not found")
+
+    rcfg = role_config(role_name)
+    depth = 1 if parent_name == "orchestrator" else 2
+    if parent_name != "orchestrator":
+        meta = session_worker_meta(session_id) if session_id and SESSION_ID_RE.match(session_id) else {}
+        # Walk the stored parent chain so depth stays correct even after a restart.
+        cur_parent = parent_name
+        depth = 1
+        seen = {worker}
+        while cur_parent and cur_parent != "orchestrator" and cur_parent not in seen:
+            seen.add(cur_parent)
+            depth += 1
+            cur_parent = meta.get(cur_parent, {}).get("parent", "orchestrator")
+    can_spawn = bool(rcfg.get("can_spawn")) and depth < MAX_WORKER_DEPTH
+
+    spawn_script = os.path.join(FRAMEWORK_ROOT, "swarm", "spawn.sh")
+    argv = [spawn_script, worker, "--native", "--mode", mode, "--model", model]
+    if parent_branch:
+        argv.extend(["--base", parent_branch])
+    if task:
+        argv.extend(["--task", task])
+
+    spawn_env = os.environ.copy()
+    spawn_env["FACTORY_WORKSPACE"] = REPO_ROOT
+    spawn_env["LM_STUDIO_HOST"] = LM_STUDIO_URL
+    spawn_env["FACTORY_ROLE"] = role_name
+    spawn_env["FACTORY_PARENT"] = parent_name
+    spawn_env["FACTORY_DEPTH"] = str(depth)
+    spawn_env["FACTORY_CAN_SPAWN"] = "1" if can_spawn else "0"
+    spawn_env["FACTORY_ALLOWED_ROLES"] = ",".join(rcfg.get("can_spawn") or [])
+    if session_id and SESSION_ID_RE.match(session_id):
+        spawn_env["FACTORY_SESSION_ID"] = session_id
+
     with SESSIONS_LOCK:
         existing = SESSIONS.get(worker)
         if existing is not None and existing.status in ("running", "waiting"):
@@ -564,43 +603,6 @@ def start_worker_session(
             )
         SESSIONS[worker] = None
 
-    parent_branch = ""
-    if parent_name != "orchestrator":
-        parent_branch = f"worker/{parent_name}"
-        if run_git("show-ref", "--verify", "--quiet", f"refs/heads/{parent_branch}").returncode != 0:
-            raise HTTPException(status_code=409, detail=f"Parent branch {parent_branch} not found")
-
-    spawn_script = os.path.join(FRAMEWORK_ROOT, "swarm", "spawn.sh")
-    argv = [spawn_script, worker, "--native", "--mode", mode, "--model", model]
-    if parent_branch:
-        argv.extend(["--base", parent_branch])
-    if task:
-        argv.extend(["--task", task])
-
-    rcfg = role_config(role_name)
-    depth = 1 if parent_name == "orchestrator" else 2
-    if parent_name != "orchestrator":
-        meta = session_worker_meta(session_id) if session_id and SESSION_ID_RE.match(session_id) else {}
-        # Walk the stored parent chain so depth stays correct even after a restart.
-        cur_parent = parent_name
-        depth = 1
-        seen = {worker}
-        while cur_parent and cur_parent != "orchestrator" and cur_parent not in seen:
-            seen.add(cur_parent)
-            depth += 1
-            cur_parent = meta.get(cur_parent, {}).get("parent", "orchestrator")
-    can_spawn = bool(rcfg.get("can_spawn")) and depth < MAX_WORKER_DEPTH
-
-    spawn_env = os.environ.copy()
-    spawn_env["FACTORY_WORKSPACE"] = REPO_ROOT
-    spawn_env["LM_STUDIO_HOST"] = LM_STUDIO_URL
-    spawn_env["FACTORY_ROLE"] = role_name
-    spawn_env["FACTORY_PARENT"] = parent_name
-    spawn_env["FACTORY_DEPTH"] = str(depth)
-    spawn_env["FACTORY_CAN_SPAWN"] = "1" if can_spawn else "0"
-    if session_id and SESSION_ID_RE.match(session_id):
-        spawn_env["FACTORY_SESSION_ID"] = session_id
-
     master_fd = -1
     slave_fd = -1
     try:
@@ -640,7 +642,7 @@ def start_worker_session(
             "depth": depth,
             "session": session.to_dict(),
         }
-    except OSError as exc:
+    except Exception as exc:
         with SESSIONS_LOCK:
             SESSIONS.pop(worker, None)
         if slave_fd >= 0:
@@ -806,6 +808,7 @@ def merge_child_into_parent(child: str, parent: str, session_id: str = "") -> tu
     if not os.path.isdir(parent_wt):
         return 409, {"error": f"Parent worktree for '{parent}' not found"}
 
+    checkpoint_worktree(child, f"checkpoint {child} before merging into {parent}")
     checkpoint_worktree(parent, f"checkpoint {parent} before merging {child}")
     before = subprocess.run(["git", "-C", parent_wt, "rev-parse", "HEAD"], capture_output=True, text=True, check=False, timeout=10).stdout.strip()
     res = subprocess.run(
@@ -830,15 +833,20 @@ def merge_child_into_parent(child: str, parent: str, session_id: str = "") -> tu
         ).stdout.splitlines() if ln.strip()]
 
     child_wt = os.path.join(REPO_ROOT, ".worktrees", child)
+    warnings: list[str] = []
     if os.path.isdir(child_wt):
         clean_env = os.environ.copy()
         clean_env["FACTORY_WORKSPACE"] = REPO_ROOT
-        subprocess.run(
+        clean = subprocess.run(
             [os.path.join(FRAMEWORK_ROOT, "swarm", "cleanup.sh"), child, "--force"],
             cwd=REPO_ROOT, env=clean_env, capture_output=True, text=True, check=False, timeout=20,
         )
+        if clean.returncode != 0:
+            warnings.append(f"child worktree cleanup failed: {(clean.stderr or clean.stdout).strip()[:200]}")
     run_git("worktree", "prune")
-    run_git("branch", "-D", child_branch)
+    deleted = run_git("branch", "-D", child_branch)
+    if deleted.returncode != 0:
+        warnings.append(f"child branch cleanup failed: {(deleted.stderr or deleted.stdout).strip()[:200]}")
     with SESSIONS_LOCK:
         prev_sess = SESSIONS.pop(child, None)
 
@@ -865,7 +873,10 @@ def merge_child_into_parent(child: str, parent: str, session_id: str = "") -> tu
             "finished_at": time.time(),
         })
         shutil.rmtree(os.path.join(session_dir(owner_sid), ".control", child), ignore_errors=True)
-    return 200, {"merged": True, "name": child, "parent": parent, "files": rel_files, "message": f"Merged {child} into {parent}"}
+    result: dict[str, Any] = {"merged": True, "name": child, "parent": parent, "files": rel_files, "message": f"Merged {child} into {parent}"}
+    if warnings:
+        result["warning"] = "; ".join(warnings)
+    return 200, result
 
 
 def delete_session_and_resources(sid: str) -> dict[str, Any]:

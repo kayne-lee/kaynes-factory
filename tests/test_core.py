@@ -848,6 +848,21 @@ class NestedDelegation(Base):
         merged = [c for c in rec["completed_workers"] if c["name"] == "creator-1"][0]
         self.assertEqual((merged["status"], merged["parent"], merged["role"], merged["model"]), ("merged", "planner-1", "creator", "m2"))
 
+        # uncommitted child work is checkpointed into its branch before merging
+        git("worktree", "add", "-q", ".worktrees/creator-dirty", "-b", "worker/creator-dirty", "worker/planner-1")
+        dwt = os.path.join(WS, ".worktrees/creator-dirty")
+        os.makedirs(os.path.join(dwt, "sessions/s-1/files"), exist_ok=True)
+        with open(os.path.join(dwt, "sessions/s-1/files/dirty.md"), "w") as f:
+            f.write("written but not committed\n")
+        dirty = fake_worker("creator-dirty", "s-1", status="exited", exit_code=0)
+        dirty.role = "creator"; dirty.parent = "planner-1"
+        sessions.record_session_worker("s-1", "creator-dirty", {"role": "creator", "parent": "planner-1"})
+        code, payload = workers.merge_child_into_parent("creator-dirty", "planner-1", "s-1")
+        self.assertEqual(code, 200, payload)
+        self.assertIn("dirty.md", payload["files"])
+        self.assertTrue(os.path.isfile(os.path.join(wt, "sessions/s-1/files/dirty.md")))
+        self.assertFalse(os.path.exists(dwt))
+
         # conflict: child and parent edit the same file differently
         git("worktree", "add", "-q", ".worktrees/creator-2", "-b", "worker/creator-2", "worker/planner-1")
         cwt2 = os.path.join(WS, ".worktrees/creator-2")
@@ -870,6 +885,14 @@ class NestedDelegation(Base):
         # parent merge was aborted and its worktree is clean enough to continue
         st = subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True).stdout
         self.assertNotIn("UU ", st)
+
+    def test_missing_parent_branch_leaves_no_session_slot(self):
+        with mock.patch.object(workers, "require_model", return_value="m"):
+            with self.assertRaises(HTTPException) as ctx:
+                workers.start_worker_session("child-x", "light", "m", "t", session_id="s-1", role="scout", parent="ghost-parent")
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertNotIn("child-x", workers.SESSIONS)
+        self.assertFalse(os.path.exists(os.path.join(WS, ".worktrees", "child-x")))
 
     def test_stop_worker_cascades_children_first(self):
         order = []
@@ -1444,6 +1467,24 @@ class Runs(RunBase):
         self.assertEqual(tool_results[0]["plan"]["steps"][0]["task"], "map the edited market")
         self.assertEqual(events[-1], {"done": True, "done_reason": "stop"})
         self.assertEqual(sessions.read_plan("s-1")["status"], "approved")
+
+    async def test_cancelling_run_with_pending_plan_releases_waiter(self):
+        step = {"name": "scout-1", "role": "scout", "task": "map the market"}
+        self.stub.chats = [self.tool("propose_plan", steps=[step])]
+        await self.start()
+        run = workers.ACTIVE_RUN
+        for _ in range(200):
+            if orchestrator.PENDING_PLANS:
+                break
+            await asyncio.sleep(0.02)
+        self.assertIn("s-1", orchestrator.PENDING_PLANS)
+        t0 = time.monotonic()
+        run.stopping.set()  # what server shutdown now does before cancelling
+        run.task.cancel()
+        await asyncio.wait([run.task], timeout=3)
+        self.assertLess(time.monotonic() - t0, 2.5)
+        self.assertEqual(orchestrator.PENDING_PLANS, {})
+        self.assertEqual(sessions.read_plan("s-1")["status"], "expired")
 
     async def test_context_limit_400_is_not_retried(self):
         self.stub.chats = [(400, "request (10010 tokens) exceeds the available context size (8192 tokens), try increasing it")]
