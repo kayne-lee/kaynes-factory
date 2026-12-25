@@ -140,6 +140,10 @@ fi
 mkdir -p "$MAIN_ROOT/.worktrees"
 git -C "$MAIN_ROOT" worktree add -q "$WORKTREE_DIR" -b "$BRANCH" "$BASE_REF"
 
+if [[ -n "${FACTORY_SESSION_ID:-}" ]] && LC_ALL=C bash -c '[[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]]' _ "$FACTORY_SESSION_ID"; then
+  mkdir -p "$WORKTREE_DIR/sessions/$FACTORY_SESSION_ID/files"
+fi
+
 if [[ "$NATIVE" -eq 0 ]]; then
   SBX_CMD=(sbx run --name "$WORKER" sbx/opencode:latest "$WORKTREE_DIR")
   if [[ "$MODE" == "light" ]]; then
@@ -186,7 +190,7 @@ BOARD_FILE="$MAIN_REAL/BOARD.md"
 CONTROL_DIR=""
 CONTROL_ALLOW=""
 if [[ -n "${FACTORY_SESSION_ID:-}" ]] && LC_ALL=C bash -c '[[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]]' _ "$FACTORY_SESSION_ID"; then
-  mkdir -p "$MAIN_REAL/sessions/$FACTORY_SESSION_ID"
+  mkdir -p "$MAIN_REAL/sessions/$FACTORY_SESSION_ID/files"
   BOARD_FILE="$MAIN_REAL/sessions/$FACTORY_SESSION_ID/board.md"
   CONTROL_DIR="$MAIN_REAL/sessions/$FACTORY_SESSION_ID/.control/$WORKER"
   mkdir -p "$CONTROL_DIR"

@@ -436,6 +436,44 @@ def _session_files_prefix() -> str:
     return ""
 
 
+def _worktree_display(path: str) -> str:
+    try:
+        rel = os.path.relpath(path, WORKTREE_ROOT)
+    except ValueError:
+        rel = path
+    return "." if rel == "." else rel.replace(os.sep, "/")
+
+
+def _check_write_target(target: str) -> None:
+    if os.path.isdir(target):
+        shown = _worktree_display(target)
+        raise ValueError(f"`{shown}` is a directory, not a file; write to `{shown}/<name>.md`")
+    parent = os.path.dirname(target)
+    while parent and parent != WORKTREE_ROOT and parent.startswith(WORKTREE_ROOT + os.sep):
+        if os.path.exists(parent) and not os.path.isdir(parent):
+            shown = _worktree_display(parent)
+            raise ValueError(f"`{shown}` is a file, not a directory; write to `{shown}/<name>.md`")
+        parent = os.path.dirname(parent)
+
+
+def _check_session_write(target: str) -> None:
+    prefix = _session_files_prefix()
+    if not prefix:
+        return
+    files_dir = os.path.realpath(os.path.join(WORKTREE_ROOT, prefix.rstrip("/")))
+    sessions_dir = os.path.realpath(os.path.join(WORKTREE_ROOT, "sessions"))
+    shown_files = f"sessions/{SESSION_ID}/files"
+    if target == files_dir:
+        kind = "file, not a directory" if os.path.isfile(files_dir) else "directory, not a file"
+        raise ValueError(f"`{shown_files}` is a {kind}; write to `{shown_files}/<name>.md`")
+    if (target == sessions_dir or target.startswith(sessions_dir + os.sep)) and not target.startswith(files_dir + os.sep):
+        shown = _worktree_display(target)
+        raise ValueError(
+            f"Workers may only write under `{shown_files}/`. "
+            f"Save the file there instead, e.g. `{shown_files}/<name>.md` (not `{shown}`)"
+        )
+
+
 def _relative_display(raw: str, resolved: str) -> str:
     raw = raw.strip()
     if raw.startswith("/"):
@@ -451,6 +489,9 @@ def safe_path(rel: str, for_write: bool = False) -> str:
     if rel.startswith("/"):
         full = os.path.realpath(rel)
         if full == WORKTREE_ROOT or full.startswith(WORKTREE_ROOT + os.sep):
+            if for_write:
+                _check_session_write(full)
+                _check_write_target(full)
             return full
         # Quietly saving /tmp/x as ./tmp/x would hide it from run_shell, which sees the real /tmp.
         top = rel.lstrip("/").split("/", 1)[0]
@@ -458,13 +499,19 @@ def safe_path(rel: str, for_write: bool = False) -> str:
             raise ValueError(f"{rel} is outside your worktree. Use a relative path such as {os.path.basename(rel) or '.'}")
     rel = rel.lstrip("/")
     prefix = _session_files_prefix()
-    if prefix and not rel.startswith("sessions/") and not rel.startswith("."):
+    if prefix and not rel.startswith("sessions/") and rel != "sessions" and not rel.startswith("."):
         scoped = os.path.realpath(os.path.join(WORKTREE_ROOT, prefix, rel))
         if scoped.startswith(WORKTREE_ROOT + os.sep) and (for_write or os.path.exists(scoped)):
+            if for_write:
+                _check_session_write(scoped)
+                _check_write_target(scoped)
             return scoped
     target = os.path.realpath(os.path.join(WORKTREE_ROOT, rel))
     if target != WORKTREE_ROOT and not target.startswith(WORKTREE_ROOT + os.sep):
         raise ValueError("Path escapes worktree")
+    if for_write:
+        _check_session_write(target)
+        _check_write_target(target)
     return target
 
 
@@ -611,6 +658,7 @@ def main() -> int:
     ]
 
     cut_off = 0
+    last_tool_error: tuple = (None, 0)
     for _turn in range(60):
         fit_context(messages)
         payload = json.dumps({
@@ -751,6 +799,17 @@ def main() -> int:
             result = run_tool(t_name, t_args)
             print(f"[Result] {json.dumps(result)[:200]}", flush=True)
             messages.append({"role": "tool", "tool_call_id": tc.get("id", ""), "name": t_name, "content": json.dumps(result)})
+            err = result.get("error") if isinstance(result, dict) else None
+            if err:
+                sig = (t_name, re.sub(r"\s+", " ", str(err)).strip())
+                count = last_tool_error[1] + 1 if last_tool_error[0] == sig else 1
+                last_tool_error = (sig, count)
+                if count >= 3:
+                    print(f"\n[Worker stopped: {t_name} returned the same error 3 times in a row: {err}]", flush=True)
+                    checkpoint_worktree(f"repeated tool error: {str(err)[:160]}")
+                    return 1
+            else:
+                last_tool_error = (None, 0)
 
     checkpoint_worktree("reached max turns")
     print("\n[Worker reached max turns]", flush=True)
