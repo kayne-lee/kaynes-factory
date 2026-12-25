@@ -180,7 +180,7 @@ git -C "$VAULT" commit -q -m init
 bash "$FW/swarm/install-hooks.sh" "$VAULT" >/dev/null
 
 python3 - "$FAKE_HOME/ports" <<'EOF' &
-import http.server, os, sys, threading
+import http.server, os, socketserver, sys, threading
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -189,7 +189,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
+class Server(http.server.ThreadingHTTPServer):
+    # HTTPServer.server_bind calls socket.getfqdn(), which stalls on some CI runners.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = self.server_address[1]
+
+servers = [Server(("127.0.0.1", 0), Handler) for _ in range(2)]
 with open(sys.argv[1] + ".tmp", "w") as f:
     f.write(" ".join(str(s.server_port) for s in servers) + "\n")
 os.rename(sys.argv[1] + ".tmp", sys.argv[1])
@@ -199,6 +206,10 @@ EOF
 SERVERS_PID=$!
 disown
 for _ in $(seq 100); do [[ -f "$FAKE_HOME/ports" ]] && break; sleep 0.1; done
+if [[ ! -f "$FAKE_HOME/ports" ]]; then
+  echo "FAIL: test HTTP server did not write its ports file" >&2
+  exit 1
+fi
 read -r MODEL_PORT OTHER_PORT < "$FAKE_HOME/ports"
 for port in "$MODEL_PORT" "$OTHER_PORT"; do
   curl -s --noproxy '*' -m 5 "http://127.0.0.1:$port/" || { echo "FAIL: test server on port $port is not up"; exit 1; }

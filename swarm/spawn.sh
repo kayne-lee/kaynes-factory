@@ -61,14 +61,39 @@ done
 FRAMEWORK_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 repair_session_files_dir() {
-  python3 - "$FRAMEWORK_ROOT/swarm/worker.py" "$1" "$2" <<'PY'
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location("factory_worker", sys.argv[1])
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-report = mod.repair_session_files_dir(sys.argv[2], sys.argv[3])
-if not report.get("ok"):
-    print(f"ERROR: {report.get('error')}", file=sys.stderr)
+  # Self-contained so spawn.sh does not depend on framework worker.py (tests stub worker.py).
+  python3 - "$1" "$2" <<'PY'
+import os, sys, time
+root, sid = sys.argv[1], sys.argv[2]
+sdir = os.path.join(root, "sessions", sid)
+fdir = os.path.join(sdir, "files")
+if os.path.isdir(fdir) and not os.path.islink(fdir):
+    raise SystemExit(0)
+if os.path.islink(fdir):
+    print(f"ERROR: sessions/{sid}/files is a symlink; replace it with a directory and retry", file=sys.stderr)
+    raise SystemExit(1)
+try:
+    os.makedirs(sdir, exist_ok=True)
+    if not os.path.lexists(fdir):
+        os.makedirs(fdir, exist_ok=True)
+        raise SystemExit(0)
+    if not os.path.isfile(fdir):
+        print(f"ERROR: sessions/{sid}/files exists but is not a regular file or directory", file=sys.stderr)
+        raise SystemExit(1)
+    temp = os.path.join(sdir, f".files-recovering-{os.getpid()}-{time.time_ns()}")
+    os.replace(fdir, temp)
+    os.makedirs(fdir)
+    content = open(temp, "rb").read()
+    if content.strip():
+        name = "recovered.md"
+        n = 2
+        while os.path.lexists(os.path.join(fdir, name)):
+            name = f"recovered-{n}.md"
+            n += 1
+        open(os.path.join(fdir, name), "wb").write(content)
+    os.remove(temp)
+except OSError as exc:
+    print(f"ERROR: could not repair sessions/{sid}/files: {exc}", file=sys.stderr)
     raise SystemExit(1)
 PY
 }
