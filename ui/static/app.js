@@ -8,6 +8,13 @@ let activeInsp = "swarm";
 let swarmView = "graph";
 let planDraft = null;
 let planDraftKey = "";
+const INSPECTOR_WIDTH_KEY = "kaynes_factory_inspector_width_v1";
+const INSPECTOR_MIN_WIDTH = 280;
+const INSPECTOR_MAX_WIDTH = 760;
+const INSPECTOR_DEFAULT_WIDTH = 344;
+let inspectorWidth = INSPECTOR_DEFAULT_WIDTH;
+let inspectorPreferredWidth = INSPECTOR_DEFAULT_WIDTH;
+let inspectorRenderRaf = null;
 let sessions = [];
 let currentSessionId = null;
 let chatHistory = [];
@@ -1067,13 +1074,15 @@ async function submitPlan(action, steps) {
   }
 }
 
-function roleBadge(role) {
+function roleBadge(role, name) {
   const info = state.roles?.[role || "general"] || { label: role || "Worker", color: "#94a3b8" };
+  let color = info.color || "#94a3b8";
+  if ((!role || role === "general") && window.SwarmGraph) color = window.SwarmGraph.fallbackWorkerColor(name || "");
   const span = document.createElement("span");
   span.className = "role-badge";
   span.textContent = info.label || role || "Worker";
-  span.style.color = info.color || "#94a3b8";
-  span.style.borderColor = (info.color || "#94a3b8") + "66";
+  span.style.color = color;
+  span.style.borderColor = color + "66";
   return span;
 }
 
@@ -1203,7 +1212,7 @@ function buildAgentCards(box, runningList, completedList) {
       dot.className = "dot pulsing";
       const nSpan = document.createElement("span");
       nSpan.textContent = item.name;
-      nameBox.append(dot, roleBadge(sess.role || "general"), nSpan);
+      nameBox.append(dot, roleBadge(sess.role || "general", item.name), nSpan);
       const meta = document.createElement("span");
       meta.className = "agent-sub";
       meta.textContent = `${sess.status === "waiting" ? "waiting " : ""}${sess.mode} ${sess.elapsed_sec}s`;
@@ -1245,7 +1254,7 @@ function buildAgentCards(box, runningList, completedList) {
       dot.className = "dot" + (c.status === "failed" ? " dirty" : "");
       const nSpan = document.createElement("span");
       nSpan.textContent = c.name;
-      nameBox.append(dot, roleBadge(c.role || "general"), nSpan);
+      nameBox.append(dot, roleBadge(c.role || "general", c.name), nSpan);
       const meta = document.createElement("span");
       meta.className = "agent-sub";
       meta.textContent = c.elapsed_sec ? `${c.status} ${c.elapsed_sec}s` : c.status;
@@ -1374,6 +1383,11 @@ function renderAgentDrawer(name) {
   const metaInfo = (cur && cur.worker_meta && cur.worker_meta[name]) || {};
   const roleId = sess?.role || comp?.role || metaInfo.role || "general";
   const roleLabel = state.roles?.[roleId]?.label || (roleId === "general" ? "Worker" : roleId);
+  const roleColor = (roleId === "general" && window.SwarmGraph)
+    ? window.SwarmGraph.fallbackWorkerColor(name)
+    : (state.roles?.[roleId]?.color || "#94a3b8");
+  const drawerDot = document.getElementById("drawer-dot");
+  if (drawerDot) drawerDot.style.background = roleColor;
   const modelShort = (sess && sess.model) || (comp && comp.model) || (sess || comp ? "unknown" : "branch only");
   if (sess) {
     document.getElementById("drawer-meta").textContent = `${roleLabel} | ${sess.status} | mode: ${sess.mode} | ${sess.elapsed_sec}s\nmodel: ${modelShort}\nbranch: worker/${name} (${w?.changed_files || 0} changed)`;
@@ -1561,7 +1575,110 @@ function closeFileDrawer() {
   hideDrawer("file-drawer");
 }
 
+function inspectorMaxWidth() {
+  const vw = (typeof window !== "undefined" && window.innerWidth) || 1280;
+  const viewportMax = Math.max(INSPECTOR_MIN_WIDTH, vw - 224 - 6 - 180);
+  return Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, viewportMax));
+}
+
+function clampInspectorWidth(width) {
+  const max = inspectorMaxWidth();
+  const n = Number(width);
+  return Math.round(Math.max(INSPECTOR_MIN_WIDTH, Math.min(max, Number.isFinite(n) ? n : INSPECTOR_DEFAULT_WIDTH)));
+}
+
+function scheduleInspectorGraphRender() {
+  const run = () => {
+    inspectorRenderRaf = null;
+    const box = document.getElementById("swarm-graph");
+    if (box && activeInsp === "swarm" && swarmView === "graph") {
+      box.dataSig = "";
+      renderSwarmGraph();
+    }
+  };
+  if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+    if (inspectorRenderRaf !== null) return;
+    inspectorRenderRaf = window.requestAnimationFrame(run);
+  } else {
+    run();
+  }
+}
+
+function applyInspectorWidth(width, rerender = false) {
+  inspectorWidth = clampInspectorWidth(width);
+  const rootEl = document.documentElement;
+  if (rootEl && rootEl.style) {
+    if (typeof rootEl.style.setProperty === "function") rootEl.style.setProperty("--inspector-width", `${inspectorWidth}px`);
+    else rootEl.style["--inspector-width"] = `${inspectorWidth}px`;
+  }
+  const handle = document.getElementById("inspector-resizer");
+  if (handle) {
+    handle.setAttribute("aria-valuemin", String(INSPECTOR_MIN_WIDTH));
+    handle.setAttribute("aria-valuemax", String(inspectorMaxWidth()));
+    handle.setAttribute("aria-valuenow", String(inspectorWidth));
+    handle.title = `Drag to resize the inspector sidebar (${INSPECTOR_MIN_WIDTH}-${inspectorMaxWidth()}px)`;
+  }
+  if (rerender) scheduleInspectorGraphRender();
+  return inspectorWidth;
+}
+
+function saveInspectorWidth() {
+  try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(inspectorPreferredWidth)); } catch {}
+}
+
+function setInspectorPreferredWidth(width, rerender = true) {
+  const n = Number(width);
+  inspectorPreferredWidth = Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, Number.isFinite(n) ? n : INSPECTOR_DEFAULT_WIDTH));
+  applyInspectorWidth(inspectorPreferredWidth, rerender);
+  saveInspectorWidth();
+}
+
+function initInspectorResizer() {
+  let saved = null;
+  try { saved = localStorage.getItem(INSPECTOR_WIDTH_KEY); } catch {}
+  if (saved != null && Number.isFinite(Number(saved))) {
+    inspectorPreferredWidth = Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, Number(saved)));
+  }
+  applyInspectorWidth(inspectorPreferredWidth, false);
+  const handle = document.getElementById("inspector-resizer");
+  if (!handle) return;
+  handle.onpointerdown = (e) => {
+    if (e.button != null && e.button !== 0) return;
+    e.preventDefault?.();
+    const startX = Number(e.clientX) || 0;
+    const startWidth = inspectorWidth;
+    handle.classList.add("dragging");
+    document.body.classList.add("resizing-inspector");
+    const move = (ev) => applyInspectorWidth(startWidth + ((Number(ev.clientX) || 0) - startX), true);
+    const up = () => {
+      handle.classList.remove("dragging");
+      document.body.classList.remove("resizing-inspector");
+      inspectorPreferredWidth = inspectorWidth;
+      saveInspectorWidth();
+      if (typeof document.removeEventListener === "function") {
+        document.removeEventListener("pointermove", move);
+        document.removeEventListener("pointerup", up);
+        document.removeEventListener("pointercancel", up);
+      }
+    };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", up);
+    document.addEventListener("pointercancel", up);
+  };
+  handle.onkeydown = (e) => {
+    const key = e.key;
+    if (key === "ArrowLeft") setInspectorPreferredWidth(inspectorWidth - 16);
+    else if (key === "ArrowRight") setInspectorPreferredWidth(inspectorWidth + 16);
+    else if (key === "Home") setInspectorPreferredWidth(INSPECTOR_MIN_WIDTH);
+    else if (key === "End") setInspectorPreferredWidth(INSPECTOR_MAX_WIDTH);
+    else return;
+    e.preventDefault?.();
+  };
+  handle.ondblclick = () => setInspectorPreferredWidth(INSPECTOR_DEFAULT_WIDTH);
+}
+
 // Wire events
+initInspectorResizer();
 document.getElementById("mode-light").onclick = () => setMode("light");
 document.getElementById("mode-overnight").onclick = () => setMode("overnight");
 document.querySelectorAll(".tab[data-insp]").forEach(b => b.onclick = () => switchInsp(b.dataset.insp));
@@ -1720,6 +1837,7 @@ function pollTick() {
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) fetchState(); });
 if (window.addEventListener) window.addEventListener("resize", () => {
+  applyInspectorWidth(inspectorPreferredWidth, false);
   const box = document.getElementById("swarm-graph");
   if (box) { box.dataSig = ""; renderSwarmGraph(); }
 });

@@ -39,8 +39,46 @@
     const rgb = parseHex(hex);
     if (!rgb) return hex;
     const lum = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
-    const mute = (c) => (c * 0.25 + lum * 0.75) * 0.80;
+    const mute = (c) => (c * 0.55 + lum * 0.45) * 0.82;
     return "#" + toHex(mute(rgb.r)) + toHex(mute(rgb.g)) + toHex(mute(rgb.b));
+  }
+
+  const PALETTE = ["#38bdf8", "#a78bfa", "#fbbf24", "#34d399", "#fb7185", "#e879f9"];
+  const NAME_HINTS = [
+    [/^scout/i, "#38bdf8"],
+    [/^(architect|creator|builder)/i, "#34d399"],
+    [/^(red-team|review|critic|audit)/i, "#fb7185"],
+    [/^plan/i, "#fbbf24"],
+    [/^(analy|deep)/i, "#a78bfa"],
+    [/^synth/i, "#e879f9"],
+  ];
+
+  function hashString(text) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    h ^= h >>> 16;
+    h = Math.imul(h, 2246822507);
+    h ^= h >>> 13;
+    h = Math.imul(h, 3266489909);
+    h ^= h >>> 16;
+    return h >>> 0;
+  }
+
+  function seeded(text) {
+    return (hashString(String(text)) % 10000) / 10000;
+  }
+
+  // Legacy sessions have no role metadata. Keep them colourful: infer a stable tint from
+  // the worker name prefix, or hash the name into the role palette.
+  function fallbackWorkerColor(name) {
+    const text = String(name || "");
+    for (const [pattern, color] of NAME_HINTS) {
+      if (pattern.test(text)) return color;
+    }
+    return PALETTE[hashString(text) % PALETTE.length];
   }
 
   function isLive(node) {
@@ -203,78 +241,100 @@
 
   function gridRoute(from, to, obstacles, width, height, ignoreIds) {
     const H = height || Math.max(140, to.y + 80, from.y + 80);
-    const xsSet = new Set([from.x, to.x, 4, width - 4]);
-    for (let x = 4; x <= width - 4; x += 8) xsSet.add(x);
+    const cols = Math.min(48, Math.max(2, Math.ceil((width - 8) / 7) + 1));
+    const rows = Math.min(90, Math.max(2, Math.ceil((H - 8) / 7) + 1));
+    const xs = Array.from({ length: cols }, (_, i) => 4 + ((width - 8) * i) / (cols - 1));
+    const ys = Array.from({ length: rows }, (_, i) => 4 + ((H - 8) * i) / (rows - 1));
+    const cell = 24;
+    const buckets = new Map();
+    const put = (ix, iy, ob) => {
+      const k = ix + "," + iy;
+      const list = buckets.get(k);
+      if (list) list.push(ob);
+      else buckets.set(k, [ob]);
+    };
     for (const ob of obstacles || []) {
-      if (ob.kind === "rect") { xsSet.add(ob.x - 5); xsSet.add(ob.x + ob.w + 5); }
-      else { const r = (ob.r || 7) + 7; xsSet.add(ob.x - r); xsSet.add(ob.x + r); }
+      if (ob.id && ignoreIds.has(ob.id)) continue;
+      let x0, y0, x1, y1;
+      if (ob.kind === "rect") {
+        x0 = ob.x - 3; y0 = ob.y - 7; x1 = ob.x + ob.w + 3; y1 = ob.y + ob.h + 7;
+      } else {
+        const r = (ob.r || 7) + 5;
+        x0 = ob.x - r; y0 = ob.y - r; x1 = ob.x + r; y1 = ob.y + r;
+      }
+      for (let ix = Math.floor(x0 / cell); ix <= Math.floor(x1 / cell); ix++) {
+        for (let iy = Math.floor(y0 / cell); iy <= Math.floor(y1 / cell); iy++) put(ix, iy, ob);
+      }
     }
-    const ysSet = new Set([from.y, to.y, 4, H - 4]);
-    for (const ob of obstacles || []) {
-      if (ob.kind === "rect") { ysSet.add(ob.y - 9); ysSet.add(ob.y + ob.h + 9); }
+    const pointBlocked = (px, py) => {
+      const list = buckets.get(Math.floor(px / cell) + "," + Math.floor(py / cell));
+      if (!list) return false;
+      for (const ob of list) {
+        if (pointHitsObstacle(px, py, ob, null)) return true;
+      }
+      return false;
+    };
+    const blocked = new Uint8Array(cols * rows);
+    for (let yi = 0; yi < rows; yi++) {
+      for (let xi = 0; xi < cols; xi++) {
+        if (pointBlocked(xs[xi], ys[yi])) blocked[yi * cols + xi] = 1;
+      }
     }
-    const circles = (obstacles || []).filter(o => o.kind !== "rect").map(o => o.y).sort((a, b) => a - b);
-    const rowYs = [];
-    for (const y of circles) {
-      if (!rowYs.length || y - rowYs[rowYs.length - 1] > 24) rowYs.push(y);
-    }
-    for (let i = 0; i + 1 < rowYs.length; i++) {
-      const gapY = (rowYs[i] + rowYs[i + 1]) / 2;
-      if (gapY > 4 && gapY < H - 4) ysSet.add(gapY);
-    }
-    const xs = [...xsSet].filter(x => x >= 3 && x <= width - 3).sort((a, b) => a - b);
-    const ys = [...ysSet].filter(y => y >= 3 && y <= H - 3).sort((a, b) => a - b);
-    const nx = xs.length;
-    const ny = ys.length;
-    const key = (xi, yi) => xi * ny + yi;
-    const nearest = (arr, value) => {
-      let best = 0;
+    const nearestOpen = (px, py) => {
+      let best = -1;
       let bestD = Infinity;
-      for (let i = 0; i < arr.length; i++) {
-        const d = Math.abs(arr[i] - value);
-        if (d < bestD) { bestD = d; best = i; }
+      for (let yi = 0; yi < rows; yi++) {
+        for (let xi = 0; xi < cols; xi++) {
+          const k = yi * cols + xi;
+          if (blocked[k]) continue;
+          const dx = xs[xi] - px;
+          const dy = ys[yi] - py;
+          const d = dx * dx + dy * dy;
+          if (d < bestD) { bestD = d; best = k; }
+        }
       }
       return best;
     };
-    const start = { xi: nearest(xs, from.x), yi: nearest(ys, from.y) };
-    const goal = { xi: nearest(xs, to.x), yi: nearest(ys, to.y) };
-    const startKey = key(start.xi, start.yi);
-    const goalKey = key(goal.xi, goal.yi);
-    const prev = new Map([[startKey, null]]);
-    const queue = [startKey];
-    let qi = 0;
-    let found = false;
-    while (qi < queue.length && !found) {
-      const k = queue[qi++];
-      if (k === goalKey) { found = true; break; }
-      const xi = Math.floor(k / ny);
-      const yi = k % ny;
+    const startKey = nearestOpen(from.x, from.y);
+    const goalKey = nearestOpen(to.x, to.y);
+    if (startKey < 0 || goalKey < 0) return "";
+    const prev = new Int32Array(cols * rows).fill(-1);
+    const queue = new Int32Array(cols * rows);
+    let head = 0;
+    let tail = 0;
+    prev[startKey] = startKey;
+    queue[tail++] = startKey;
+    while (head < tail && prev[goalKey] === -1) {
+      const k = queue[head++];
+      const xi = k % cols;
+      const yi = Math.floor(k / cols);
       const cx = xs[xi];
       const cy = ys[yi];
       const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
       for (const [dx, dy] of dirs) {
         const nx2 = xi + dx;
         const ny2 = yi + dy;
-        if (nx2 < 0 || nx2 >= nx || ny2 < 0 || ny2 >= ny) continue;
-        const nk = key(nx2, ny2);
-        if (prev.has(nk)) continue;
-        if (!segmentClear(cx, cy, xs[nx2], ys[ny2], obstacles, ignoreIds)) continue;
-        prev.set(nk, k);
-        if (nk === goalKey) { found = true; break; }
-        queue.push(nk);
+        if (nx2 < 0 || nx2 >= cols || ny2 < 0 || ny2 >= rows) continue;
+        const nk = ny2 * cols + nx2;
+        if (prev[nk] !== -1 || blocked[nk]) continue;
+        const mx = (cx + xs[nx2]) / 2;
+        const my = (cy + ys[ny2]) / 2;
+        if (pointBlocked(mx, my)) continue;
+        prev[nk] = k;
+        if (nk === goalKey) break;
+        queue[tail++] = nk;
       }
     }
-    if (!prev.has(goalKey)) return "";
+    if (prev[goalKey] === -1) return "";
     const pts = [];
     let cur = goalKey;
-    while (cur !== null && cur !== undefined) {
-      const xi = Math.floor(cur / ny);
-      const yi = cur % ny;
-      pts.push({ x: xs[xi], y: ys[yi] });
-      cur = prev.get(cur);
+    while (cur !== startKey) {
+      pts.push({ x: xs[cur % cols], y: ys[Math.floor(cur / cols)] });
+      cur = prev[cur];
     }
+    pts.push({ x: xs[startKey % cols], y: ys[Math.floor(startKey / cols)] });
     pts.reverse();
-    return roundedOrthoPath(pts);
+    return roundedOrthoPath([{ x: from.x, y: from.y }, ...pts, { x: to.x, y: to.y }]);
   }
 
   function routeEdge(from, to, obstacles, width, height, fromId, toId) {
@@ -333,12 +393,13 @@
       if (c && c.status === "merged") status = "merged";
       else if (c && c.status === "failed" && status !== "running" && status !== "waiting") status = "failed";
       const r = roleInfo(roles, role);
+      const displayColor = (r.role === "general") ? fallbackWorkerColor(name) : r.color;
       nodes.push({
         id: name,
         label: name,
         role: r.role,
         roleLabel: r.roleLabel,
-        color: r.color,
+        color: displayColor,
         status,
         parent: (l && l.parent) || (c && c.parent) || info.parent || "orchestrator",
         model: (l && l.model) || (c && c.model) || info.model || "",
@@ -355,12 +416,13 @@
       for (const step of plan.steps) {
         if (!step || !step.name || names.has(step.name)) continue;
         const r = roleInfo(roles, step.role || "general");
+        const displayColor = (r.role === "general") ? fallbackWorkerColor(step.name) : r.color;
         nodes.push({
           id: step.name,
           label: step.name,
           role: r.role,
           roleLabel: r.roleLabel,
-          color: r.color,
+          color: displayColor,
           status: "planned",
           parent: "orchestrator",
           model: step.model || "",
@@ -410,61 +472,83 @@
   }
 
   function layoutGraph(nodes, width) {
-    const W = Math.max(280, Number(width) || 320);
-    const byId = new Map(nodes.map(n => [n.id, n]));
-    const depths = new Map();
-    function depthOf(node) {
-      if (depths.has(node.id)) return depths.get(node.id);
-      let depth = 0;
-      if (!node.isRoot && node.parent && node.parent !== "orchestrator") {
-        depth = 1;
-        let cur = byId.get(node.parent);
-        const seen = new Set([node.id]);
-        while (cur && cur.parent && cur.parent !== "orchestrator" && byId.has(cur.parent) && !seen.has(cur.id)) {
-          seen.add(cur.id);
-          cur = byId.get(cur.parent);
-          depth += 1;
-        }
-      } else if (!node.isRoot) {
-        depth = 1;
-      }
-      depths.set(node.id, depth);
-      return depth;
+    const W = Math.max(180, Number(width) || 320);
+    const root = nodes.find(n => n.isRoot) || nodes[0];
+    const others = nodes.filter(n => n !== root).slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    const count = others.length;
+    const labelW = Math.max(48, Math.min(132, Math.round(W / (Math.sqrt(count + 2) + 0.8))));
+    const rootW = root ? Math.min(132, Math.max(labelW, 78)) : labelW;
+    const halfH = 21;
+    const padX = 4;
+    const rx = Math.max(18, W / 2 - Math.max(labelW, rootW) / 2 - 8);
+    const areaNeeded = (count + 1) * (labelW + 8) * (2 * halfH);
+    const ryNeeded = (areaNeeded / 0.48) / (Math.PI * Math.max(30, rx));
+    const H = Math.max(300, Math.min(1800, Math.round(2 * (ryNeeded + 36))));
+    const cx = W / 2;
+    const cy = H / 2;
+    const boxes = [];
+    if (root) {
+      boxes.push({ node: root, x: cx, y: cy, w: rootW, hw: rootW / 2 + padX, fixed: true });
     }
-    const layers = new Map();
-    for (const node of nodes) {
-      const d = depthOf(node);
-      if (!layers.has(d)) layers.set(d, []);
-      layers.get(d).push(node);
+    const golden = Math.PI * (3 - Math.sqrt(5));
+    others.forEach((node, i) => {
+      const angle = i * golden + (seeded(node.id + ":angle") - 0.5) * 0.7 - Math.PI / 2;
+      const frac = Math.sqrt((i + 1.2) / (count + 0.8));
+      const jitter = 0.9 + seeded(node.id + ":r") * 0.18;
+      const scale = Math.min(1, frac * jitter);
+      boxes.push({
+        node, x: cx + Math.cos(angle) * rx * scale, y: cy + Math.sin(angle) * (H / 2 - 40) * scale,
+        w: labelW, hw: labelW / 2 + padX, fixed: false,
+      });
+    });
+    const minX = m => m.w / 2 + padX;
+    const maxX = m => W - m.w / 2 - padX;
+    const minY = 24;
+    const maxY = H - 34;
+    const clampBox = (b) => {
+      b.x = Math.max(minX(b), Math.min(maxX(b), b.x));
+      b.y = Math.max(minY, Math.min(maxY, b.y));
+    };
+    boxes.forEach(clampBox);
+    for (let iter = 0; iter < 180; iter++) {
+      let moved = false;
+      for (let i = 0; i < boxes.length; i++) {
+        for (let j = i + 1; j < boxes.length; j++) {
+          const a = boxes[i];
+          const b = boxes[j];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const reachX = a.hw + b.hw;
+          const reachY = halfH * 2;
+          if (Math.abs(dx) >= reachX || Math.abs(dy) >= reachY) continue;
+          const ox = reachX - Math.abs(dx);
+          const oy = reachY - Math.abs(dy);
+          if (a.fixed && b.fixed) continue;
+          if (ox < oy) {
+            const dir = dx === 0 ? ((i + j) % 2 ? 1 : -1) : Math.sign(dx);
+            const push = ox + 0.5;
+            if (a.fixed) b.x += dir * push;
+            else if (b.fixed) a.x -= dir * push;
+            else { a.x -= dir * push / 2; b.x += dir * push / 2; }
+          } else {
+            const dir = dy === 0 ? (seeded(a.node.id + b.node.id) > 0.5 ? 1 : -1) : Math.sign(dy);
+            const push = oy + 0.5;
+            if (a.fixed) b.y += dir * push;
+            else if (b.fixed) a.y -= dir * push;
+            else { a.y -= dir * push / 2; b.y += dir * push / 2; }
+          }
+          moved = true;
+          clampBox(a);
+          clampBox(b);
+        }
+      }
+      if (!moved) break;
     }
     const positions = {};
-    const cols = Math.max(1, Math.floor((W - 8) / (NODE_W + GAP_X)));
-    let y = 8;
-    const maxDepth = Math.max(0, ...layers.keys());
-    for (let d = 0; d <= maxDepth; d++) {
-      const layer = (layers.get(d) || []).slice().sort((a, b) => {
-        if (a.isRoot !== b.isRoot) return a.isRoot ? -1 : 1;
-        if (a.parent !== b.parent) return String(a.parent).localeCompare(String(b.parent));
-        return a.label.localeCompare(b.label);
-      });
-      if (!layer.length) continue;
-      if (d === 0) {
-        const root = layer[0];
-        positions[root.id] = { x: Math.round((W - NODE_W) / 2), y, w: NODE_W, h: NODE_H };
-        y += NODE_H + GAP_Y;
-        continue;
-      }
-      for (let i = 0; i < layer.length; i += cols) {
-        const row = layer.slice(i, i + cols);
-        const rowW = row.length * NODE_W + (row.length - 1) * GAP_X;
-        const startX = Math.max(4, Math.round((W - rowW) / 2));
-        row.forEach((node, idx) => {
-          positions[node.id] = { x: startX + idx * (NODE_W + GAP_X), y, w: NODE_W, h: NODE_H };
-        });
-        y += NODE_H + GAP_Y;
-      }
+    for (const b of boxes) {
+      positions[b.node.id] = { x: Math.round(b.x - b.w / 2), y: Math.round(b.y - DOT_Y), w: b.w, h: NODE_H };
     }
-    return { positions, width: W, height: Math.max(80, y - GAP_Y + 12) };
+    return { positions, width: W, height: H };
   }
 
   function cssVar(el, name, value) {
@@ -481,7 +565,7 @@
       container.appendChild(p);
       return;
     }
-    const width = Math.max(280, (container.clientWidth || 340) - 8);
+    const width = Math.max(180, (container.clientWidth || 340) - 8);
     const layout = layoutGraph(model.nodes, width);
     const W = layout.width;
     const pos = layout.positions;
@@ -616,7 +700,7 @@
 
   const api = {
     buildModel, layoutGraph, render, statusLabel, roleInfo, matteColor, nodeColor, nodeInk, activityText, tooltipText,
-    dotSize, routeEdge, isLive, NODE_W, NODE_H
+    dotSize, routeEdge, isLive, fallbackWorkerColor, NODE_W, NODE_H
   };
   if (root) root.SwarmGraph = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

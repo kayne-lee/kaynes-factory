@@ -141,10 +141,36 @@ select:focus, input:focus, textarea:focus, button:focus-visible {
 
 .grid {
   display: grid;
-  grid-template-columns: 224px 1fr 344px;
+  grid-template-columns: 224px minmax(0, 1fr) 6px var(--inspector-width, 344px);
   min-height: 0;
   height: 100%;
 }
+
+.inspector-resizer {
+  position: relative;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+  outline: none;
+}
+.inspector-resizer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: var(--border);
+  transition: background 120ms ease, box-shadow 120ms ease;
+}
+.inspector-resizer:hover::before,
+.inspector-resizer.dragging::before,
+.inspector-resizer:focus-visible::before {
+  background: var(--border-strong);
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.18);
+}
+body.resizing-inspector { cursor: col-resize; user-select: none; }
+body.resizing-inspector * { cursor: col-resize !important; }
 
 /* Left: Sessions only */
 .sidebar {
@@ -710,7 +736,7 @@ details.thinking-box summary { cursor: pointer; color: var(--ink-3); font-weight
 
 @media (max-width: 980px) {
   .grid { grid-template-columns: 190px 1fr; }
-  .inspector { display: none; }
+  .inspector, .inspector-resizer { display: none; }
 }
 
 /* Swarm graph: Obsidian-style dots on the plain app canvas */

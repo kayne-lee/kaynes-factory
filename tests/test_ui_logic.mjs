@@ -8,7 +8,7 @@ const html = readFileSync(new URL("index.html", ui), "utf8");
 const source = readFileSync(new URL("static/app.js", ui), "utf8");
 const graphSource = readFileSync(new URL("static/graph.js", ui), "utf8");
 
-function makePage({ files = {}, chat }) {
+function makePage({ files = {}, chat, storage: initialStorage } = {}) {
   const document = { listeners: {}, hidden: false, body: null };
   class El {
     constructor(id = "") {
@@ -45,8 +45,11 @@ function makePage({ files = {}, chat }) {
   for (const [, id] of html.matchAll(/\sid="([^"]+)"/g)) byId[id] = new El(id);
   byId["file-drawer"].append(byId["file-drawer-close"]);
   byId["agent-drawer"].append(byId["drawer-close"]);
+  const docEl = new El("html");
+  docEl.style.setProperty = (k, v) => { docEl.style[k] = v; };
   document.body = document.activeElement = new El("body");
   Object.assign(document, {
+    documentElement: docEl,
     getElementById: id => { assert.ok(byId[id], `no #${id} in index.html`); return byId[id]; },
     createElement: () => new El(),
     createElementNS: () => {
@@ -97,9 +100,16 @@ function makePage({ files = {}, chat }) {
     if (url.startsWith("/api/file")) { const f = files[new URLSearchParams(url.split("?")[1]).get("path")]; return json(f.data, f.ok); }
     return json({});
   };
+  const storage = initialStorage || new Map();
+  const windowListeners = {};
+  const win = { innerWidth: 1280, addEventListener: (type, fn) => { (windowListeners[type] ||= []).push(fn); } };
+  page.storage = storage;
+  page.window = win;
+  page.windowListeners = windowListeners;
   const ctx = vm.createContext({
     document, fetch, console, AbortController, TextDecoder, performance, structuredClone,
-    window: {}, localStorage: { getItem: () => null, setItem() {} }, confirm: () => true, prompt: () => null,
+    window: win, localStorage: { getItem: k => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => { storage.set(k, String(v)); } },
+    confirm: () => true, prompt: () => null,
     setInterval: fn => page.timers.push(fn), clearInterval() {}, clearTimeout() {},
     setTimeout: (fn, ms) => { if (ms === 2500) page.wake = fn; }
   });
@@ -419,6 +429,21 @@ const tests = {
     assert.equal(byId["scout-planned"].roleLabel, "Scout");
     assert.ok(model.edges.some(e => e.from === "plan-1" && e.to === "creator-1"));
     assert.ok(!model.nodes.some(n => n.id === "ghost"));
+    assert.equal(page.run('window.SwarmGraph.fallbackWorkerColor("architect-cold")'), "#34d399");
+    assert.equal(page.run('window.SwarmGraph.fallbackWorkerColor("scout-health")'), "#38bdf8");
+    assert.equal(page.run('window.SwarmGraph.fallbackWorkerColor("red-team-saas")'), "#fb7185");
+    assert.notEqual(byId["branch-only"].color, "#94a3b8");
+    const layout1 = JSON.parse(page.run(`JSON.stringify(window.SwarmGraph.layoutGraph(${JSON.stringify(model.nodes)}, 332))`));
+    const layout2 = JSON.parse(page.run(`JSON.stringify(window.SwarmGraph.layoutGraph(${JSON.stringify(model.nodes)}, 332))`));
+    assert.deepEqual(layout1, layout2, "layout is stable across renders");
+    const rootCenter = { x: layout1.positions.orchestrator.x + layout1.positions.orchestrator.w / 2, y: layout1.positions.orchestrator.y + 18 };
+    assert.ok(Math.abs(rootCenter.x - layout1.width / 2) < 2, "orchestrator centered horizontally");
+    const centers = Object.entries(layout1.positions).filter(([id]) => id !== "orchestrator")
+      .map(([, p]) => ({ x: p.x + p.w / 2, y: p.y + 18 }));
+    assert.ok(centers.some(c => c.x < rootCenter.x - 10), "some nodes orbit left of orchestrator");
+    assert.ok(centers.some(c => c.x > rootCenter.x + 10), "some nodes orbit right of orchestrator");
+    assert.ok(centers.some(c => c.y < rootCenter.y - 10), "some nodes orbit above orchestrator");
+    assert.ok(centers.some(c => c.y > rootCenter.y + 10), "some nodes orbit below orchestrator");
     // A stale state.plan from another session must not add planned nodes.
     const stale = JSON.parse(page.run(`JSON.stringify(window.SwarmGraph.buildModel({
       roles: {}, workers: [], live_sessions: [], plan: { status: "proposed", steps: [{ name: "ghost-plan", role: "scout", task: "x" }] }
@@ -469,6 +494,92 @@ const tests = {
     page.$("swarm-view-graph").onclick();
     assert.ok(!page.$("swarm-graph-wrap").classList.contains("hidden"));
     assert.ok(page.$("swarm-list-wrap").classList.contains("hidden"));
+  },
+  async "inspector sidebar resizes with min/max, keyboard and persistence"() {
+    const page = makePage({});
+    await settle();
+    const handle = page.$("inspector-resizer");
+    assert.equal(page.run("inspectorWidth"), 344);
+    assert.equal(page.document.documentElement.style["--inspector-width"], "344px");
+    handle.onkeydown({ key: "ArrowRight", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 360);
+    assert.equal(page.document.documentElement.style["--inspector-width"], "360px");
+    for (let i = 0; i < 60; i++) handle.onkeydown({ key: "ArrowRight", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 760);
+    for (let i = 0; i < 80; i++) handle.onkeydown({ key: "ArrowLeft", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 280);
+    handle.onkeydown({ key: "Home", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 280);
+    handle.onkeydown({ key: "End", preventDefault() {} });
+    assert.equal(page.run("inspectorWidth"), 760);
+    assert.equal(page.storage.get("kaynes_factory_inspector_width_v1"), "760");
+    handle.ondblclick();
+    assert.equal(page.run("inspectorWidth"), 344);
+    // pointer drag: resizer follows pointer and clamps at max
+    handle.onpointerdown({ button: 0, clientX: 500, preventDefault() {} });
+    assert.ok(handle.classList.contains("dragging"));
+    page.document.listeners.pointermove.at(-1)({ clientX: 700 });
+    assert.equal(page.run("inspectorWidth"), 544);
+    page.document.listeners.pointermove.at(-1)({ clientX: 5000 });
+    assert.equal(page.run("inspectorWidth"), 760);
+    page.document.listeners.pointerup.at(-1)({});
+    assert.ok(!handle.classList.contains("dragging"));
+    assert.equal(page.storage.get("kaynes_factory_inspector_width_v1"), "760");
+
+    // width loads from storage, then re-clamps when the window shrinks
+    const savedPage = makePage({ storage: new Map([["kaynes_factory_inspector_width_v1", "520"]]) });
+    await settle();
+    assert.equal(savedPage.run("inspectorWidth"), 520);
+    assert.equal(savedPage.document.documentElement.style["--inspector-width"], "520px");
+    savedPage.run("setInspectorPreferredWidth(760, false)");
+    assert.equal(savedPage.storage.get("kaynes_factory_inspector_width_v1"), "760");
+    savedPage.window.innerWidth = 981;
+    savedPage.windowListeners.resize.forEach(fn => fn());
+    assert.equal(savedPage.run("inspectorWidth"), 571);
+    assert.equal(savedPage.storage.get("kaynes_factory_inspector_width_v1"), "760");
+    assert.equal(savedPage.$("inspector-resizer").getAttribute("aria-valuemax"), "571");
+    assert.ok(savedPage.$("inspector-resizer").title.includes("280-571px"));
+    savedPage.window.innerWidth = 1280;
+    savedPage.windowListeners.resize.forEach(fn => fn());
+    assert.equal(savedPage.run("inspectorWidth"), 760, "preferred width restored when viewport grows again");
+  },
+  async "circular layout avoids overlaps and routes every edge"() {
+    const page = makePage({});
+    await settle();
+    const geo = JSON.parse(page.run(`(() => {
+      const nodes = [{ id: "orchestrator", isRoot: true, label: "Orchestrator", status: "idle", color: "#e2e8f0" }];
+      for (let i = 0; i < 11; i++) nodes.push({ id: "worker-" + i, label: "worker-" + i, status: i % 3 ? "merged" : "running", color: "#38bdf8" });
+      const edges = nodes.filter(n => !n.isRoot).map(n => ({ from: "orchestrator", to: n.id }));
+      const L = window.SwarmGraph.layoutGraph(nodes, 332);
+      const pts = nodes.map(n => { const p = L.positions[n.id]; return { id: n.id, x: p.x + p.w / 2, y: p.y + 18, w: p.w, p }; });
+      let overlaps = 0, out = 0;
+      for (const pt of pts) {
+        if (pt.p.x < 0 || pt.p.x + pt.p.w > L.width || pt.p.y < 0 || pt.p.y + pt.p.h > L.height) out++;
+      }
+      for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) {
+        const a = pts[i], b = pts[j];
+        if (Math.abs(a.x - b.x) < (a.w + b.w) / 2 + 6 && Math.abs(a.y - b.y) < 42) overlaps++;
+      }
+      const geom = new Map(pts.map(p => [p.id, { x: p.x, y: p.y, r: window.SwarmGraph.dotSize(nodes.find(n => n.id === p.id), edges) / 2 }]));
+      const obs = [];
+      for (const p of pts) {
+        const g = geom.get(p.id);
+        obs.push({ id: p.id, kind: "circle", x: p.x, y: p.y, r: g.r });
+        obs.push({ id: p.id + ":label", kind: "rect", x: p.p.x + 2, y: p.p.y + 18 + g.r + 5, w: p.p.w - 4, h: 15 });
+      }
+      const modes = {};
+      let fallback = 0;
+      for (const e of edges) {
+        const r = window.SwarmGraph.routeEdge(geom.get(e.from), geom.get(e.to), obs, L.width, L.height, e.from, e.to);
+        modes[r.mode] = (modes[r.mode] || 0) + 1;
+        if (r.mode === "fallback") fallback++;
+      }
+      return JSON.stringify({ overlaps, out, modes, fallback, W: L.width, H: L.height });
+    })()`));
+    assert.equal(geo.overlaps, 0, JSON.stringify(geo));
+    assert.equal(geo.out, 0, JSON.stringify(geo));
+    assert.equal(geo.fallback, 0, JSON.stringify(geo));
+    assert.ok(geo.W <= 332 && geo.H >= 280, JSON.stringify(geo));
   },
   async "matte idle nodes, neon running nodes, hover activity and click-to-inspect work"() {
     const page = makePage({});
