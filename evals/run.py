@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -138,8 +139,13 @@ def first_messages(task: dict) -> list:
 
 
 def run_baseline(model: str, task: dict) -> dict:
-    code, _, reply = ask(model, first_messages(task), WORKER_TIMEOUT)
-    return {"solution": code, "tool_calls": 0, "timed_out": False, "log": json.dumps(reply, indent=1)}
+    try:
+        code, _, reply = ask(model, first_messages(task), WORKER_TIMEOUT)
+    except TimeoutError:
+        return {"solution": "", "tool_calls": 0, "timed_out": True, "error": "timeout", "log": ""}
+    except (urllib.error.URLError, OSError) as exc:
+        return {"solution": "", "tool_calls": 0, "timed_out": False, "error": str(exc), "log": ""}
+    return {"solution": code, "tool_calls": 0, "timed_out": False, "error": "", "log": json.dumps(reply, indent=1)}
 
 
 def example_test(task: dict) -> str:
@@ -168,6 +174,9 @@ def run_retry(model: str, task: dict) -> dict:
         except TimeoutError:
             timed_out = True
             break
+        except (urllib.error.URLError, OSError) as exc:
+            return {"solution": code, "tool_calls": tries, "timed_out": False, "log": "\n\n".join(log),
+                    "time_budget": WORKER_TIMEOUT, "max_attempts": RETRY_TRIES, "error": str(exc)}
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             timed_out = True
@@ -180,7 +189,7 @@ def run_retry(model: str, task: dict) -> dict:
         messages = first_messages(task) + [{"role": "assistant", "content": text},
                                            {"role": "user", "content": f"The example fails:\n{err}\nReply with the corrected solution.py."}]
     return {"solution": code, "tool_calls": tries, "timed_out": timed_out, "log": "\n\n".join(log),
-            "time_budget": WORKER_TIMEOUT, "max_attempts": RETRY_TRIES}
+            "time_budget": WORKER_TIMEOUT, "max_attempts": RETRY_TRIES, "error": ""}
 
 
 def run_factory(model: str, task: dict) -> dict:
@@ -202,6 +211,16 @@ SWARM_MODES = {"huihui-qwen3.5-9b-abliterated": "light", "gpt-oss-20b-abliterate
 SWARM_SUFFIX = "\n\nSave the complete implementation as `solution.py` in this session's workspace. Python 3.9, standard library only."
 
 
+def swarm_server_env(workspace: str, base_env: dict | None = None) -> dict:
+    """Env for the eval's own Command Center server: never manage/unload the shared LM Studio server."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["FACTORY_WORKSPACE"] = workspace
+    env["LM_STUDIO_HOST"] = LM_STUDIO
+    env["FACTORY_LM_AUTOSTART"] = "0"
+    env.setdefault("FACTORY_LM_IDLE_SECONDS", "86400")
+    return env
+
+
 def run_swarm(model: str, task: dict) -> dict:
     mode = SWARM_MODES[model]
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="factory-eval-"))
@@ -217,7 +236,7 @@ def run_swarm(model: str, task: dict) -> dict:
         base = f"http://127.0.0.1:{s.getsockname()[1]}"
     server = subprocess.Popen(
         ["uv", "run", "-q", "--script", os.path.join(ROOT, "ui", "server.py"), "--port", base.rsplit(":", 1)[1]],
-        env={**os.environ, "FACTORY_WORKSPACE": tmp, "LM_STUDIO_HOST": LM_STUDIO}, stdout=subprocess.DEVNULL, start_new_session=True)
+        env=swarm_server_env(tmp, os.environ), stdout=subprocess.DEVNULL, start_new_session=True)
     timed_out = threading.Event()
     timer = None
     try:
@@ -251,7 +270,7 @@ def run_swarm(model: str, task: dict) -> dict:
         steps = [json.dumps(e) for e in events if "message" not in e]
         error = next((str(e["error"]) for e in events if "error" in e), "")
         return {"solution": src, "tool_calls": sum("tool_call" in e for e in events), "timed_out": timed_out.is_set(),
-                "error": error, "log": "\n".join(steps) + "\n\n" + text}
+                "error": error, "time_budget": WORKER_TIMEOUT, "log": "\n".join(steps) + "\n\n" + text}
     finally:
         if timer:
             timer.cancel()
@@ -280,6 +299,64 @@ def load_done(path: str) -> set:
     if not os.path.exists(path):
         return set()
     return {(r["task"], r["condition"], repeat_of(r)) for r in map(json.loads, open(path))}
+
+
+def resume_config_error(path: str, model: str, timeout: int) -> str | None:
+    """Refuse to resume an output file that mixes models or timeouts."""
+    if not os.path.exists(path):
+        return None
+    rows = []
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                if isinstance(row, dict):
+                    rows.append(row)
+    except (OSError, ValueError) as exc:
+        return f"Could not read existing output {path}: {exc}"
+    for row in rows:
+        row_model = row.get("model")
+        if row_model and row_model != model:
+            return (f"{path} already contains rows for model '{row_model}', not '{model}'. "
+                    "Use a separate --out file.")
+        if row.get("condition") in ("retry", "factory", "swarm"):
+            budget = row.get("time_budget")
+            if budget is not None and int(budget) != int(timeout):
+                return (f"{path} already contains rows with timeout {budget}s, not {timeout}s. "
+                        "Use a separate --out file for a different timeout.")
+    return None
+
+
+def _run_attempt(model, cond, task, repeat, out, log_dir, write_lock, emit_lock):
+    with emit_lock:
+        print(f"[{time.strftime('%H:%M:%S')}] START {task['id']} {cond} r{repeat}", flush=True)
+    t0 = time.monotonic()
+    try:
+        res = CONDITIONS[cond](model, task)
+    except Exception as exc:  # a crashed attempt counts as a fail, not an aborted run
+        res = {"solution": "", "tool_calls": 0, "error": str(exc)}
+    os.makedirs(log_dir, exist_ok=True)
+    with open(os.path.join(log_dir, f"{task['id']}-{cond}-{repeat}.log"), "w") as f:
+        f.write(res.get("log", "") + "\n\n=== solution.py ===\n" + res["solution"])
+    seconds = round(time.monotonic() - t0, 1)
+    passed, err = grade(res["solution"], task["tests"], files=task.get("files", {}))
+    row = {"task": task["id"], "condition": cond, "repeat": repeat, "run": repeat,
+           "model": model, "passed": passed, "seconds": seconds,
+           "tool_calls": res.get("tool_calls", 0),
+           "timed_out": res.get("timed_out", False),
+           "time_budget": res.get("time_budget", WORKER_TIMEOUT if cond in ("retry", "factory", "swarm") else None),
+           "max_attempts": res.get("max_attempts", RETRY_TRIES if cond == "retry" else None),
+           "error": res.get("error") or ("" if passed else err)}
+    with write_lock:
+        with open(out, "a") as f:
+            f.write(json.dumps(row) + "\n")
+    with emit_lock:
+        print(f"{task['id']:<18} {cond:<9} r{repeat} {'PASS' if passed else 'fail'}  "
+              f"{seconds}s  tools={row['tool_calls']}", flush=True)
+    return row
 
 
 def summarize(path: str) -> None:
@@ -334,16 +411,25 @@ def summarize(path: str) -> None:
 
 
 def main() -> int:
+    global WORKER_TIMEOUT
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="huihui-qwen3.5-9b-abliterated")
     ap.add_argument("--conditions", default="baseline,factory", help="any of baseline, retry, factory, swarm")
     ap.add_argument("--repeat", "--runs", dest="repeat", type=int, default=3,
                     help="attempts per task and condition (default 3; use 1 for a quick run)")
     ap.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
+    ap.add_argument("--jobs", type=int, default=1, help="concurrent attempts (default 1)")
+    ap.add_argument("--timeout", type=int, default=None,
+                    help=f"per-attempt timeout in seconds (default {WORKER_TIMEOUT})")
     ap.add_argument("--out", default="")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--summary", default="")
     a = ap.parse_args()
+    timeout = WORKER_TIMEOUT if a.timeout is None else a.timeout
+    if a.jobs < 1:
+        ap.error("--jobs must be at least 1")
+    if timeout < 1:
+        ap.error("--timeout must be at least 1")
 
     if a.summary:
         summarize(a.summary)
@@ -381,35 +467,36 @@ def main() -> int:
     os.makedirs(os.path.dirname(out), exist_ok=True)
     if a.repeat < 1:
         ap.error("--repeat must be at least 1")
+    config_error = resume_config_error(out, a.model, timeout)
+    if config_error:
+        print(config_error, file=sys.stderr)
+        return 2
     done = load_done(out)  # resume an interrupted run, one (task, condition, repeat) at a time
+    attempts = []
     for repeat in range(1, a.repeat + 1):
         for t in tasks:
             for cond in a.conditions.split(","):
-                if (t["id"], cond, repeat) in done:
-                    continue
-                t0 = time.monotonic()
-                try:
-                    res = CONDITIONS[cond](a.model, t)
-                except Exception as exc:  # a crashed attempt counts as a fail, not an aborted run
-                    res = {"solution": "", "tool_calls": 0, "error": str(exc)}
-                log_dir = os.path.join(ROOT, "evals", "logs", os.path.basename(out).removesuffix(".jsonl"))
-                os.makedirs(log_dir, exist_ok=True)
-                with open(os.path.join(log_dir, f"{t['id']}-{cond}-{repeat}.log"), "w") as f:
-                    f.write(res.get("log", "") + "\n\n=== solution.py ===\n" + res["solution"])
-                seconds = round(time.monotonic() - t0, 1)
-                passed, err = grade(res["solution"], t["tests"], files=t.get("files", {}))
-                row = {"task": t["id"], "condition": cond, "repeat": repeat, "run": repeat,
-                       "model": a.model, "passed": passed, "seconds": seconds,
-                       "tool_calls": res["tool_calls"],
-                       "timed_out": res.get("timed_out", False),
-                       "time_budget": res.get("time_budget", WORKER_TIMEOUT if cond in ("retry", "factory") else None),
-                       "max_attempts": res.get("max_attempts", RETRY_TRIES if cond == "retry" else None),
-                       "error": res.get("error") or ("" if passed else err)}
-                with open(out, "a") as f:
-                    f.write(json.dumps(row) + "\n")
-                print(f"{t['id']:<18} {cond:<9} r{repeat} {'PASS' if passed else 'fail'}  "
-                      f"{row['seconds']}s  tools={row['tool_calls']}", flush=True)
-    summarize(out)
+                if (t["id"], cond, repeat) not in done:
+                    attempts.append((cond, t, repeat))
+    log_dir = os.path.join(ROOT, "evals", "logs", os.path.basename(out).removesuffix(".jsonl"))
+    write_lock = threading.Lock()
+    emit_lock = threading.Lock()
+    original_timeout = WORKER_TIMEOUT
+    WORKER_TIMEOUT = timeout
+    try:
+        if a.jobs == 1:
+            for cond, t, repeat in attempts:
+                _run_attempt(a.model, cond, t, repeat, out, log_dir, write_lock, emit_lock)
+        else:
+            with ThreadPoolExecutor(max_workers=a.jobs) as pool:
+                futures = [pool.submit(_run_attempt, a.model, cond, t, repeat, out, log_dir,
+                                       write_lock, emit_lock)
+                           for cond, t, repeat in attempts]
+                for future in futures:
+                    future.result()
+        summarize(out)
+    finally:
+        WORKER_TIMEOUT = original_timeout
     return 0
 
 

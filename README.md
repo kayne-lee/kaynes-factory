@@ -128,21 +128,36 @@ python3 tests/test_swarm.py
 - `factory`: one Factory worker (`swarm/worker.py`) in a jailed temp repo.
 - `swarm`: the whole product (Orchestrator, jailed workers and merge) on a throwaway workspace; default models only.
 
-Each task and condition runs `--repeat N` times, default 3; use `--repeat 1` for a quick smoke run (`--runs` is accepted as an alias). Results JSONL rows carry a per-repeat index, and rerunning the same command resumes by `(task, condition, repeat)` so a single repeat never marks the others done. `--summary` reports per-condition sample size, pass rate, per-repeat spread and per-task min/mean/max pass fractions, mean seconds, timeouts and time budget.
+Each task and condition runs `--repeat N` times, default 3; use `--repeat 1` for a quick smoke run (`--runs` is accepted as an alias). Results JSONL rows carry a per-repeat index, and rerunning the same command resumes by `(task, condition, repeat)` so a single repeat never marks the others done. `--jobs N` runs up to N attempts concurrently against LM Studio's `--parallel` slots (default 1), and `--timeout SECONDS` overrides the 1200s per-attempt budget. Resuming an output file with a different model or timeout is refused: use a separate `--out` file for a fast pass. `--summary` reports per-condition sample size, pass rate, per-repeat spread and per-task min/mean/max pass fractions, mean seconds, timeouts and time budget.
+
+Preload LM Studio before any sweep; `run_swarm` sets `FACTORY_LM_AUTOSTART=0` so its eval server does not unload or restart the shared server:
 
 ```bash
+lms server start
+lms load huihui-qwen3.5-9b-abliterated --context-length 8192 --parallel 4 -y
+```
+
+```bash
+# Fast directional pass: 1 repeat, 300s cap, 3 concurrent attempts (separate file, not comparable to 1200s rows)
+python3 evals/run.py --model huihui-qwen3.5-9b-abliterated \
+  --conditions baseline,retry,factory,swarm --repeat 1 --timeout 300 --jobs 3 \
+  --out evals/results/qwen3.5-9b-fast.jsonl
+
 # 9B model, all four conditions, 3 repeats per task. Takes many hours; rerun the same command to resume.
 python3 evals/run.py --model huihui-qwen3.5-9b-abliterated \
   --conditions baseline,retry,factory,swarm --repeat 3 \
   --out evals/results/qwen3.5-9b-abliterated.jsonl
 python3 evals/run.py --summary evals/results/qwen3.5-9b-abliterated.jsonl
 
-# 20B overnight model, same conditions and repeats
+# 20B overnight model, same conditions and repeats. (Issue #71 calls this the 30B slot; the installed
+# and documented overnight model is gpt-oss-20b-abliterated.)
 python3 evals/run.py --model gpt-oss-20b-abliterated \
   --conditions baseline,retry,factory,swarm --repeat 3 \
   --out evals/results/gpt-oss-20b-abliterated.jsonl
 python3 evals/run.py --summary evals/results/gpt-oss-20b-abliterated.jsonl
 ```
+
+`--jobs > 1` is best for `baseline`/`retry`/`factory`; concurrent `swarm` attempts compete for GPU slots and the hardware worker budget, so run `swarm` with `--jobs 1` (or its own command) for clean comparison.
 
 ### Results
 
